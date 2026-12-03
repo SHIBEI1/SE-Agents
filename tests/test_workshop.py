@@ -5,11 +5,11 @@ from threading import Event
 
 import pytest
 
-from se_agents.cli import demo
-from se_agents.mock import mock_reply
-from se_agents.reporting import export_markdown
-from se_agents.schemas import ROLES, Frame, RunConfig
-from se_agents.service import Service
+from integration.cli import demo
+from integration.mock import mock_reply
+from integration.reporting import export_markdown
+from integration.schemas import ROLES, Frame, RunConfig
+from integration.service import Service
 
 
 def create_run(service, **config):
@@ -75,7 +75,7 @@ def test_draft_revision_requires_fresh_signatures(tmp_path, monkeypatch):
             return {"verdict": "reject", "reason": "缺少具体的原型验证步骤。", "condition_ids": []}
         return mock_reply(phase, role, payload)
 
-    monkeypatch.setattr("se_agents.models.mock_reply", one_rejection)
+    monkeypatch.setattr("integration.models.mock_reply", one_rejection)
     service = Service(tmp_path)
     run_id = demo(service, blocked=False)
     run = service.store.run(run_id)
@@ -102,7 +102,7 @@ def test_late_model_response_cannot_publish_after_cancel(tmp_path, monkeypatch):
                 raise RuntimeError("测试未释放并发分支")
         return mock_reply(phase, role, payload)
 
-    monkeypatch.setattr("se_agents.models.mock_reply", hold_divergence)
+    monkeypatch.setattr("integration.models.mock_reply", hold_divergence)
     service = Service(tmp_path)
     run_id = create_run(service)
     with ThreadPoolExecutor(max_workers=1) as pool:

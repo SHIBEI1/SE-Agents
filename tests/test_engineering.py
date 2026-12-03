@@ -2,8 +2,8 @@ import copy
 
 import pytest
 
-from se_agents.mock import mock_reply
-from se_agents.planning import (
+from integration.mock import mock_reply
+from integration.planning import (
     DesignSpecification,
     DevelopmentPlan,
     fingerprint,
@@ -11,10 +11,10 @@ from se_agents.planning import (
     validate_plan,
     validate_spec,
 )
-from se_agents.reporting import export_design_spec, export_technical_report
-from se_agents.schemas import RunConfig
-from se_agents.service import Service
-from se_agents.task_execution import execute_task, update_task
+from integration.reporting import export_design_spec, export_technical_report
+from integration.schemas import RunConfig
+from integration.service import Service
+from integration.task_execution import execute_task, update_task
 
 
 def design(title="笔记社区"):
@@ -95,7 +95,7 @@ def engineering_replies(monkeypatch):
                                "action": "登录后查询", "expected": "内容一致"}] * 5}
         return mock_reply(phase, role, payload)
 
-    monkeypatch.setattr("se_agents.models.mock_reply", reply)
+    monkeypatch.setattr("integration.models.mock_reply", reply)
     return calls
 
 
@@ -222,7 +222,7 @@ def test_full_flow_reaches_requirements_design_and_plan(tmp_path, engineering_re
 def test_returned_proposal_reruns_with_feedback_and_fresh_confirmation(
     tmp_path, engineering_replies, monkeypatch,
 ):
-    from se_agents import models
+    from integration import models
 
     previous = models.mock_reply
     feedback_seen = []
@@ -254,7 +254,7 @@ def test_returned_proposal_reruns_with_feedback_and_fresh_confirmation(
 def test_all_blocked_recommendation_preserves_unverified_facts(
     tmp_path, engineering_replies, monkeypatch,
 ):
-    from se_agents import models
+    from integration import models
 
     previous = models.mock_reply
 
@@ -368,7 +368,7 @@ def test_gate_rejects_orphan_interface_and_uncovered_requirement():
 
 
 def test_major_plan_findings_cannot_be_approved(tmp_path, engineering_replies, monkeypatch):
-    from se_agents import models
+    from integration import models
 
     previous = models.mock_reply
     repair = False
@@ -407,7 +407,7 @@ def test_major_plan_findings_cannot_be_approved(tmp_path, engineering_replies, m
 def test_failed_plan_rewrite_resumes_and_keeps_all_valid_criteria(
     tmp_path, engineering_replies, monkeypatch,
 ):
-    from se_agents import models
+    from integration import models
 
     previous = models.mock_reply
     fail_rewrite = True
@@ -441,7 +441,7 @@ def test_failed_plan_rewrite_resumes_and_keeps_all_valid_criteria(
 
 
 def test_static_findings_cannot_unlock_downstream(tmp_path, engineering_replies, monkeypatch):
-    from se_agents import models
+    from integration import models
 
     previous = models.mock_reply
 
@@ -483,13 +483,13 @@ def test_front_page_and_planning_dashboard(tmp_path, engineering_replies, monkey
 
     from streamlit.testing.v1 import AppTest
 
-    from se_agents import models
+    from integration import models
 
     monkeypatch.setenv("SE_AGENTS_DATA_DIR", str(tmp_path))
     monkeypatch.setattr(models, "configured_model", lambda: RunConfig())
     service = Service(tmp_path)
     run = planned(service)
-    app_file = str(Path(__file__).resolve().parents[1] / "app.py")
+    app_file = str(Path(__file__).resolve().parents[1] / "integration" / "app.py")
     app = AppTest.from_file(app_file, default_timeout=30).run()
     assert not app.exception
     choice = next(item for item in app.selectbox if item.label == "选择起点")
@@ -512,7 +512,7 @@ def test_upload_design_and_edit_gantt_in_workbench(tmp_path, engineering_replies
 
     from streamlit.testing.v1 import AppTest
 
-    from se_agents import models
+    from integration import models
 
     monkeypatch.setenv("SE_AGENTS_DATA_DIR", str(tmp_path))
     monkeypatch.setattr(models, "configured_model", lambda: RunConfig(mode="deepseek"))
@@ -524,7 +524,7 @@ def test_upload_design_and_edit_gantt_in_workbench(tmp_path, engineering_replies
     monkeypatch.setattr(models.ModelRunner, "__init__", mock_init)
     root = Path(__file__).resolve().parents[1]
     service = Service(tmp_path)
-    app = AppTest.from_file(str(root / "app.py"), default_timeout=30).run()
+    app = AppTest.from_file(str(root / "integration" / "app.py"), default_timeout=30).run()
 
     def click(label):
         next(button for button in app.button if button.label == label).click().run()
@@ -572,7 +572,7 @@ def test_web_shows_single_recommendation_for_final_decision(
         return original_config(self, run_id).model_copy(update={"mode": "deepseek"})
 
     monkeypatch.setattr(Service, "config", config)
-    app_file = str(Path(__file__).resolve().parents[1] / "app.py")
+    app_file = str(Path(__file__).resolve().parents[1] / "integration" / "app.py")
     app = AppTest.from_file(app_file, default_timeout=30).run()
     next(button for button in app.button if button.key == f"select-{run}").click().run()
     assert not app.exception
@@ -585,7 +585,7 @@ def test_web_shows_single_recommendation_for_final_decision(
 def test_twelve_candidates_score_in_batches_and_resume_after_invalid_reference(
     tmp_path, engineering_replies, monkeypatch,
 ):
-    from se_agents import models
+    from integration import models
 
     previous = models.mock_reply
     fail_score = True
@@ -635,7 +635,7 @@ def test_twelve_candidates_score_in_batches_and_resume_after_invalid_reference(
 def test_review_batches_resume_and_allow_omitted_empty_assumption_checks(
     tmp_path, engineering_replies, monkeypatch,
 ):
-    from se_agents import models
+    from integration import models
 
     previous = models.mock_reply
     over_limit = True
@@ -683,8 +683,9 @@ def test_review_batches_resume_and_allow_omitted_empty_assumption_checks(
 
 
 def test_critic_cannot_omit_a_required_assumption():
-    from se_agents.deliberation import validate_critique
-    from se_agents.schemas import CritiqueBatch
+    from assignment1.deliberation import validate_critique
+
+    from integration.schemas import CritiqueBatch
 
     reply = CritiqueBatch.model_validate({"reviews": [], "objections": []})
     payload = {"claims": [], "options": [], "critical_ids": ["ASM-001-1"]}
@@ -696,7 +697,7 @@ def test_critic_cannot_omit_a_required_assumption():
 
 
 def test_missing_critic_checks_are_reviewed_individually_and_resume(tmp_path, monkeypatch):
-    from se_agents import models
+    from integration import models
 
     checked_ids = ["ASM-010-1", "ASM-011-1", "ASM-011-2", "ASM-012-1", "ASM-012-2"]
     fail_targeted_review = True

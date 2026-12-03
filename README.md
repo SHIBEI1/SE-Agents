@@ -1,5 +1,23 @@
 # SE-Agents · 软件开发技术设计工作台
 
+## 目录结构
+
+```text
+SE-Agents/
+├── docs/           公共文档（设计报告、作业对应说明）
+├── assignment-1/   作业一 · 需求生成（想法 → 多体讨论 → 建设方案 → 需求规格）
+├── assignment-2/   作业二 · 需求解析（规格 → 任务分解 → 编排器，独立原型）
+├── assignment-3/   作业三 · 项目实现（确认方案 → 生成项目代码与验收）
+├── integration/    整体整合（LangGraph 工作流、服务、界面与共享模块）
+├── tests/          测试
+├── examples/       演示输入
+├── data/           本地数据库（忽略版本控制）
+├── README.md       项目说明
+└── .gitignore      Git 忽略规则
+```
+
+各作业职责与代码对应见 [docs/README.md](docs/README.md)。
+
 ## LangGraph 软件工程工作流
 
 网页首页可选择「完整流程：从想法到任务编排」或「课堂作业二：设计规格到任务编排」。
@@ -43,13 +61,13 @@ Windows、macOS 和 Linux 的完整安装和 API 配置步骤见 [使用说明](
 Windows PowerShell 从项目目录运行：
 
 ```powershell
-.\.venv\Scripts\python.exe -m streamlit run app.py --server.address 127.0.0.1 --server.port 8501
+.\.venv\Scripts\python.exe -m streamlit run integration/app.py --server.address 127.0.0.1 --server.port 8501
 ```
 
 macOS / Linux 从项目目录运行：
 
 ```bash
-./.venv/bin/streamlit run app.py --server.address 127.0.0.1 --server.port 8501
+./.venv/bin/streamlit run integration/app.py --server.address 127.0.0.1 --server.port 8501
 ```
 
 首次安装依赖时可使用 `uv sync --locked`。
@@ -81,5 +99,5 @@ macOS / Linux 从项目目录运行：
 
 ```bash
 ./.venv/bin/pytest -q
-./.venv/bin/ruff check app.py src tests
+./.venv/bin/ruff check integration assignment-1 assignment-3 tests conftest.py
 ```

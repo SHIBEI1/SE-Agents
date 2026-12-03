@@ -4,14 +4,14 @@ import sys
 from types import SimpleNamespace
 
 import pytest
+from assignment3.acceptance import RuntimeAcceptance, validate_runtime_plan, verify_project
+from assignment3.project import Plan, recover_project, validate_plan, write_project
 
-from se_agents import models
-from se_agents.acceptance import RuntimeAcceptance, validate_runtime_plan, verify_project
-from se_agents.models import ModelRunner
-from se_agents.project import Plan, recover_project, validate_plan, write_project
-from se_agents.reporting import export_markdown
-from se_agents.schemas import Blackboard, ProjectBuild, RunConfig, TechnicalReport
-from se_agents.service import Service
+from integration import models
+from integration.models import ModelRunner
+from integration.reporting import export_markdown
+from integration.schemas import Blackboard, ProjectBuild, RunConfig, TechnicalReport
+from integration.service import Service
 
 
 @pytest.mark.parametrize(

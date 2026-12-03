@@ -1,0 +1,64 @@
+version: 1
+spec_id: SRS-BOOKSTORE-001
+plan_id: PLAN-BOOKSTORE-001
+goal: Build a small locally runnable bookstore prototype with verifiable ordering and inventory behavior.
+requirement_ids: [R-001, R-002, R-003, R-004, R-005, R-006, R-007, R-008, R-009, R-010, R-011]
+assumptions:
+  - Teaching prototype only; no payment, shipping, credentials, or external services.
+tasks:
+  - id: T-001
+    name: Define project skeleton and data model
+    type: code
+    requirements: [R-001, R-005, R-007, R-008, R-009, R-010]
+    depends_on: []
+    outputs: [src/bookstore/models.py, src/bookstore/storage.py]
+    acceptance: ["Models validate book, cart, and order data", "Local store saves and reloads records"]
+  - id: T-002
+    name: Implement catalog and search
+    type: code
+    requirements: [R-001, R-002, R-003, R-008]
+    depends_on: [T-001]
+    outputs: [src/bookstore/catalog.py]
+    acceptance: ["List books and search title or author", "No match returns an empty result"]
+  - id: T-003
+    name: Implement cart operations
+    type: code
+    requirements: [R-004]
+    depends_on: [T-001, T-002]
+    outputs: [src/bookstore/cart.py]
+    acceptance: ["Add, update, and remove lines", "Reject nonpositive quantities without mutation"]
+  - id: T-004
+    name: Implement atomic order submission
+    type: code
+    requirements: [R-005, R-006, R-007]
+    depends_on: [T-001, T-003]
+    outputs: [src/bookstore/orders.py]
+    acceptance: ["Success creates pending order and decrements stock", "Shortage rejects whole order without side effects"]
+  - id: T-005
+    name: Implement administrator operations
+    type: code
+    requirements: [R-008, R-009]
+    depends_on: [T-001, T-004]
+    outputs: [src/bookstore/admin.py]
+    acceptance: ["Admin can update books and process pending orders", "Invalid input and unknown order are reported"]
+  - id: T-006
+    name: Add workflow acceptance checks
+    type: test
+    requirements: [R-006, R-007, R-009, R-010, R-011]
+    depends_on: [T-002, T-003, T-004, T-005]
+    outputs: [tests/test_bookstore_acceptance.py]
+    acceptance: ["Cover success, shortage, admin, search, and persistence", "One local command returns failure if checks fail"]
+  - id: T-007
+    name: Add minimal interface and run guide
+    type: code
+    requirements: [R-001, R-002, R-003, R-004, R-005, R-009]
+    depends_on: [T-002, T-003, T-004, T-005]
+    outputs: [app.py, README.md]
+    acceptance: ["Reader can search, manage cart, and order", "Admin can manage books and process orders"]
+  - id: T-008
+    name: Conduct independent acceptance
+    type: human
+    requirements: [R-001, R-002, R-004, R-005, R-006, R-007, R-009, R-010, R-011]
+    depends_on: [T-006, T-007]
+    outputs: [acceptance/acceptance-record.md]
+    acceptance: ["Human records evidence for AT-01 through AT-04"]

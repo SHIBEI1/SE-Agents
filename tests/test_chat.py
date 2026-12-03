@@ -1,8 +1,9 @@
-from se_agents import deliberation as rules
-from se_agents.mock import mock_reply
-from se_agents.schemas import RunConfig
-from se_agents.service import Service
-from se_agents.workflow import saved_critiques
+from assignment1 import deliberation as rules
+
+from integration.mock import mock_reply
+from integration.schemas import RunConfig
+from integration.service import Service
+from integration.workflow import saved_critiques
 
 
 def test_chat_persists_clarifications_and_resumes(tmp_path):
@@ -73,7 +74,7 @@ def test_review_recovers_two_candidates_from_same_author(tmp_path, monkeypatch):
         assert [item["claim_id"] for item in result["reviews"]] == targets
         return result
 
-    monkeypatch.setattr("se_agents.models.mock_reply", reply)
+    monkeypatch.setattr("integration.models.mock_reply", reply)
     service = Service(tmp_path)
     run_id = service.create(
         "点餐系统\n目标用户：店员\n目标：提高点餐效率\n限制：四周完成",

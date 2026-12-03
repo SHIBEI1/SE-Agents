@@ -2,9 +2,9 @@ import sqlite3
 
 import pytest
 
-from se_agents.cli import demo
-from se_agents.schemas import RunConfig
-from se_agents.service import Busy, Service
+from integration.cli import demo
+from integration.schemas import RunConfig
+from integration.service import Busy, Service
 
 
 def test_legacy_names_and_deleting_a_task(tmp_path):

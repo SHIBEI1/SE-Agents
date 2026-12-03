@@ -1,10 +1,10 @@
 import pytest
+from assignment3.technical import Chapter
 
-from se_agents.models import ModelError, ModelRunner, configured_model
-from se_agents.reporting import export_markdown
-from se_agents.schemas import RunConfig
-from se_agents.service import Service
-from se_agents.technical import Chapter
+from integration.models import ModelError, ModelRunner, configured_model
+from integration.reporting import export_markdown
+from integration.schemas import RunConfig
+from integration.service import Service
 
 
 def test_configuration_requires_model_api(monkeypatch):
@@ -122,14 +122,14 @@ def test_report_resume_retries_exhausted_section_and_reuses_saved_output(tmp_pat
     service.store.begin(run_id)
     payload = {"当前章节": "数据模型与状态流转"}
     valid = {"content": "按物资编号关联借用记录和归还记录。" * 20}
-    monkeypatch.setattr("se_agents.models.mock_reply", lambda *args: {"content": "太短"})
+    monkeypatch.setattr("integration.models.mock_reply", lambda *args: {"content": "太短"})
 
     runner = ModelRunner(service.store, run_id, config)
     with pytest.raises(ModelError, match="文本为空"):
         runner.run("report_architecture", "tech", payload, Chapter)
     assert len(service.store.call_log(run_id)) == 3
 
-    monkeypatch.setattr("se_agents.models.mock_reply", lambda *args: valid)
+    monkeypatch.setattr("integration.models.mock_reply", lambda *args: valid)
     resumed = ModelRunner(service.store, run_id, config, resuming=True)
     assert resumed.run("report_architecture", "tech", payload, Chapter).content == valid["content"]
     assert resumed.run("report_architecture", "tech", payload, Chapter).content == valid["content"]

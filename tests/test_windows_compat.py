@@ -7,9 +7,10 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from assignment3 import project
 
-from se_agents import project, service, windows_io
-from se_agents.schemas import ProjectBuild
+from integration import service, windows_io
+from integration.schemas import ProjectBuild
 
 
 def test_worker_lock_blocks_another_process_and_releases(tmp_path):
@@ -17,7 +18,7 @@ def test_worker_lock_blocks_another_process_and_releases(tmp_path):
     script = """
 from pathlib import Path
 import sys
-from se_agents.service import Busy, Service
+from integration.service import Busy, Service
 workspace = Service(Path(sys.argv[1]))
 try:
     with workspace.worker_lock():
