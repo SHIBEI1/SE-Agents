@@ -52,27 +52,61 @@ def review_plan(plan, facts):
 def quality_decompose(specification, max_revisions=3, threshold=90):
     if not 0 <= max_revisions <= 3 or not 0 <= threshold <= 100:
         raise PlanError("修订次数须为 0–3，评分阈值须为 0–100")
-    plan = decompose(specification)
-    explicit_ids = set(re.findall(r"\bR-\d+\b", specification))
-    identity = (plan.get("plan_id"), plan.get("spec_id"),
-                explicit_ids or set(plan["requirement_ids"]))
-    history = []
-    for round_index in range(max_revisions + 1):
+    from typing import TypedDict
+    from langgraph.graph import END, START, StateGraph
+
+    class ReviewState(TypedDict, total=False):
+        plan: dict
+        identity: tuple
+        history: list
+        status: str
+
+    def decompose_node(state):
+        plan = decompose(specification)
+        explicit = set(re.findall(r"\bR-\d+\b", specification))
+        return {"plan": plan, "history": [],
+                "identity": (plan.get("plan_id"), plan.get("spec_id"),
+                             explicit or set(plan["requirement_ids"]))}
+
+    def review_node(state):
+        plan = state["plan"]
         validate_plan(plan)
-        if (plan.get("plan_id"), plan.get("spec_id"), set(plan["requirement_ids"])) != identity:
+        if (plan.get("plan_id"), plan.get("spec_id"), set(plan["requirement_ids"])) != state["identity"]:
             raise PlanError("计划编号、规格编号或需求集合与基线不一致")
         facts = metrics(plan)
         review = review_plan(plan, facts)
-        history.append({"round": round_index, "plan": plan, "metrics": facts, "review": review})
+        round_index = len(state["history"])
+        history = state["history"] + [
+            {"round": round_index, "plan": plan, "metrics": facts, "review": review}
+        ]
         if (review["score"] >= threshold and not facts["missing_implementation"]
                 and not facts["missing_verification"]):
-            return {"status": "awaiting_confirmation", "history": history, "plan": plan}
-        if round_index < max_revisions:
-            plan = request_json(
-                "Revise the plan using these findings and coverage gaps. Return the complete "
-                "plan object. Keep plan_id, spec_id and requirement_ids unchanged. "
-                + json.dumps(history[-1], ensure_ascii=False)
-            )
-            validate_plan(plan)
-            plan["specification"] = specification
-    return {"status": "needs_manual", "history": history, "plan": plan}
+            status = "awaiting_confirmation"
+        elif round_index >= max_revisions:
+            status = "needs_manual"
+        else:
+            status = "revise"
+        return {"history": history, "status": status}
+
+    def revision_node(state):
+        plan = request_json(
+            "Revise the plan using these findings and coverage gaps. Return the complete "
+            "plan object. Keep plan_id, spec_id and requirement_ids unchanged. "
+            + json.dumps(state["history"][-1], ensure_ascii=False)
+        )
+        validate_plan(plan)
+        plan["specification"] = specification
+        return {"plan": plan}
+
+    graph = StateGraph(ReviewState)
+    graph.add_node("decompose", decompose_node)
+    graph.add_node("review", review_node)
+    graph.add_node("revise", revision_node)
+    graph.add_edge(START, "decompose")
+    graph.add_edge("decompose", "review")
+    graph.add_conditional_edges("review", lambda state: state["status"], {
+        "revise": "revise", "awaiting_confirmation": END, "needs_manual": END,
+    })
+    graph.add_edge("revise", "review")
+    result = graph.compile().invoke({})
+    return {key: result[key] for key in ("status", "history", "plan")}

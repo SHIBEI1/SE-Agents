@@ -89,3 +89,4 @@ python -m pytest -q tests
     .\scripts\run.ps1 --plan data/todo-confirmed.json --db data/todo-confirmed.sqlite3 status
 
 确认后的计划可继续用 agent-run 或交给看板。审核记录本身不能作为 --plan 输入。
+`quality-decompose` 使用 LangGraph 状态图运行分解、审核和修订节点；人工确认与执行状态仍由原有命令和状态库处理。
