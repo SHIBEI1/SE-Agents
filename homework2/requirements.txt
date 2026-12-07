@@ -1,2 +1,0 @@
-PyYAML==6.0.4
-langgraph>=1,<2
