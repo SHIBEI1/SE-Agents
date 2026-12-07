@@ -26,10 +26,25 @@ def validate_answer(request: dict, answer: dict) -> None:
         edit = PlanEdit.model_validate(value.get("edit"))
         edited_plan(DevelopmentPlan.model_validate(payload["document"]), edit)
         return
+    if kind == "proposal_confirm" and value.get("action") == "provide_evidence":
+        if value.get("snapshot") != payload["snapshot"]:
+            raise ValueError("证据必须提交到当前方案版本。")
+        issue_id = value.get("issue_id")
+        if not isinstance(issue_id, str) or issue_id not in payload.get("evidence_targets", {}):
+            raise ValueError("请选择本方案仍待核查的事实异议。")
+        if value.get("verdict") not in ("supported", "refuted", "inconclusive") or any(
+            not isinstance(value.get(field), str) or not 1 <= len(value[field].strip()) <= 2400
+            for field in ("source", "excerpt")
+        ):
+            raise ValueError("请填写核查结论、可核对的来源和内容摘要。")
+        return
     if kind in APPROVAL_QUESTIONS:
         if type(value.get("approve")) is not bool or value.get("snapshot") != payload["snapshot"]:
             raise ValueError("确认必须对应当前规格或任务计划版本。")
         if value["approve"] and payload.get("approval_blocked"):
+            if kind == "proposal_confirm":
+                blockers = " ".join(payload.get("approval_blocking_reasons", []))
+                raise ValueError(f"当前方案签署未通过，请补充材料或退回修改。{blockers}")
             raise ValueError("计划还有重大评审问题，请提交修改意见后重新评审。")
         if value["approve"] and payload.get("needs_risk_ack") and value.get("risk_ack") is not True:
             raise ValueError("请先查看并确认遗留风险。")
@@ -38,6 +53,15 @@ def validate_answer(request: dict, answer: dict) -> None:
             raise ValueError("修改意见须为最多 2400 字符的文本。")
         if not value["approve"] and not feedback.strip():
             raise ValueError("退回时请填写修改意见。")
+        if kind == "proposal_confirm" and not value["approve"] and "feedback_scope" in value:
+            scope = value["feedback_scope"]
+            if scope not in ("auto", "goal", "scope", "candidate", "technical", "wording"):
+                raise ValueError("请选择有效的修改范围。")
+            if option_id := value.get("option_id"):
+                if scope not in ("candidate", "technical") or (
+                    not isinstance(option_id, str) or option_id not in payload.get("feedback_options", {})
+                ):
+                    raise ValueError("指定的候选不存在或与修改范围不匹配。")
     elif kind in DEVELOPMENT_QUESTIONS:
         reply = value.get("reply")
         if not isinstance(reply, str) or not 1 <= len(reply.strip()) <= 2400:

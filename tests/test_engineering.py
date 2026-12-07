@@ -219,6 +219,34 @@ def test_full_flow_reaches_requirements_design_and_plan(tmp_path, engineering_re
     assert any(phase == "diverge" for phase, _ in engineering_replies)
 
 
+def test_assignment1_confirmed_requirements_cannot_be_rewritten(tmp_path, engineering_replies, monkeypatch):
+    from integration import models
+
+    previous = models.mock_reply
+
+    def reply(stage, role, payload):
+        result = previous(stage, role, payload)
+        if stage == "engineering_design":
+            result["requirements"][0]["acceptance"] = "改变已确认的验收标准"
+        return result
+
+    monkeypatch.setattr(models, "mock_reply", reply)
+    service = Service(tmp_path)
+    run = service.create(
+        "目标用户：学生\n目标：便于查询\n限制：四周完成",
+        RunConfig(workflow_mode="full", chat_mode=True),
+    )
+    assert service.execute(run)["status"] == "waiting_input"
+    assert approve(service, run)["status"] == "waiting_input"
+    approved_baseline = service.store.board(run).engineering.requirements
+    row = approve(service, run)
+    assert row["status"] == "failed" and "不能改写需求基线" in row["error"]
+    board = service.store.board(run)
+    assert board.engineering.requirements == approved_baseline
+    assert board.engineering.requirements_approval and board.deliberation.trace
+    assert board.engineering.design is None and board.engineering.plan is None
+
+
 def test_returned_proposal_reruns_with_feedback_and_fresh_confirmation(
     tmp_path, engineering_replies, monkeypatch,
 ):
@@ -236,7 +264,7 @@ def test_returned_proposal_reruns_with_feedback_and_fresh_confirmation(
     service = Service(tmp_path)
     run = service.create(
         "校园工具\n目标用户：学生\n目标：便于查询\n限制：四周完成",
-        RunConfig(workflow_mode="full", chat_mode=True),
+        RunConfig(workflow_mode="full", chat_mode=True, deliberation_mode="negotiation"),
     )
     assert service.execute(run)["status"] == "waiting_input"
     first = service.request(run)
@@ -281,8 +309,9 @@ def test_all_blocked_recommendation_preserves_unverified_facts(
     assert request["kind"] == "proposal_confirm"
     assert request["payload"]["needs_risk_ack"]
     board = service.store.board(run)
-    assert len(board.shortlist) == 4
-    assert {len(score.assessments) for score in board.scores.values()} == {4}
+    assert len(board.shortlist) == 3
+    assert {len(score.assessments) for score in board.scores.values()} == {3}
+    assert sum(option.status == "merged" for option in board.options) == 1
     assert board.proposal and board.proposal_review_issues
     assert not board.evidence
     assert all(a.status == "unverified" for option in board.options for a in option.assumptions)
@@ -614,7 +643,8 @@ def test_twelve_candidates_score_in_batches_and_resume_after_invalid_reference(
     service = Service(tmp_path)
     run = service.create(
         "校园工具\n目标用户：学生\n目标：便于查询\n限制：四周完成",
-        RunConfig(workflow_mode="full", chat_mode=True, max_tokens=800_000),
+        RunConfig(workflow_mode="full", chat_mode=True, max_tokens=800_000,
+                  deliberation_mode="negotiation"),
     )
     row = service.execute(run)
     assert row["status"] == "failed" and row["stage"] == "score"
@@ -667,7 +697,8 @@ def test_review_batches_resume_and_allow_omitted_empty_assumption_checks(
     service = Service(tmp_path)
     run = service.create(
         "校园工具\n目标用户：学生\n目标：便于查询\n限制：四周完成",
-        RunConfig(workflow_mode="full", chat_mode=True, max_tokens=800_000),
+        RunConfig(workflow_mode="full", chat_mode=True, max_tokens=800_000,
+                  deliberation_mode="negotiation"),
     )
     failed = service.execute(run)
     assert failed["status"] == "failed" and failed["stage"] == "critique"
@@ -738,7 +769,8 @@ def test_missing_critic_checks_are_reviewed_individually_and_resume(tmp_path, mo
     service = Service(tmp_path)
     run = service.create(
         "校园工具\n目标用户：学生\n目标：便于查询\n限制：四周完成",
-        RunConfig(workflow_mode="full", chat_mode=True, max_calls=100, max_tokens=800_000),
+        RunConfig(workflow_mode="full", chat_mode=True, max_calls=100, max_tokens=800_000,
+                  deliberation_mode="negotiation"),
     )
     first = service.execute(run)
     assert first["status"] == "failed" and "补查关键假设" in first["error"]
@@ -756,5 +788,6 @@ def test_missing_critic_checks_are_reviewed_individually_and_resume(tmp_path, mo
     assert any(issue.kind == "tradeoff" for issue in critic.objections)
     for assumption_id in checked_ids:
         issue = next(item for item in board.objections if item.assumption_id == assumption_id)
-        assert issue.author == "devil" and issue.status == "needs_evidence"
+        assert issue.author == "devil" and issue.status == "awaiting_evidence"
+        assert issue.transitions[-1].to_status == "awaiting_evidence"
         assert "抽查五组" in issue.action

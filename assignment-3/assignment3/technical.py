@@ -2,14 +2,21 @@ from __future__ import annotations
 
 from typing import Annotated, ClassVar, Literal
 
+from assignment1.scope_contract import (
+    clause_present,
+    ruling_clauses,
+    validate_ruling_requirements,
+    validate_ruling_text,
+)
+from assignment1.traceability import approved_rulings
 from pydantic import Field, StringConstraints, field_validator
 
 from integration.models import ModelError, ModelRunner
+from integration.planning import Reference, SpecRequirement
 from integration.schemas import Blackboard, Record, TechnicalReport, Text
 from integration.storage import BudgetLimit
 
 Section = Annotated[str, StringConstraints(strip_whitespace=True, min_length=160, max_length=4800)]
-RequirementId = Annotated[str, StringConstraints(pattern=r"^R[0-9]{2}$")]
 
 SCOPE = {
     "目标、角色与版本范围": "描述业务问题、角色与权限边界、首版与后续范围，以及可衡量的目标。",
@@ -55,7 +62,7 @@ class Assumption(Record):
 
 
 class Requirement(Record):
-    id: RequirementId
+    id: Reference
     priority: Literal["必须", "建议", "可选"]
     actor: Text
     behavior: Text
@@ -69,7 +76,7 @@ class Scope(Chapters):
 
 
 class TestCase(Record):
-    requirements: list[RequirementId] = Field(min_length=1)
+    requirements: list[Reference] = Field(min_length=1)
     scenario: Text
     action: Text
     expected: Text
@@ -147,7 +154,21 @@ def context(board: Blackboard) -> dict:
 
 def build_report(model: ModelRunner, board: Blackboard) -> tuple[TechnicalReport, bool]:
     source = context(board)
+    rulings = approved_rulings(board)
+    bindings = {ref: {row.requirement_id for row in board.deliberation.trace.links if ref in row.source_ids}
+                for ref in rulings}
+    if rulings:
+        source["必须落实的重大裁决"] = {
+            ref: {"裁决": choice, "需求编号": sorted(bindings[ref])} for ref, choice in rulings.items()
+        }
+        source["裁决写入规则"] = "照录已确认需求编号。裁决触发、行为和退路必须保留在需求、验收与测试结果。"
+
+    def check_ruling_text(surfaces: dict[str, str]) -> None:
+        for ref, choice in rulings.items():
+            validate_ruling_text(ref, choice, surfaces.items())
+
     model.store.set_stage(model.run_id, "report_scope")
+
     def check_scope(part):
         validate_scope(part)
         if board.engineering and board.engineering.requirements:
@@ -155,6 +176,14 @@ def build_report(model: ModelRunner, board: Blackboard) -> tuple[TechnicalReport
             expected = {item.id for item in baseline}
             if {item.id for item in part.requirements} != expected:
                 raise ValueError("报告需求编号必须与已确认的需求基线一致。")
+        check_ruling_text(part.sections | {item.id: f"{item.behavior}。{item.acceptance}"
+                                         for item in part.requirements})
+        for ref, choice in rulings.items():
+            validate_ruling_requirements(ref, choice, (
+                SpecRequirement(id=item.id, priority="Must", description=item.behavior, acceptance=item.acceptance)
+                for item in part.requirements if item.id in bindings[ref] and item.priority == "必须"
+            ))
+
     scope = model.run("report_scope", "pm", {"输入": source, "目录": SCOPE}, Scope, check_scope)
     model.store.set_stage(model.run_id, "report_architecture")
     architecture = {}
@@ -167,25 +196,43 @@ def build_report(model: ModelRunner, board: Blackboard) -> tuple[TechnicalReport
                 "已有架构章节": architecture,
                 "当前章节": title,
                 "章节要求": instruction,
+                **({"必须落实的重大裁决": source["必须落实的重大裁决"]} if rulings else {}),
             },
             Chapter,
+            lambda part, name=title: check_ruling_text({name: part.content}),
         )
         architecture[title] = chapter.content
     model.store.set_stage(model.run_id, "report_delivery")
+    def check_plan(part: Chapters) -> None:
+        require_sections(part, DELIVERY)
+        check_ruling_text(part.sections)
+
     plan = model.run(
         "report_delivery",
         "user",
-        {"已定需求": scope.model_dump(), "架构": architecture, "目录": DELIVERY},
+        {"已定需求": scope.model_dump(), "架构": architecture, "目录": DELIVERY,
+         **({"必须落实的重大裁决": source["必须落实的重大裁决"]} if rulings else {})},
         Chapters,
-        lambda part: require_sections(part, DELIVERY),
+        check_plan,
     )
     model.store.set_stage(model.run_id, "report_tests")
+    def check_tests(part: Delivery) -> None:
+        validate_delivery(part, scope.requirements)
+        check_ruling_text({f"测试 {index}": f"{item.scenario}。{item.action}。{item.expected}"
+                           for index, item in enumerate(part.tests, 1)})
+        for ref, choice in rulings.items():
+            expected = [item.expected for item in part.tests if bindings[ref].intersection(item.requirements)]
+            for clause in ruling_clauses(choice):
+                if not any(clause_present(clause, text) for text in expected):
+                    raise ValueError(f"裁决 {ref} 的条款「{clause}」缺少对应测试预期。")
+
     delivery = model.run(
         "report_tests",
         "user",
-        {"需求": [item.model_dump() for item in scope.requirements], "架构": architecture},
+        {"需求": [item.model_dump() for item in scope.requirements], "架构": architecture,
+         **({"必须落实的重大裁决": source["必须落实的重大裁决"]} if rulings else {})},
         Delivery,
-        lambda part: validate_delivery(part, scope.requirements),
+        check_tests,
     )
     model.store.set_stage(model.run_id, "report_review")
     review_error = None

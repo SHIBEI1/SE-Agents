@@ -1,0 +1,405 @@
+from __future__ import annotations
+
+from collections import defaultdict
+from typing import Literal
+
+from pydantic import Field
+
+from assignment1.argumentation import contributors, move_objection, option_ref, record_event
+from assignment1.options import core, inherit_assumptions, next_id
+from integration.schemas import (
+    Blackboard,
+    Claim,
+    Decision,
+    Objection,
+    Option,
+    OptionSeed,
+    Record,
+    Role,
+    Text,
+)
+
+MAX_ISSUES_PER_OPTION = 6
+REVIEWABLE_KINDS = {"technical", "tradeoff", "resource"}
+
+
+class Response(Record):
+    issue_id: str
+    action: Literal["accept", "counter", "request_evidence", "revise"]
+    content: Text
+    rationale: Text
+
+
+class Responses(Record):
+    responses: list[Response]
+    revision: OptionSeed | None = None
+
+
+class RevisionDesign(Record):
+    option: OptionSeed | None = None
+    rationale: Text
+
+
+class Finding(Record):
+    issue_id: str
+    verdict: Literal["resolved", "rejected", "retained"]
+    rationale: Text
+    evidence_ids: list[str] = Field(default_factory=list)
+    revision_quote: Text | None = None
+
+
+class RevisionReview(Record):
+    findings: list[Finding]
+
+
+def author(board: Blackboard, option: Option) -> Role:
+    claims = {item.id: item for item in board.claims}
+    return claims[option.claim_ids[0]].author
+
+
+def reviewer(board: Blackboard, option: Option, issue: Objection) -> Role | None:
+    available = {"devil", "tech", "user"} if issue.severity == "major" else {"devil", "tech", "user", "pm"}
+    available -= contributors(board, option)
+    if issue.author in available:
+        return issue.author
+    return next((role for role in ("devil", "tech", "user", "pm") if role in available), None)
+
+
+def current_rulings(board: Blackboard, option: Option) -> dict[str, Decision]:
+    return {
+        item.value["issue_id"]: item for item in board.decisions
+        if item.kind == "resolve" and item.actor in {"human", "demo"}
+        and item.value.get("issue_id") and item.value.get("option_id") == option.id
+        and item.value.get("option_version") == option.version and item.value.get("choice")
+    }
+
+
+def related_evidence(board: Blackboard, option: Option, issue: Objection) -> set[str]:
+    refs = {ref for a in option.assumptions if a.id == issue.assumption_id for ref in a.evidence_ids}
+    if issue.evidence_id and (option.version == 1 or any(
+        event.type == "EVIDENCE" and event.option_id == option.id and event.option_version == option.version
+        and issue.id in event.target_ids and issue.evidence_id in event.evidence_ids
+        for event in board.deliberation.events
+    )):
+        refs.add(issue.evidence_id)
+    return refs
+
+
+def pending(
+    board: Blackboard, *, include_minor: bool = False, only: set[str] | None = None,
+) -> dict[str, list[Objection]]:
+    by_option = defaultdict(list)
+    active = {item.id for item in board.options if item.status not in {"rejected", "merged", "superseded"}}
+    scope = only if only is not None else set(board.shortlist)
+    if scope or only is not None:
+        active &= scope
+    minor = None
+    for issue in board.objections:
+        if issue.option_id not in active:
+            continue
+        if issue.status not in {"open", "retained"}:
+            continue
+        if issue.severity == "major" and issue.kind in REVIEWABLE_KINDS:
+            by_option[issue.option_id].append(issue)
+        elif include_minor and minor is None and (
+            issue.severity == "minor" and issue.kind in {"tradeoff", "value"} and issue.status == "open"
+        ):
+            minor = issue
+    if minor is not None:
+        by_option[minor.option_id].append(minor)
+    return {
+        ref: sorted(issues, key=lambda item: (item.severity != "major", item.status != "open", item.id))[
+            :MAX_ISSUES_PER_OPTION
+        ]
+        for ref, issues in by_option.items()
+    }
+
+
+def route_new_objections(board: Blackboard) -> None:
+    options = {item.id: item for item in board.options}
+    for issue in board.objections:
+        if issue.status != "open":
+            continue
+        if issue.kind == "factual":
+            move_objection(
+                board, issue, options[issue.option_id], "awaiting_evidence", "program",
+                "需要登记可核查的事实证据。",
+            )
+        if issue.severity == "major" and issue.kind in {"value", "requirement"}:
+            move_objection(
+                board, issue, options[issue.option_id], "escalated", "program",
+                "该取舍影响用户目标或需求，需要人工裁决。",
+            )
+
+
+def context(board: Blackboard, option: Option, issues: list[Objection], *, independent_review: bool = False) -> dict:
+    refs = {issue.id for issue in issues}
+    evidence_ids = set().union(*(related_evidence(board, option, issue) for issue in issues))
+    rulings = current_rulings(board, option)
+    events = [
+        event for event in board.deliberation.events
+        if event.option_id == option.id and refs.intersection(event.target_ids)
+        and (not independent_review or event.option_version == option.version or event.relation == "responds_to")
+    ]
+    if board.deliberation.problem:
+        fields = {"author", "option_version", "relation", "target_ids", "content", "rationale", "evidence_ids"}
+        covered = set()
+        history = []
+        for event in reversed(events):
+            # The issue record already includes the original challenge.
+            if event.relation == "attacks" and event.type == "CHALLENGE":
+                continue
+            bindings = {(ref, event.relation) for ref in refs.intersection(event.target_ids)}
+            if bindings - covered:
+                history.append(event.model_dump(include=fields))
+                covered.update(bindings)
+        history.reverse()
+        candidate = option.model_dump(exclude={
+            "claim_ids", "parent_option_ids", "parent_versions", "change_reason", "merged_into",
+        })
+        if independent_review:
+            for field in ("value", "benefits", "exploration_choices", "addressed_problem_ids", "elimination_reason"):
+                candidate.pop(field)
+            referenced = {issue.assumption_id for issue in issues}
+            for item in candidate["assumptions"]:
+                if item["id"] not in referenced:
+                    item.pop("verification_plan")
+                    item.pop("option_id")
+    else:
+        history = [event.model_dump() for event in events[-12:]]
+        candidate = option.model_dump()
+    return {
+        "goal": board.frame.goal,
+        "constraints": board.frame.constraints,
+        "option": candidate,
+        "issues": [{**item.model_dump(exclude={"transitions"}),
+                    "decision_id": rulings[item.id].id if item.id in rulings else None} for item in issues],
+        **({"required_issue_ids": [item.id for item in issues]} if independent_review else {}),
+        **({"rulings": [ruling.model_dump() for ref, ruling in rulings.items() if ref in refs]}
+           if rulings else {}),
+        "evidence": [e.model_dump() for e in board.evidence if e.id in evidence_ids],
+        "history": history,
+        "round": board.deliberation.negotiation_round,
+    }
+
+
+def validate_response(option: Option, issues: list[Objection], result: Responses) -> None:
+    ids = [item.issue_id for item in result.responses]
+    if len(ids) != len(issues) or set(ids) != {item.id for item in issues}:
+        raise ValueError("提案者必须逐条回应本批实际异议。")
+    needs_revision = any(item.action == "revise" for item in result.responses)
+    if not needs_revision and result.revision is not None:
+        raise ValueError("只有提出 revise 回应时可以附带候选修订。")
+    if result.revision and core(result.revision) == core(option):
+        raise ValueError("修订必须改变核心机制或功能，仅修改措辞无效。")
+
+
+def grounded_responses(option: Option, issues: list[Objection], result: Responses) -> Responses:
+    known = {item.id for item in issues}
+    indexed = {}
+    for response in result.responses:
+        if response.issue_id in known:
+            indexed.setdefault(response.issue_id, response)
+    if not indexed:
+        raise ValueError("回应未引用本轮提出的任何实际异议。")
+    revision = result.revision if any(row.action == "revise" for row in indexed.values()) else None
+    grounded = Responses(responses=list(indexed.values()), revision=revision)
+    validate_response(option, [issue for issue in issues if issue.id in indexed], grounded)
+    return grounded
+
+
+def record_responses(
+    board: Blackboard, option: Option, issues: list[Objection], result: Responses,
+) -> None:
+    validate_response(option, issues, result)
+    options = {item.id: item for item in issues}
+    role = author(board, option)
+    for item in result.responses:
+        issue = options[item.issue_id]
+        record_event(
+            board, option, author=role,
+            kind="COUNTER" if item.action == "counter" else "RESPOND", relation="responds_to",
+            targets=[issue.id, option_ref(option)], content=item.content, rationale=item.rationale,
+        )
+        move_objection(board, issue, option, "proposed", role, item.rationale)
+        status = "awaiting_evidence" if item.action == "request_evidence" else "awaiting_review"
+        move_objection(board, issue, option, status, "program", item.content)
+    if result.revision:
+        board.deliberation.pending_revisions[option.id] = result.revision
+    requests = [item.issue_id for item in result.responses if item.action == "revise"]
+    if requests:
+        board.deliberation.pending_revision_requests[option.id] = requests
+
+
+def revise_options(board: Blackboard) -> None:
+    ledger = board.deliberation
+    for old in list(board.options):
+        seed = ledger.pending_revisions.get(old.id)
+        if seed is None:
+            continue
+        addressed_ids = ledger.pending_revision_requests.get(old.id, [])
+        responses = [
+            event for event in ledger.events if event.option_id == old.id
+            and event.option_version == old.version and event.round_id == ledger.negotiation_round
+            and event.relation == "responds_to"
+            and set(addressed_ids).intersection(event.target_ids)
+        ]
+        changes = "；".join(dict.fromkeys(event.content for event in responses))[:2400]
+        apply_revision(board, old, seed, changes or "依据已登记的修订请求更新设计。",
+                       [*addressed_ids, *(item.id for item in responses)])
+    ledger.pending_revisions.clear()
+    ledger.pending_revision_requests.clear()
+    route_new_objections(board)
+
+
+def apply_revision(
+    board: Blackboard, old: Option, seed: OptionSeed, changes: str, sources: list[str],
+) -> None:
+    ledger = board.deliberation
+    version = old.version + 1
+    ledger.option_history.append(old.model_copy(update={
+        "status": "superseded", "elimination_reason": f"由 {old.id}@v{version} 替换",
+    }, deep=True))
+    payload = old.model_dump(include=set(OptionSeed.model_fields) - {"assumptions"})
+    payload.update(seed.model_dump(exclude_unset=True, exclude={"assumptions"}))
+    new = Option(
+        **payload, id=old.id, version=version,
+        claim_ids=old.claim_ids.copy(), parent_option_ids=[old.id],
+        parent_versions={old.id: old.version}, change_reason=changes,
+        assumptions=inherit_assumptions(old.id, version, seed.assumptions, old.assumptions),
+        inherited_limitations=old.inherited_limitations.copy(),
+    )
+    board.options[board.options.index(old)] = new
+    affected = [row for row in ledger.semantic_relations if old.id in (row.left_id, row.right_id)]
+    ledger.semantic_history.extend(affected)
+    for row in affected:
+        ledger.semantic_relations.remove(row)
+    claim = Claim(
+        id=next_id(board, "CLM", len(board.claims) + 1), author=author(board, old),
+        option_id=new.id, option_version=version, rationale=changes,
+    )
+    board.claims.append(claim)
+    new.claim_ids.insert(0, claim.id)
+    record_event(
+        board, new, author=claim.author, kind="REVISE", relation="revises",
+        targets=[option_ref(old), claim.id, *sources], content=new.approach, rationale=changes,
+    )
+    retained_assumptions = {item.id for item in new.assumptions}
+    removed_issues = [
+        issue for issue in board.objections if issue.option_id == new.id
+        and issue.assumption_id and issue.assumption_id not in retained_assumptions
+    ]
+    ledger.objection_history.extend(removed_issues)
+    for issue in removed_issues:
+        board.objections.remove(issue)
+    for issue in board.objections:
+        if issue.option_id != new.id:
+            continue
+        issue.decision_id = None
+        if issue.status in {"awaiting_review", "awaiting_evidence", "escalated", "open"}:
+            issue.option_version = version
+        else:
+            move_objection(
+                board, issue, new, "awaiting_review", "program",
+                "方案已进入新版本，原裁决需要复核。", reconsidering=True,
+            )
+    reviewed_assumptions = {item.assumption_id for item in board.objections}
+    for assumption in new.assumptions:
+        if not assumption.critical or assumption.id in reviewed_assumptions:
+            continue
+        issue = Objection(
+            id=next_id(board, "OBJ", len(board.objections) + len(ledger.objection_history) + 1),
+            author="program", option_id=new.id, option_version=version, assumption_id=assumption.id,
+            kind="factual", severity="major", reason=assumption.statement,
+            action=assumption.verification_plan, target_ids=[option_ref(new), assumption.id],
+        )
+        board.objections.append(issue)
+        record_event(
+            board, new, author="program", kind="CHALLENGE", relation="attacks",
+            targets=[issue.id, *issue.target_ids], content=issue.reason, rationale=issue.action,
+        )
+    for role, scorecard in list(board.scores.items()):
+        remaining = [item for item in scorecard.assessments if item.option_id != new.id]
+        if remaining:
+            board.scores[role] = scorecard.model_copy(update={"assessments": remaining})
+        else:
+            del board.scores[role]
+    for decision in ledger.design_decisions:
+        if decision.selected_option == new.id and decision.option_version == old.version:
+            decision.status = "superseded"
+    if board.proposal and board.proposal.option_id == new.id:
+        board.proposal = None
+        board.signoffs.clear()
+        board.review_snapshot_hash = None
+
+
+def validate_review(board: Blackboard, issues: list[Objection], result: RevisionReview) -> None:
+    known = {item.id: item for item in issues}
+    ids = [item.issue_id for item in result.findings]
+    if len(ids) != len(known) or set(ids) != known.keys():
+        raise ValueError(f"复核必须逐条引用给定异议：{'、'.join(known)}。")
+    evidence = {item.id: item for item in board.evidence}
+    for item in result.findings:
+        issue = known[item.issue_id]
+        option = next(o for o in board.options if o.id == issue.option_id)
+        if issue.option_version != option.version or issue.status != "awaiting_review":
+            raise ValueError("复核只能处理当前候选版本中待复核的异议。")
+        relevant = related_evidence(board, option, issue)
+        if not set(item.evidence_ids) <= (evidence.keys() & relevant):
+            raise ValueError("复核只可引用当前方案或异议所关联的证据。")
+
+
+def grounded_revision(board: Blackboard, option: Option, issue: Objection, quote: str | None) -> bool:
+    if not quote or len(quote) < 4 or not any(
+        event.type == "REVISE" and event.option_id == option.id and event.option_version == option.version
+        and issue.id in event.target_ids for event in board.deliberation.events
+    ):
+        return False
+    prior = next((item for item in reversed(board.deliberation.option_history)
+                  if item.id == option.id and item.version == option.version - 1), None)
+    if prior is None:
+        return False
+
+    def contains(item: Option) -> bool:
+        return any(quote in text for text in
+                   (item.approach, *item.features, item.limitations, *item.implementation_path,
+                    item.validation_plan or ""))
+
+    return contains(option) and not contains(prior)
+
+
+def update_objections(
+    board: Blackboard, option: Option, issues: list[Objection], role: Role, result: RevisionReview,
+) -> None:
+    validate_review(board, issues, result)
+    known = {item.id: item for item in issues}
+    if any(issue.option_id != option.id or issue.option_version != option.version
+           or reviewer(board, option, issue) != role for issue in issues):
+        raise ValueError("只接受当前版本的原异议方或指定独立角色复核。")
+    supported = {e.id for e in board.evidence if e.judgment == "supported"}
+    for item in result.findings:
+        issue = known[item.issue_id]
+        action = item.verdict
+        rationale = item.rationale
+        if issue.kind == "factual":
+            assumption = next((a for a in option.assumptions if a.id == issue.assumption_id), None)
+            relevant = related_evidence(board, option, issue)
+            if not item.evidence_ids or not set(item.evidence_ids) <= (relevant & supported):
+                action, rationale = "awaiting_evidence", "缺少与当前假设对应的支持性证据。"
+            elif assumption and action in {"resolved", "rejected"}:
+                assumption.status = "supported"
+        if issue.kind in {"value", "requirement"} and issue.severity == "major":
+            action, rationale = "escalated", "新版本仍需由用户裁决此取舍。"
+        if action in {"resolved", "rejected"} and issue.severity == "major" and issue.kind in REVIEWABLE_KINDS:
+            if not (set(item.evidence_ids) & supported or grounded_revision(board, option, issue, item.revision_quote)):
+                action, rationale = "retained", "缺少与此异议直接关联的新版改动或支持性证据。"
+        move_objection(
+            board, issue, option, action, role, rationale, reviewer=role,
+            evidence_ids=tuple(item.evidence_ids),
+        )
+        closed = action in {"resolved", "rejected"}
+        record_event(
+            board, option, author=role, kind="ACCEPT" if closed else "REJECT",
+            relation="resolves" if closed else "attacks", targets=[issue.id, option_ref(option)],
+            content=action, rationale=rationale, evidence_ids=list(item.evidence_ids),
+        )

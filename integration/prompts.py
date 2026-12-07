@@ -6,6 +6,109 @@ ROLES = {
 }
 
 TASKS = {
+    "benchmark_direct_spec": (
+        "根据给出的用户想法与固定框定，一次性产出可实施的设计规格。"
+        "按实际内容给出唯一需求编号和 Must/Should/Could 优先级，每条 Must 含可检验的验收标准。"
+        "模块关联有效需求，接口契约指向真实模块。保留用户硬约束，标明未经验证的假设。"
+        "用需要的字段直接返回 JSON。"
+    ),
+    "feedback_impact": (
+        "依据用户退回意见选择影响范围。改变核心结果用 goal，改变边界或强制限制用 scope，"
+        "修改候选功能用 candidate，保持功能清单但改实现用 technical，只改表达用 wording。"
+        "不可把一般性设计反馈扩大成核心目标改变。candidate 或 technical 指定目标候选；"
+        "未点名时限于当前选中候选。goal 或 scope 的 replacement 须逐字摘录新的目标或限制。"
+    ),
+    "revise_feedback_option": (
+        "针对所给用户修改意见修订这一候选，保留其余合适的功能、问题引用、探索选择与风险。"
+        "technical 范围保持功能清单逐字不变，仅改变实现和相关验证。"
+        "提交完整 option 及明确 reason，现有证据仍须标明适用前提，勿只改措辞。"
+    ),
+    "revise_feedback_wording": (
+        "只改用户要求调整的可编辑章节的表达。输出 sections，其键必须来自输入，"
+        "保留已有范围、机制、风险、假设和结论，不能引入或删除设计决定。"
+    ),
+    "problem_explore": (
+        "独立探索问题空间，不提出候选解法。找出实际目标、利益相关者和场景、现有做法的疼点、"
+        "隐性需求、可能错误的假设、资源/范围约束与成功指标，按 observations 的类别填写。"
+        "origin=user 的 text 和 quote 必须相同且逐字出自 source_ids 对应来源。"
+        "推演用 inference，待核查假设用 hypothesis，不能把推演当用户事实。"
+        "仅在核心目标或范围存在会改变设计的歧义时提供 ambiguity。"
+    ),
+    "problem_definition": (
+        "综合各角色独立观察，输出一条 statement 及关联目标、场景、非目标、偏好、假设、成功标准。"
+        "origin=user 的 text 和 quote 必须逐字相同并引用真实用户来源，其他观察可引用 VIEW 编号。"
+        "hard_constraints 仅来自用户明确的强制约束，软约束与偏好另列。"
+        "只有核心目标或范围的不同理解会决定首版方向时提出一条 question。"
+        "已明确的目标和范围不应重复追问。若已得到人工澄清，仅当用户原文相互冲突且阻止确定首版时保留提问。"
+        "这种冲突的 question_conflicts 引用至少两条不同 source_id 和逐字 quote；"
+        "技术细节和可验证默认值放入推断或假设。"
+        "按当前项目选择若干最影响设计的探索维度，每维提供 2–5 个机制不同的选择。"
+        "成功标准写可观察的变化或测试方法。不要枚举维度的笛卡儿积。"
+    ),
+    "semantic_cluster": (
+        "按 pairs 原顺序逐条输出两侧的真实候选编号、关系和简短设计依据。"
+        "每组理由只写一句。仅 DUPLICATE 提供 feature_matches，其他关系填空数组。"
+        "DUPLICATE 表示相同机制和功能范围，给出所有功能的一一对应下标，从 1 开始。"
+        "互补用 COMPLEMENTARY，实质不同用 DISTINCT，选择互相排斥用 CONFLICTING。"
+        "补充功能、数据策略或交互有重要差异时，不能标记为重复。"
+    ),
+    "supplement_divergence": (
+        "根据 coverage 和未覆盖目标、维度、约束失败原因，只补当前缺口。"
+        "根据 exploration_strategy 和 strategy_focus 先尝试尚少覆盖的选项，保留硬约束。"
+        "返回零到两个可行方向，kind 可以是 new、extend、revise 或 combine。"
+        "用实际问题、维度和选项 ID，写清机制、费用、验证路径与为什么是新增贡献。"
+        "如果约束只允许已有方向或没有可行补充，返回空 fusions。"
+    ),
+    "score_feedback": (
+        "按自己的首轮意见逐项复核给定候选及分歧维度。评分越高表示价值越强、可行性越高、"
+        "成本越能承受、目标越匹配或风险越可控。缺乏足够信息的分数仍用 null。"
+        "保持原分或返回有依据的调整，并在 reason 说明。调整时引用相关 evidence_ids 或逐字摘录"
+        "当前设计/异议中的 basis_quote（至少四个非空字符），解释它如何具体影响该分值。"
+        "其他角色的数值高低本身不构成改变评分的依据。"
+    ),
+    "synthesize": (
+        "参考关系与覆盖范围：互补方案可 combine（2–3 个父方案），"
+        "exploration_strategy 和 strategy_focus 用于决定本轮关注的设计缺口。"
+        "可以 extend 或 revise（1 个父方案），也可补 new（无父方案）。"
+        "parent_option_ids 只从 options 的 id 逐字复制，new 填空数组。顶层只输出 fusions。"
+        "最多两个方向，每条说明如何产生实质变化。直接冲突的机制不得拼接。"
+        "option 给出完整方案，保留适用的风险，并引用实际探索选项和问题编号。"
+        "不要仅修改措辞，也不要为了凑数而生成候选。"
+    ),
+    "feasibility_gate": (
+        "给每个实际 option_id 及 version 逐项检查给出的 constraint_id。"
+        "每条 rationale 用一个短句，仅写关键设计机制、冲突或缺少的验证。"
+        "设计机制在文本上即可推出满足时，用 PASS 和 design，写出对应机制。"
+        "需要权限、测试、外部资源或时限等事实且资料不全时，用 UNKNOWN 和 unverified。"
+        "明确违反某个约束时用 FAIL。evidence 只能引用输入中对应方案的登记证据。"
+        "不得把分析意见描述为已完成真实验证。"
+    ),
+    "respond": (
+        "你正在回应自己提出的候选。逐项引用实际 issue_id，提出具体回应和依据。"
+        "可选 accept、counter、request_evidence 或 revise。需要修订时在 content 写明打算改变的机制，"
+        "由下一阶段落实完整候选。revision 填 null。只作回应，不宣布异议已关闭。"
+    ),
+    "revise_option_design": (
+        "落实当前版本收到的修订请求和提案者回应。给出 rationale，"
+        "以及保留其他功能、硬约束与风险的完整 option。features 最多八项，可合并同类描述。"
+        "保留仍适用的问题引用和探索选择。每个 addressed_problem_ids 只复制 problem_items 的键且不得重复。"
+        "exploration_choices 只填写输入中实际的维度和该维度下的选项编号。"
+        "如果没有可实施的实质修改，option 填 null 并解释剩余阻塞。"
+    ),
+    "review_revision": (
+        "作为独立角色逐条检查当前方案版本、回应与证据。findings 每项 issue_id 逐字复制自 "
+        "required_issue_ids，每个编号恰好一次。其他历史或关联编号不作为本批结论。"
+        "每条 rationale 用一至两句指出设计如何处理该异议，"
+        "并给出 resolved、rejected 或 retained。缺少证据、缺少实质修订或问题仍存在时保留。"
+        "只有实际提供的证据可以引用，禁止把没有验证的事实写成已验证。"
+        "若重大设计异议因版本修订而关闭，在 revision_quote 中逐字摘录为该异议新增的机制或验收条款。"
+        "rulings 仅包含当前版本裁决，按当前版本检查改动与裁决是否一致。"
+    ),
+    "requirement_trace": (
+        "为每个实际 requirement_id 提供一条 links，引用最直接的用户输入或已批准 ADR。"
+        "每个 source_ids 必须存在于 user_sources 或 design_decisions。rationale 说明具体来源对应关系。"
+        "每个已批准 ADR 必须至少关联一条需求。只建立映射，不能改写需求和验收条件。"
+    ),
     "internal_resolution": (
         "根据用户目标与约束、候选方案和各角色的交叉评价，提出价值冲突与方案取舍的工作决定。"
         "只在 decisions 中填写有充分依据且无需改变用户约束的决定，每条引用给定 issue_id。"
@@ -15,6 +118,8 @@ TASKS = {
     ),
     "requirements_spec": (
         "基于已选方案、各角色评价和人工决策，整理可确认的需求规格。"
+        "将当前方案的人工裁决逐项落实到需求与验收标准。引用的异议仅说明原问题和剩余风险，"
+        "当原始异议建议与人工裁决不一致时，采用人工裁决所指定的处理方式和触发条件。"
         "保留来源，需求使用 R01、R02 这样的唯一编号、Must/Should/Could 和可检验验收标准。"
         "模块给编号、职责和需求编号，接口给端点模块与约定。"
         "此处模块与接口作为概要，不应擅自扩大选定范围。"
@@ -26,6 +131,7 @@ TASKS = {
         "每个模块必须关联需求，每条 Must 需求都由模块承接，接口的模块端点必须存在。"
         "外部系统接口可用 target_module=null 并在 contract 中注明外部依赖。"
         "如果输入有已确认需求，必须逐字保留这些需求、编号、优先级和验收标准。"
+        "模块、接口与约束应兑现当前方案的人工裁决及其触发条件。"
         "缺少的信息明确列在 assumptions 中，避免默认引入新业务功能。"
     ),
     "task_decompose": (
@@ -174,6 +280,13 @@ TASKS = {
     ),
     "diverge": (
         "独立提出 0–3 个实质不同的方案。note 解释你的视角。用 assumptions 标记未验证条件。"
+        "提供 candidate_limit 时以该上限为准，只返回最有代表性的方案。"
+        "如提供 exploration_strategy、strategy_focus 和 strategy_guidance，按分配策略探索并说明"
+        "为何接受或跳过重点选择。重点选择若违反约束或互斥，可换可行选择。"
+        "如有 problem 和 dimensions，选择有代表性的组合并填写 exploration_choices（维度到选项 ID）、"
+        "addressed_problem_ids、benefits、estimated_cost、implementation_path、validation_plan。"
+        "如有 confirmed_scope，按用户确认的首版范围探索，早期推断只作为背景。"
+        "不同维度的选择须相互兼容，不要穷举所有组合。"
         "若有 feedback，结合用户退回意见重新构思，并解释方案如何回应意见。"
     ),
     "critique": (
@@ -182,8 +295,9 @@ TASKS = {
         "若目标为空，必须返回 reviews: []，仍可在 objections 中指出候选方案的问题。"
         "每条评价包含 claim_id、stance（agree、oppose 或 conditional）和 reason。"
         "每条异议填写 option_id、assumption_id（无则 null）、"
-        "kind（factual、value 或 tradeoff）、severity（major 或 minor）、reason、action。"
-        "假设必须属于同一方案。优先保留会影响决策的问题，合并重复异议。"
+        "kind（factual、technical、requirement、value、resource 或 tradeoff）、severity（major 或 minor）、reason、action。"
+        "option_id 逐字复制候选 id。assumption_id 只能逐字复制该候选 assumptions 内的 id。"
+        "重大级别限于会阻止实施或违背核心目标的具体问题。优先保留影响决策的异议，合并重复异议。"
         "objections 最多 16 条，没有异议用空数组。"
         "质疑者检查 required_checked_assumption_ids，只在 checked_assumptions 中填写实际检查的编号。"
         "如无法完成某项检查，保留已经写好的评审和异议，未填写的编号将单独补查。"
@@ -198,6 +312,7 @@ TASKS = {
         "仅对 options 中本批候选逐项评分，每个 option_id 正好出现一次。"
         "scores 和 reasons 都必须使用相同的五个英文键 value、feasibility、cost、fit、risk。"
         "分数为 1–5 的整数，资料不足用 null，reasons 对应解释原因，每项简短具体。"
+        "五维均按越高越好给分。cost 评价成本可承受性，risk 评价风险可控性。"
         "不要增加 fit_note、reasons_extra 等字段。"
         "有条件支持使用 conditional，condition_ids 只复制该候选 allowed_conditions 的编号，"
         "至少一个且不重复。没有适用编号时，资料不足用 abstain，明确不支持用 oppose。"

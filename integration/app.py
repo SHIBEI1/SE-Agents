@@ -10,8 +10,10 @@ from pathlib import Path
 import streamlit as st
 from assignment1 import deliberation as rules
 from assignment1.chat import question_text
+from assignment1.discussion_ui import render_discussion
 from dotenv import load_dotenv
 
+from integration.budgets import PHASE_LABELS
 from integration.engineering_ui import render_engineering
 from integration.human import APPROVAL_QUESTIONS, DEVELOPMENT_QUESTIONS
 from integration.models import configured_model
@@ -92,6 +94,16 @@ def schedule_approval(run_id: str, request: dict, value: dict, reason: str) -> N
     st.session_state.pending_chat = None
     answer = {"request_id": request["id"], "value": value, "reason": reason}
     st.session_state.work = pool.submit(service.execute, run_id, answer)
+    st.rerun()
+
+
+def schedule_budget_resume(run_id: str, revision: int, limit: int | None = None) -> None:
+    st.session_state.next_task = run_id
+    st.session_state.active_task = run_id
+    st.session_state.pending_chat = None
+    st.session_state.work = pool.submit(
+        service.execute, run_id, budget_revision=revision, resume_limit=limit,
+    )
     st.rerun()
 
 
@@ -256,14 +268,25 @@ def new_chat(name: str) -> None:
 
 
 def details(run_id: str, board, config, calls: list[dict]) -> None:
+    if board.deliberation:
+        render_discussion(board, config, calls, f"discussion-{run_id}")
+        return
     with st.expander("候选与评分"):
         if board.scores:
             st.table(ranking_rows(rules.rankings(board, config.weights)))
         for option in board.options:
             st.markdown(f"**{zh(option.title)}**")
             st.write(zh(option.approach))
+            if board.deliberation:
+                st.caption(f"{option.id} · v{option.version} · {option.status}")
+                if option.change_reason:
+                    st.write(option.change_reason)
+                if option.elimination_reason:
+                    st.warning(option.elimination_reason)
+                for row in option.hard_constraint_results:
+                    st.caption(f"{row.constraint_id} · {row.result} · {row.rationale}")
             for claim in board.claims:
-                if claim.option_id == option.id:
+                if claim.id in option.claim_ids:
                     st.caption(f"{ROLE_NAMES[claim.author]} · {zh(claim.rationale)}")
             for role, card in board.scores.items():
                 for row in card.assessments:
@@ -300,6 +323,10 @@ def details(run_id: str, board, config, calls: list[dict]) -> None:
                 f"{zh(issue.option_id)} · {ISSUE_KIND[issue.kind]} · {ISSUE_STATUS[issue.status]}"
             )
             st.caption(zh(f"{issue.reason} · {issue.action}"))
+            if issue.transitions:
+                transition = issue.transitions[-1]
+                actor = ROLE_NAMES.get(transition.actor, transition.actor)
+                st.caption(f"v{transition.option_version} · {actor} · {transition.rationale}")
         for evidence in board.evidence:
             st.write(f"{EVIDENCE[evidence.judgment]} · {evidence.source}")
             st.caption(zh(evidence.excerpt))
@@ -308,6 +335,15 @@ def details(run_id: str, board, config, calls: list[dict]) -> None:
     with st.expander("过程记录"):
         stages = [STAGES.get(row["stage"], "任务更新") for row in service.store.revisions(run_id)]
         st.caption(" → ".join(stages))
+        if board.deliberation and (verdict := board.deliberation.convergence):
+            st.write(f"{verdict.status} · {verdict.reason}")
+            if verdict.pending_ids:
+                st.caption("、".join(verdict.pending_ids))
+        if board.deliberation:
+            for event in board.deliberation.events:
+                if event.type in {"COMBINE", "RESPOND", "COUNTER", "REVISE", "EVIDENCE", "ACCEPT"}:
+                    st.write(f"{event.id} · {event.option_id}@v{event.option_version} · {event.type}")
+                    st.caption(f"{'、'.join(event.target_ids)} · {event.rationale}")
         for decision in board.decisions:
             st.write(f"{STAGES[decision.kind]} · {decision_text(decision)}")
         st.caption(f"模型请求 {len(calls)} 次")
@@ -460,6 +496,25 @@ if request:
             with st.expander("各角色的复核结论"):
                 for role, signoff in board.signoffs.items():
                     st.write(f"{ROLE_NAMES[role]} · {SIGNOFF[signoff.verdict]} · {zh(signoff.reason)}")
+            if evidence_targets := request["payload"].get("evidence_targets"):
+                with st.expander("补充事实核查材料"), st.form(f"evidence-{request['id']}"):
+                    issue_id = st.selectbox(
+                        "待核查异议", list(evidence_targets),
+                        format_func=lambda ref: f"{ref} · {evidence_targets[ref]}",
+                    )
+                    verdicts = {"材料支持": "supported", "材料反驳": "refuted", "材料不足": "inconclusive"}
+                    verdict = st.selectbox("核查结论", list(verdicts))
+                    source = st.text_input("可核对的材料来源", max_chars=2400)
+                    excerpt = st.text_area("材料摘要", max_chars=2400)
+                    if st.form_submit_button("提交材料并复核"):
+                        if not (source.strip() and excerpt.strip()):
+                            st.error("请填写材料来源和摘要。")
+                        else:
+                            schedule_approval(run_id, request, {
+                                "action": "provide_evidence", "snapshot": request["payload"]["snapshot"],
+                                "issue_id": issue_id, "verdict": verdicts[verdict],
+                                "source": source, "excerpt": excerpt,
+                            }, "补充该事实异议的核查材料")
         confirmation_labels = {
             "proposal_confirm": "采纳方案并整理需求",
             "design_confirm": "确认设计规格并拆任务",
@@ -469,6 +524,23 @@ if request:
         }
         with (approval_slot or st.container()), st.form(f"approval-{request['id']}"):
             feedback = st.text_area("修改意见，退回时必填", max_chars=2400)
+            feedback_options = request["payload"].get("feedback_options", {})
+            feedback_scope = "auto"
+            feedback_option = None
+            if feedback_options:
+                scopes = {
+                    "auto": "按修改意见判断", "wording": "只改文档措辞",
+                    "candidate": "修改候选功能", "technical": "修改候选技术细节",
+                    "goal": "改变核心目标", "scope": "改变范围或约束",
+                }
+                feedback_scope = st.selectbox("退回修改的范围", list(scopes), format_func=scopes.get)
+                if len(feedback_options) > 1:
+                    selected_ref = board.proposal.option_id
+                    options = [selected_ref, *(ref for ref in feedback_options if ref != selected_ref)]
+                    feedback_option = st.selectbox(
+                        "候选（用于功能或技术细节修改）", options,
+                        format_func=lambda ref: f"{ref} · {feedback_options[ref]}",
+                    )
             risk_ack = st.checkbox("我已查看遗留问题与风险") if (
                 request["payload"].get("needs_risk_ack")
             ) else False
@@ -485,12 +557,17 @@ if request:
             elif approved and request["payload"].get("needs_risk_ack") and not risk_ack:
                 st.error("请先查看并确认遗留风险。")
             else:
-                schedule_approval(run_id, request, {
+                value = {
                     "approve": approved, "snapshot": request["payload"]["snapshot"],
                     "feedback": feedback, "risk_ack": risk_ack,
-                }, feedback.strip() or "已审阅并确认当前版本")
+                }
+                if rejected and feedback_options:
+                    value["feedback_scope"] = feedback_scope
+                    if feedback_option and feedback_scope in {"candidate", "technical"}:
+                        value["option_id"] = feedback_option
+                schedule_approval(run_id, request, value, feedback.strip() or "已审阅并确认当前版本")
         activity_panel(run)
-        if board.options:
+        if board.options or board.deliberation:
             details(run_id, board, config, service.store.call_log(run_id))
         st.stop()
     if request["kind"] in DEVELOPMENT_QUESTIONS:
@@ -500,16 +577,53 @@ if request:
                 for index, option in enumerate(questions[0].get("options", []), 1):
                     if st.button(option, key=f"choice-{request['id']}-{index}"):
                         schedule(run_id, (request["id"], f"选 {index}"))
-            if st.button("你决定", key=f"delegate-{request['id']}"):
+            label = "采用建议范围并继续" if request["payload"].get("problem_clarification") else "你决定"
+            if st.button(label, key=f"delegate-{request['id']}"):
                 schedule(run_id, (request["id"], "你决定"))
-    if reply := st.chat_input("回复上面的问题", key=f"reply-{run_id}", max_chars=2400):
+    placeholder = (
+        "填写首版目标和范围"
+        if request["payload"].get("problem_clarification") else "回复上面的问题"
+    )
+    if reply := st.chat_input(placeholder, key=f"reply-{run_id}", max_chars=2400):
         schedule(run_id, (request["id"], reply))
     activity_panel(run)
-    if board.options:
+    if board.options or board.deliberation:
         details(run_id, board, config, service.store.call_log(run_id))
     st.stop()
 
-if not plan_failed and (board.stop_reason or run["error"]):
+if config.mode != "mock" and (pause := service.resumable_pause(run, board, config)):
+    with thread:
+        st.info(f"{board.stop_reason}进度和已用量已保存。")
+        if pause.kind == "graph_steps":
+            if st.button("从检查点继续", key=f"resume-graph-{run_id}"):
+                schedule_budget_resume(run_id, run["revision"])
+        else:
+            limit, maximum = service.resume_bounds(pause, config)
+            if pause.kind == "tokens" and pause.phase:
+                used = service.store.stage_token_usage(run_id, pause.phase)
+                st.caption(f"{PHASE_LABELS[pause.phase]}阶段已占用 {used:,} / {limit:,} Token。")
+                if run["stage"] == "review_revision" and st.button("按当前预算继续复核", key=f"retry-budget-{run_id}"):
+                    schedule_budget_resume(run_id, run["revision"])
+            if maximum is None or limit < maximum:
+                labels = {"tokens": "Token", "calls": "请求次数", "seconds": "运行秒数", "rounds": "协商轮次"}
+                scope = PHASE_LABELS[pause.phase] if pause.phase else "任务"
+                suggested = limit + (50_000 if pause.kind == "tokens" else 1)
+                if maximum is not None:
+                    suggested = min(suggested, maximum)
+                with st.form(f"resume-limit-{run_id}-{run['revision']}"):
+                    new_limit = st.number_input(
+                        f"新的{scope}{labels[pause.kind]}上限", min_value=limit + 1,
+                        max_value=maximum, value=suggested, step=1,
+                    )
+                    st.caption("已累计的用量和轮次继续计入对应的上限。")
+                    if st.form_submit_button("更新上限并继续", type="primary"):
+                        schedule_budget_resume(run_id, run["revision"], int(new_limit))
+elif config.mode != "mock" and service.can_reopen_problem(run, board):
+    with thread:
+        st.info("任务已保留当前进度。确认首版范围后可以从这里继续。")
+        if st.button("补充首版范围并继续", key=f"reopen-problem-{run_id}", type="primary"):
+            schedule(run_id)
+elif not plan_failed and (board.stop_reason or run["error"]):
     with thread:
         message("assistant", zh(run["error"] or board.stop_reason))
 if (
@@ -652,6 +766,6 @@ if not board.project_build and (
         mime="application/json",
     )
 if not board.project_build and (
-    board.options or (board.engineering is None and (board.decisions or board.technical_report))
+    board.options or board.deliberation or (board.engineering is None and (board.decisions or board.technical_report))
 ):
     details(run_id, board, config, calls)

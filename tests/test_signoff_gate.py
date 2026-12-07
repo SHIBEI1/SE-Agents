@@ -1,0 +1,53 @@
+import copy
+
+import pytest
+from test_assignment1_deliberation import answer, start
+
+from integration.mock import OPTIONS, mock_reply
+from integration.service import Service
+
+
+@pytest.mark.parametrize("scenario", ["rejected", "unmet_nonfact", "conditional"])
+def test_proposal_confirmation_separates_refusal_from_verifiable_conditions(tmp_path, monkeypatch, scenario):
+    def provider(phase, role, payload):
+        reply = mock_reply(phase, role, payload)
+        if phase == "diverge":
+            reply = copy.deepcopy(reply)
+            for option in reply["options"]:
+                option["assumptions"] = copy.deepcopy(OPTIONS["integration"]["assumptions"])
+        if phase == "critique" and role == "devil" and scenario == "unmet_nonfact":
+            reply["objections"] = [
+                {"option_id": item["id"], "kind": "technical", "severity": "minor",
+                 "reason": "日志轮转还没有写入方案。", "action": "选择日志轮转方案。"}
+                for item in payload["options"]
+            ]
+        if phase == "signoff" and role == "devil":
+            if scenario == "rejected":
+                return {"verdict": "reject", "reason": "当前草案没有保留人工退路。", "condition_ids": []}
+            if scenario == "unmet_nonfact":
+                item = next(item for item in payload["objections"] if item["kind"] == "technical")
+                return {"verdict": "conditional", "reason": "需要先确定日志轮转。", "condition_ids": [item["id"]]}
+        return reply
+
+    monkeypatch.setattr("integration.models.mock_reply", provider)
+    service = Service(tmp_path)
+    run, row = start(service)
+    assert row["status"] == "waiting_input"
+    request = service.request(run)
+    assert request["kind"] == "proposal_confirm"
+    if scenario != "conditional":
+        assert request["payload"]["approval_blocked"]
+        reason = "人工退路" if scenario == "rejected" else "日志轮转"
+        board = service.store.board(run)
+        assert any(reason in text for text in board.proposal_review_issues)
+        with pytest.raises(ValueError, match="签署"):
+            answer(service, run, approve=True, risk_ack=True)
+        assert service.request(run)["id"] == request["id"]
+        assert not any(item["task"].startswith("requirements_spec:") for item in service.store.call_log(run))
+    else:
+        assert not request["payload"].get("approval_blocked")
+        assert request["payload"]["needs_risk_ack"]
+        with pytest.raises(ValueError, match="遗留风险"):
+            answer(service, run, approve=True)
+        answer(service, run, approve=True, risk_ack=True)
+        assert any(item["task"].startswith("requirements_spec:") for item in service.store.call_log(run))

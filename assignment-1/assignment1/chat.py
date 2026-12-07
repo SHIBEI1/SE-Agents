@@ -95,6 +95,8 @@ def question_text(request: dict) -> str:
             block = f"- **{item['question']}**\n  - {item['impact']}\n  - 默认建议：{item['default']}"
             blocks.append(f"{block}\n{options}" if options else block)
         questions = "\n\n".join(blocks)
+        if payload.get("problem_clarification"):
+            return f"{questions}\n\n请选择首版范围，也可以直接填写，或采用建议范围继续。"
         return f"{intro}{questions}\n\n可以直接回答，也可以选「你决定」采用默认建议。"
     if kind == "frame":
         known = payload.get("known", {})
@@ -197,8 +199,12 @@ def chat_answer(request: dict, text: str, replies: list[str], model: ModelRunner
             if not 1 <= index <= len(options):
                 raise ValueError("请选择对话中列出的编号，或直接描述你的要求。")
             reply = options[index - 1]
-            if kind == "design_clarify":
+            if kind == "design_clarify" and not payload.get("problem_clarification"):
                 reply = f"关于「{questions[0]['question']}」，我选择：{reply}"
+        elif payload.get("problem_clarification"):
+            reply = text.rstrip("。！!")
+            if reply in {"继续", "好的", "好", "嗯", "随便"}:
+                raise ValueError("请填写具体的首版范围，或选择「采用建议范围并继续」。")
         elif text.rstrip("。！!") == "你决定" and (
             kind != "design_clarify" or any(item.get("options") for item in questions)
         ):
@@ -257,6 +263,8 @@ def structured_reply(answer: dict) -> str:
         return "结束并保留结果。"
     if value.get("action") == "edit_plan":
         return answer["reason"]
+    if value.get("action") == "provide_evidence":
+        return f"{value['issue_id']} · {value['source']} · {value['excerpt']}"
     if "reply" in value:
         return value["reply"]
     if "choice" in value:

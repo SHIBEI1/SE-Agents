@@ -22,8 +22,23 @@ class ModelError(RuntimeError):
     pass
 
 
-class ModelOutputTruncated(ModelError):
+class ModelInvalidOutput(ModelError):
     pass
+
+
+class ModelOutputTruncated(ModelInvalidOutput):
+    pass
+
+
+def estimate_input_tokens(system: str, content: str, *, provider: str) -> int:
+    joined = system + content
+    byte_count = len(joined.encode())
+    if provider == "api":
+        return byte_count + 128
+    ascii_count = len(joined.encode("ascii", errors="ignore"))
+    wide_bytes = byte_count - ascii_count
+    # Reserve headroom for JSON punctuation, mixed scripts and message framing.
+    return (2 * ascii_count + 2) // 3 + (3 * wide_bytes + 3) // 4 + 256
 
 
 def configured_model() -> RunConfig:
@@ -124,11 +139,25 @@ class ModelRunner:
         repairable_stage = report_stage or file_stage or phase in {
             "project_plan", "project_probe", "requirements_spec", "engineering_design",
             "task_decompose", "plan_review", "task_execute", "task_review", "internal_resolution",
-            "critique", "critique_assumption", "score",
+            "critique", "critique_assumption", "score", "synthesize", "feasibility_gate",
+            "respond", "review_revision", "requirement_trace",
+            "problem_explore", "problem_definition", "semantic_cluster", "supplement_divergence",
+            "diverge", "score_feedback", "feedback_impact",
+            "revise_feedback_option", "revise_feedback_wording",
+            "revise_option_design",
         }
         cached = self.store.cached(self.run_id, task)
         if cached is not None:
-            return schema.model_validate_json(cached)
+            result = schema.model_validate_json(cached)
+            if validate and phase in {
+                "synthesize", "feasibility_gate", "respond", "review_revision", "requirement_trace",
+                "problem_explore", "problem_definition", "semantic_cluster", "supplement_divergence",
+                "diverge", "score_feedback", "feedback_impact",
+                "revise_feedback_option", "revise_feedback_wording",
+                "revise_option_design",
+            }:
+                validate(result)
+            return result
         if file_stage or (self.resuming and (report_stage or phase == "critique")):
             for saved_task, saved in self.store.cached_phase(self.run_id, phase):
                 if saved_task.startswith(task_prefix):
@@ -157,11 +186,12 @@ class ModelRunner:
             if last_diagnostic
             else ""
         )
+        output_limit = self.config.max_output_tokens
+        if phase == "review_revision" and self.config.stage_budgets.get("negotiation"):
+            output_limit = min(output_limit, 3072, 1024 + 512 * len(payload.get("required_issue_ids", ())))
         for attempt in range(first_attempt, 3):
             content = canonical(payload) + repair
-            request_estimate = (
-                len(system.encode()) + len(content.encode()) + 128 + self.config.max_output_tokens
-            )
+            request_estimate = estimate_input_tokens(system, content, provider=self.config.mode) + output_limit
             call_id, timeout = self.store.reserve(
                 self.run_id,
                 task,
@@ -189,7 +219,7 @@ class ModelRunner:
                             {"role": "user", "content": content},
                         ],
                         response_format={"type": "json_object"},
-                        max_tokens=self.config.max_output_tokens,
+                        max_tokens=output_limit,
                         **(
                             {"extra_body": {"thinking": {"type": "disabled"}}}
                             if self.config.mode == "deepseek"
@@ -203,28 +233,31 @@ class ModelRunner:
                         completion.choices and completion.choices[0].finish_reason == "length"
                     )
                     if truncated:
+                        output_limit = self.config.max_output_tokens
                         raise ValueError("模型输出被截断")
                     if not raw:
                         raise ValueError("模型返回空响应")
                 try:
                     result = schema.model_validate_json(raw)
                 except ValidationError as exc:
-                    # A stray annotation is harmless if every required scoring field is valid.
-                    if phase != "score" or any(
-                        error["type"] != "extra_forbidden"
-                        for error in exc.errors(include_input=False, include_url=False)
-                    ):
+                    errors = exc.errors(include_input=False, include_url=False)
+                    if not allowed_generated_annotations(phase, errors):
                         raise
                     result = schema.model_validate_json(raw, extra="ignore")
                 if validate:
                     validate(result)
             except (APIConnectionError, APIStatusError) as exc:
-                self.store.end_call(call_id, "request_error", usage, time.monotonic() - started)
                 status = getattr(exc, "status_code", None)
+                rejected = status is not None and 400 <= status < 500 and status not in {408, 499}
+                label = f"状态码 {status}" if status else "连接错误"
+                self.store.end_call(
+                    call_id, "rejected" if rejected else "unknown",
+                    {"total_tokens": 0} if rejected else usage,
+                    time.monotonic() - started, diagnostic=label,
+                )
                 if attempt < 2 and (status is None or status in {408, 429} or status >= 500):
                     time.sleep(0.5 * (attempt + 1))
                     continue
-                label = f"状态码 {status}" if status else "连接错误"
                 raise ModelError(f"{task_label}调用模型失败（{label}）。") from None
             except ValueError as exc:
                 detail = validation_detail(exc)
@@ -242,12 +275,33 @@ class ModelRunner:
                     continue
                 if truncated:
                     raise ModelOutputTruncated(f"{task_label}的输出被截断。") from None
-                raise ModelError(f"{task_label}的输出未通过校验：{detail}") from None
+                raise ModelInvalidOutput(f"{task_label}的输出未通过校验：{detail}") from None
             except BaseException:
                 self.store.end_call(call_id, "unknown", usage, time.monotonic() - started)
                 raise
-            self.store.end_call(call_id, "ok", usage, time.monotonic() - started)
+            self.store.complete_call(call_id, result.model_dump_json(), usage, time.monotonic() - started)
             self.store.check_cancel(self.run_id)
-            self.store.cache(self.run_id, task, result.model_dump_json())
             return result
         raise ModelError(f"{task_label}已达到请求次数上限。")
+
+
+def allowed_generated_annotations(phase: str, errors: list[dict]) -> bool:
+    if any(error["type"] != "extra_forbidden" for error in errors):
+        return False
+    if phase == "score":
+        return True
+    if phase not in {"synthesize", "supplement_divergence", "revise_option_design", "revise_feedback_option"}:
+        return False
+    program_fields = {
+        "id", "version", "status", "claim_ids", "change_reason", "hard_constraint_results",
+        "elimination_reason", "parent_option_ids", "parent_versions", "inherited_limitations",
+        "features_note", "features_note_removed", "limitations_note",
+    }
+    annotations = {("fusions_note",), ("note",), ("relations",)} if phase in {
+        "synthesize", "supplement_divergence",
+    } else set()
+    return all(
+        ("option" in error["loc"] and error["loc"][-1] in program_fields)
+        or error["loc"] in annotations
+        for error in errors
+    )

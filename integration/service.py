@@ -9,14 +9,27 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from assignment1.chat import chat_answer, question_text, structured_reply
+from assignment1.convergence import result, unfinished_ids
 from assignment3.project import project_destination
 from langgraph.checkpoint.sqlite import SqliteSaver
+from langgraph.errors import GraphRecursionError
 from langgraph.types import Command
 
+from integration.budgets import PHASE_LABELS, default_stage_budgets
 from integration.human import validate_answer
 from integration.models import ModelError, ModelRunner, configured_model
 from integration.planning import Engineering
-from integration.schemas import Blackboard, Frame, FrameNotes, ProjectBuild, RunConfig, digest
+from integration.schemas import (
+    Blackboard,
+    BudgetPhase,
+    Deliberation,
+    DeliberationPause,
+    Frame,
+    FrameNotes,
+    ProjectBuild,
+    RunConfig,
+    digest,
+)
 from integration.storage import BudgetLimit, Cancelled, Store
 from integration.workflow import Workshop
 
@@ -84,13 +97,20 @@ class Service:
         engineering = None
         if config.workflow_mode != "legacy":
             if config.workflow_mode == "full":
-                config = config.model_copy(update={"internal_deliberation": True})
+                updates = {"internal_deliberation": True}
+                if config.deliberation_mode == "complete":
+                    updates["stage_budgets"] = default_stage_budgets() | config.stage_budgets
+                config = config.model_copy(update=updates)
             engineering = Engineering(
                 source_text=idea if config.workflow_mode == "planning" else "",
                 max_parallel=config.max_parallel_tasks,
             )
         return self.store.create(
-            Blackboard(idea=idea, frame=frame, frame_hints=frame_hints, engineering=engineering),
+            Blackboard(
+                idea=idea, frame=frame, frame_hints=frame_hints, engineering=engineering,
+                deliberation=Deliberation() if config.workflow_mode == "full"
+                and config.deliberation_mode != "baseline" else None,
+            ),
             config, name,
         )
 
@@ -185,6 +205,76 @@ class Service:
             graph = Workshop(self.store, None).build(checkpointer)
             return self.pending(graph.get_state(self.graph_config(run_id, self.config(run_id))))
 
+    @staticmethod
+    def can_reopen_problem(run: dict, board: Blackboard) -> bool:
+        if run["status"] != "partial" or run["stage"] != "problem_gate":
+            return False
+        ledger = board.deliberation
+        return bool(
+            ledger and ledger.problem_question and ledger.convergence
+            and ledger.convergence.status == "HUMAN_REQUIRED"
+            and board.stop_reason == ledger.problem_question["question"]
+        )
+
+    @staticmethod
+    def resumable_pause(run: dict, board: Blackboard, config: RunConfig) -> DeliberationPause | None:
+        if run["status"] != "partial":
+            return None
+        if board.budget_pause:
+            return board.budget_pause
+        verdict = board.deliberation.convergence if board.deliberation else None
+        if board.deliberation and (not verdict or verdict.status != "BUDGET_EXHAUSTED"):
+            return None
+        if board.deliberation and board.deliberation.pause:
+            return board.deliberation.pause
+        # Historical runs recorded the stop cause only in the blackboard message.
+        for phase, limit in config.stage_budgets.items():
+            if limit.max_tokens is not None and board.stop_reason == f"{PHASE_LABELS[phase]}阶段剩余 Token 预算不足。":
+                return DeliberationPause(kind="tokens", phase=phase)
+            if limit.max_calls is not None and board.stop_reason == f"{PHASE_LABELS[phase]}阶段的模型请求次数已达上限。":
+                return DeliberationPause(kind="calls", phase=phase)
+        kind = {
+            "达到运行时间上限。": "seconds",
+            "达到模型请求次数上限。": "calls",
+            "剩余 Token 预算不足以启动下一次请求。": "tokens",
+            "已达到协商轮次上限。": "rounds",
+        }.get(board.stop_reason)
+        return DeliberationPause(kind=kind) if kind and (kind != "rounds" or board.deliberation) else None
+
+    @staticmethod
+    def resumable_token_phase(run: dict, board: Blackboard, config: RunConfig) -> BudgetPhase | None:
+        pause = Service.resumable_pause(run, board, config)
+        return pause.phase if pause and pause.kind == "tokens" else None
+
+    @staticmethod
+    def limit_field(pause: DeliberationPause) -> str:
+        return "max_negotiation_rounds" if pause.kind == "rounds" else f"max_{pause.kind}"
+
+    @staticmethod
+    def resume_bounds(pause: DeliberationPause, config: RunConfig) -> tuple[int, int | None]:
+        field = Service.limit_field(pause)
+        if pause.phase:
+            return getattr(config.stage_budgets[pause.phase], field), getattr(config, field)
+        maximum = next(
+            (item.le for item in RunConfig.model_fields[field].metadata if hasattr(item, "le")), None,
+        )
+        return getattr(config, field), maximum
+
+    @staticmethod
+    def extend_budget(pause: DeliberationPause, config: RunConfig, new_limit: int) -> tuple[RunConfig, str]:
+        old_limit, maximum = Service.resume_bounds(pause, config)
+        if type(new_limit) is not int or new_limit <= old_limit or (maximum is not None and new_limit > maximum):
+            raise ValueError("新上限须高于旧上限，且不得超过整个任务或配置允许的上限。")
+        field = Service.limit_field(pause)
+        data = config.model_dump()
+        if pause.phase:
+            data["stage_budgets"][pause.phase][field] = new_limit
+        else:
+            data[field] = new_limit
+        scope = PHASE_LABELS[pause.phase] if pause.phase else "任务"
+        label = {"tokens": "Token", "calls": "请求次数", "seconds": "运行秒数", "rounds": "协商轮次"}[pause.kind]
+        return RunConfig.model_validate(data), f"{scope}{label}上限由 {old_limit:,} 调整为 {new_limit:,}，已用量保留。"
+
     def execute(
         self,
         run_id: str,
@@ -192,40 +282,106 @@ class Service:
         *,
         demo: bool = False,
         chat: tuple[str, str] | None = None,
+        budget_revision: int | None = None,
+        stage_token_limit: int | None = None,
+        resume_limit: int | None = None,
     ) -> dict:
         if answer is not None and chat is not None:
             raise ValueError("每次只提交一条回复。")
         if chat is not None and not 1 <= len(chat[1].strip()) <= 2400:
             raise ValueError("回复须为 1 到 2400 个字符。")
+        if (stage_token_limit is not None or resume_limit is not None) and budget_revision is None:
+            raise ValueError("调整上限前，请先确认停机版本。")
+        if stage_token_limit is not None and resume_limit is not None:
+            raise ValueError("每次只调整一项上限。")
+        if budget_revision is not None and (answer is not None or chat is not None):
+            raise ValueError("恢复预算与提交回复须分别执行。")
         with self.worker_lock():
             self.store.recover_abandoned()
             self.clean_deleted_checkpoints()
             row = self.store.run(run_id)
-            if row["status"] not in {"queued", "waiting_input", "failed", "interrupted"}:
-                raise ValueError("该运行已结束。")
             config = self.config(run_id)
+            pause = None
+            budget_note = None
+            if budget_revision is not None:
+                if row["revision"] != budget_revision:
+                    raise ValueError("任务版本已更新，请刷新后再恢复。")
+                saved = self.store.board(run_id, row["revision"])
+                pause = self.resumable_pause(row, saved, config)
+                if pause is None:
+                    raise ValueError("当前任务没有可恢复的限额停机。")
+                if stage_token_limit is not None:
+                    if pause.kind != "tokens" or not pause.phase:
+                        raise ValueError("当前停机与阶段 Token 上限无关。")
+                    resume_limit = stage_token_limit
+                if pause.kind == "graph_steps":
+                    if resume_limit is not None:
+                        raise ValueError("图执行步数停机可直接从检查点继续。")
+                elif resume_limit is not None:
+                    config, budget_note = self.extend_budget(pause, config, resume_limit)
+                elif not (pause.kind == "tokens" and pause.phase) and not (
+                    pause.kind == "rounds" and config.max_negotiation_rounds > saved.deliberation.negotiation_round
+                ):
+                    raise ValueError("请提高触发停机的上限后继续。")
+            reopen_problem = row["status"] == "partial" and self.can_reopen_problem(
+                row, self.store.board(run_id, row["revision"]),
+            )
+            if not (reopen_problem or pause) and row["status"] not in {
+                "queued", "waiting_input", "failed", "interrupted",
+            }:
+                raise ValueError("该运行已结束。")
             if (
                 config.max_tokens == 650_000
                 and self.store.board(run_id, row["revision"]).project_build
             ):
                 # Older build tasks keep their recorded usage and can finish with the new limit.
                 config = config.model_copy(update={"max_tokens": PROJECT_TOKEN_LIMIT})
-            if demo and config.mode != "mock":
+            if demo and config.mode != "mock" and not config.evaluation_only:
                 raise ValueError("演示决策仅用于模拟模式。")
             runner = ModelRunner(
-                self.store, run_id, config, resuming=row["status"] in {"failed", "interrupted"}
+                self.store, run_id, config,
+                resuming=bool(pause) or row["status"] in {"failed", "interrupted"},
             )
             try:
                 with SqliteSaver.from_conn_string(str(self.checkpoints)) as checkpointer:
                     graph = Workshop(self.store, runner).build(checkpointer)
                     graph_config = self.graph_config(run_id, config)
                     snapshot = graph.get_state(graph_config)
+                    if pause:
+                        checkpoint = self.store.budget_checkpoint_revision(run_id, row["revision"])
+                        round_pause = pause.kind == "rounds"
+                        valid_route = (
+                            snapshot.next in {(), ("respond",)} and not self.pending(snapshot)
+                            if round_pause else bool(snapshot.next) and checkpoint != row["revision"]
+                        )
+                        if not valid_route or snapshot.values.get("revision") != checkpoint:
+                            raise ValueError("没有找到本次停机的可恢复检查点。")
+                        if budget_note:
+                            self.store.update_budget(run_id, row["revision"], config, budget_note)
+                        if round_pause and not snapshot.next:
+                            graph.update_state(
+                                graph_config, {"halt": False, "revise": True, "round_in_progress": False},
+                                as_node="convergence_check",
+                            )
+                            snapshot = graph.get_state(graph_config)
+                    if reopen_problem and not snapshot.next and not self.pending(snapshot):
+                        if answer is not None or chat is not None or snapshot.values.get("revision") != row["revision"]:
+                            raise ValueError("请先重新打开当前任务的范围确认。")
+                        graph.update_state(
+                            graph_config, {"halt": False, "revise": False}, as_node="problem_definition",
+                        )
+                        snapshot = graph.get_state(graph_config)
                     request = self.pending(snapshot)
                     if request:
                         self.store.add_chat_message(
                             run_id, request["id"], "question", question_text(request)
                         )
                         if answer is None and chat is None:
+                            if pause:
+                                # A budget stop during chat parsing leaves the human interrupt in place.
+                                self.store.publish(run_id, row["revision"], "budget", self.store.board(
+                                    run_id, snapshot.values["revision"],
+                                ))
                             self.store.finish(run_id, "waiting_input")
                             return self.store.run(run_id)
                         if chat is not None and chat[0] != request["id"]:
@@ -280,25 +436,50 @@ class Service:
                             )
                         graph.invoke(event, graph_config, durability="sync")
                         board = self.store.board(run_id)
-                        if board.outcome:
-                            self.store.finish(run_id, board.outcome)
-                        elif pending := self.pending(graph.get_state(graph_config)):
+                        pending = self.pending(graph.get_state(graph_config))
+                        if pending:
                             self.store.add_chat_message(
                                 run_id, pending["id"], "question", question_text(pending)
                             )
                             self.store.finish(run_id, "waiting_input")
+                        elif board.outcome:
+                            self.store.finish(run_id, board.outcome)
                         else:
                             raise RuntimeError("流程结束但未保存结果。")
-                    except BudgetLimit as exc:
+                    except (BudgetLimit, GraphRecursionError) as exc:
                         current = self.store.run(run_id)["revision"]
                         board = self.store.board(run_id, current)
-                        board.outcome, board.stop_reason = "partial", str(exc)
+                        if isinstance(exc, GraphRecursionError):
+                            remaining = graph.get_state(graph_config).next
+                            if not remaining and board.outcome:
+                                self.store.finish(run_id, board.outcome)
+                                return self.store.run(run_id)
+                            if not remaining:
+                                self.store.finish(run_id, "failed", "图执行步数已达上限。")
+                                raise
+                            stop = DeliberationPause(kind="graph_steps")
+                            reason = "本次图执行步数已达上限，可从检查点继续。"
+                        else:
+                            stop, reason = exc.pause, str(exc)
+                        board.outcome, board.stop_reason = "partial", reason
+                        if not board.deliberation:
+                            board.budget_pause = stop
+                        if board.deliberation:
+                            pending = unfinished_ids(board)
+                            if board.deliberation.convergence:
+                                pending.extend(board.deliberation.convergence.pending_ids)
+                            if board.decisions:
+                                latest = board.decisions[-1]
+                                if latest.kind == "proposal_confirm" and latest.value.get("approve") is False:
+                                    pending.append(latest.id)
+                            board.deliberation.pause = stop
+                            board.deliberation.convergence = result(
+                                "BUDGET_EXHAUSTED", reason, pending=pending,
+                            )
                         try:
-                            self.store.publish(run_id, current, "budget", board)
+                            self.store.publish(run_id, current, "budget", board, finish_partial=True)
                         except Cancelled:
                             self.store.finish(run_id, "cancelled")
-                        else:
-                            self.store.finish(run_id, "partial")
                     except Cancelled:
                         self.store.finish(run_id, "cancelled")
                     except ModelError as exc:

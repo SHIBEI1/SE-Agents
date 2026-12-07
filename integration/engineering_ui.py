@@ -120,6 +120,15 @@ def render_engineering(service, run_id, board, dispatch_task, *, live=False, req
                 "当前需求基线已确认" if engineering.requirements_approval
                 == fingerprint(engineering.requirements) else "等待确认需求基线"
             )
+            if board.deliberation and board.deliberation.trace:
+                st.table([
+                    {"需求": item.requirement_id, "来源": "、".join(item.source_ids), "依据": item.rationale}
+                    for item in board.deliberation.trace.links
+                ])
+                for decision in board.deliberation.design_decisions:
+                    if decision.status == "approved":
+                        st.write(f"{decision.id} · {decision.title} · v{decision.option_version}")
+                        st.caption(decision.rationale)
     if engineering.design:
         spec = engineering.design
         confirmed = engineering.design_approval == fingerprint(spec)
@@ -130,7 +139,8 @@ def render_engineering(service, run_id, board, dispatch_task, *, live=False, req
         )
         if not live:
             st.download_button(
-                "下载设计规格", export_design_spec(spec, confirmed=confirmed),
+                "下载设计规格",
+                export_design_spec(spec, confirmed=confirmed, deliberation=board.deliberation),
                 file_name="design-spec.md", mime="text/markdown", key=f"design-spec-{run_id}",
                 on_click="ignore",
             )

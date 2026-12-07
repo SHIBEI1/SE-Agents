@@ -15,6 +15,26 @@ STATUS = {
     "interrupted": "已中断",
 }
 STAGES = {
+    "benchmark_direct_spec": "单角色生成对照规格",
+    "problem_explore": "独立探索问题空间",
+    "problem_definition": "汇总问题定义和探索矩阵",
+    "problem_gate": "核对问题目标和范围",
+    "semantic_cluster": "识别候选语义关系",
+    "divergence_gate": "检查候选覆盖率",
+    "supplement_divergence": "定向补充候选",
+    "score_feedback": "复核有分歧的评分",
+    "feedback_impact": "判断退回意见涉及的范围",
+    "revise_feedback_option": "定向调整候选设计",
+    "revise_feedback_wording": "调整方案文档措辞",
+    "synthesize": "融合互补方案",
+    "feasibility_gate": "筛查硬约束",
+    "respond": "提案者回应异议",
+    "revise_option": "修订候选方案",
+    "revise_option_design": "落实提案者的设计修改",
+    "review_revision": "独立复核异议",
+    "convergence_check": "检查协商进展",
+    "decision_gate": "核对正式设计决策",
+    "requirement_trace": "建立需求来源追踪",
     "internal_resolution": "Agent 处理方案取舍",
     "proposal_confirm": "确认推荐方案",
     "reopen_discussion": "按用户意见重新论证",
@@ -71,13 +91,22 @@ STANCE = {
     "abstain": "保留意见",
     "agree": "同意",
 }
-ISSUE_KIND = {"factual": "事实待核查", "value": "目标取舍", "tradeoff": "方案权衡"}
+ISSUE_KIND = {
+    "factual": "事实待核查", "technical": "技术风险", "requirement": "需求异议",
+    "value": "目标取舍", "resource": "资源估算", "tradeoff": "方案权衡",
+}
 ISSUE_STATUS = {
     "open": "待处理",
     "needs_evidence": "待补材料",
     "needs_human": "待你决定",
     "resolved": "已处理",
     "retained": "保留分歧",
+    "proposed": "已回应",
+    "awaiting_evidence": "等待证据",
+    "awaiting_review": "等待复核",
+    "rejected": "异议经复核不成立",
+    "waived": "人工接受剩余风险",
+    "escalated": "等待人工裁决",
 }
 EVIDENCE = {
     "unverified": "待核查",
@@ -91,6 +120,7 @@ CALL_STATUS = {
     "pending": "请求中",
     "unknown": "结果未知",
     "request_error": "请求失败",
+    "rejected": "服务端拒绝",
     "invalid_output": "输出未通过校验",
 }
 REFS = {"OPT": "方案", "ASM": "假设", "OBJ": "异议", "CLM": "观点", "EVD": "证据", "DEC": "决定"}

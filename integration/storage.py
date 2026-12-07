@@ -7,12 +7,15 @@ from itertools import count
 from pathlib import Path
 from uuid import uuid4
 
+from integration.budgets import PHASE_LABELS, PHASE_TASKS, TASK_PHASE
 from integration.presentation import STAGES
-from integration.schemas import Blackboard, RunConfig, canonical
+from integration.schemas import Blackboard, BudgetPhase, DeliberationPause, RunConfig, canonical
 
 
 class BudgetLimit(RuntimeError):
-    pass
+    def __init__(self, message: str, pause: DeliberationPause):
+        super().__init__(message)
+        self.pause = pause
 
 
 class Cancelled(RuntimeError):
@@ -53,6 +56,10 @@ class Store:
                 CREATE TABLE IF NOT EXISTS task_results (
                     run_id TEXT REFERENCES runs(id), task TEXT, payload TEXT NOT NULL,
                     PRIMARY KEY (run_id, task)
+                );
+                CREATE TABLE IF NOT EXISTS call_receipts (
+                    call_id INTEGER PRIMARY KEY REFERENCES calls(id) ON DELETE CASCADE,
+                    payload TEXT NOT NULL, tokens INTEGER, usage TEXT, elapsed REAL NOT NULL
                 );
                 CREATE TABLE IF NOT EXISTS deleted_checkpoints (run_id TEXT PRIMARY KEY);
                 CREATE TABLE IF NOT EXISTS activities (
@@ -204,7 +211,9 @@ class Store:
             raise ValueError("找不到该黑板版本。")
         return Blackboard.model_validate_json(row["board"])
 
-    def publish(self, run_id: str, base: int, stage: str, board: Blackboard) -> int:
+    def publish(
+        self, run_id: str, base: int, stage: str, board: Blackboard, *, finish_partial: bool = False,
+    ) -> int:
         with self.connect(write=True) as db:
             old = db.execute(
                 "SELECT revision FROM revisions WHERE run_id=? AND base=? AND stage=?",
@@ -215,15 +224,46 @@ class Store:
             row = db.execute("SELECT revision, cancel FROM runs WHERE id=?", (run_id,)).fetchone()
             if row["cancel"]:
                 raise Cancelled()
-            if row["revision"] != base:
+            latest = row["revision"]
+            if latest != base and self._before_budget_snapshots(db, run_id, latest) != base:
                 raise RuntimeError("黑板版本冲突。")
-            revision = base + 1
+            revision = latest + 1
             db.execute(
                 "INSERT INTO revisions VALUES(?, ?, ?, ?, ?)",
                 (run_id, revision, base, stage, board.model_dump_json()),
             )
             db.execute("UPDATE runs SET revision=? WHERE id=?", (revision, run_id))
+            if finish_partial:
+                self._finish(db, run_id, "partial")
             return revision
+
+    @staticmethod
+    def _before_budget_snapshots(db: sqlite3.Connection, run_id: str, revision: int) -> int:
+        while row := db.execute(
+            "SELECT base FROM revisions WHERE run_id=? AND revision=? AND stage='budget'",
+            (run_id, revision),
+        ).fetchone():
+            if row["base"] >= revision:
+                raise RuntimeError("找不到预算停机前的黑板版本。")
+            revision = row["base"]
+        return revision
+
+    def budget_checkpoint_revision(self, run_id: str, revision: int) -> int:
+        with self.connect() as db:
+            return self._before_budget_snapshots(db, run_id, revision)
+
+    def update_budget(self, run_id: str, revision: int, config: RunConfig, detail: str) -> None:
+        with self.connect(write=True) as db:
+            changed = db.execute(
+                "UPDATE runs SET config=? WHERE id=? AND revision=? AND status='partial' AND cancel=0",
+                (config.model_dump_json(), run_id, revision),
+            ).rowcount
+            if not changed:
+                raise ValueError("任务状态已更新，请刷新后再尝试调整预算。")
+            db.execute(
+                "INSERT INTO activities(run_id, created, detail) VALUES(?, ?, ?)",
+                (run_id, time.time(), detail),
+            )
 
     def set_stage(self, run_id: str, stage: str) -> None:
         with self.connect(write=True) as db:
@@ -275,6 +315,9 @@ class Store:
     def recover_abandoned(self) -> None:
         # The caller holds the exclusive worker lock.
         with self.connect(write=True) as db:
+            receipts = db.execute("SELECT call_id FROM call_receipts ORDER BY call_id").fetchall()
+            for row in receipts:
+                self._apply_receipt(db, row["call_id"])
             db.execute("UPDATE calls SET status='unknown' WHERE status='pending'")
             db.execute(
                 """UPDATE runs SET status=CASE WHEN cancel=1 THEN 'cancelled' ELSE 'interrupted' END,
@@ -285,11 +328,16 @@ class Store:
 
     def finish(self, run_id: str, status: str, error: str | None = None) -> None:
         with self.connect(write=True) as db:
-            db.execute(
-                """UPDATE runs SET status=CASE WHEN cancel=1 THEN 'cancelled' ELSE ? END,
-                   elapsed=elapsed+MAX(0, ?-COALESCE(started, ?)), started=NULL, error=? WHERE id=?""",
-                (status, time.time(), time.time(), error, run_id),
-            )
+            self._finish(db, run_id, status, error)
+
+    @staticmethod
+    def _finish(db: sqlite3.Connection, run_id: str, status: str, error: str | None = None) -> None:
+        now = time.time()
+        db.execute(
+            """UPDATE runs SET status=CASE WHEN cancel=1 THEN 'cancelled' ELSE ? END,
+               elapsed=elapsed+MAX(0, ?-COALESCE(started, ?)), started=NULL, error=? WHERE id=?""",
+            (status, now, now, error, run_id),
+        )
 
     def check_cancel(self, run_id: str) -> None:
         if self.run(run_id)["cancel"]:
@@ -311,22 +359,53 @@ class Store:
                 raise Cancelled()
             remaining = config.max_seconds - row["elapsed"] - (time.time() - row["started"])
             if remaining <= 0:
-                raise BudgetLimit("达到运行时间上限。")
-            usage = db.execute(
-                """SELECT COUNT(*) n, COALESCE(SUM(COALESCE(tokens, reserved)), 0) tokens
-                   FROM calls WHERE run_id=?""",
-                (run_id,),
-            ).fetchone()
+                raise BudgetLimit("达到运行时间上限。", DeliberationPause(kind="seconds"))
+            usage = self._usage(db, run_id)
             if usage["n"] >= config.max_calls:
-                raise BudgetLimit("达到模型请求次数上限。")
+                raise BudgetLimit("达到模型请求次数上限。", DeliberationPause(kind="calls"))
             if usage["tokens"] + estimate > config.max_tokens:
-                raise BudgetLimit("剩余 Token 预算不足以启动下一次请求。")
+                raise BudgetLimit(
+                    "剩余 Token 预算不足以启动下一次请求。", DeliberationPause(kind="tokens"),
+                )
+            task_name = task.partition(":")[0]
+            phases = [TASK_PHASE[task_name]] if task_name in TASK_PHASE else []
+            if task_name in PHASE_TASKS["recommendation"]:
+                phases.append("recommendation")
+            for phase in phases:
+                if not (limit := config.stage_budgets.get(phase)):
+                    continue
+                stage = self._usage(db, run_id, PHASE_TASKS[phase])
+                if limit.max_calls is not None and stage["n"] >= limit.max_calls:
+                    raise BudgetLimit(
+                        f"{PHASE_LABELS[phase]}阶段的模型请求次数已达上限。",
+                        DeliberationPause(kind="calls", phase=phase),
+                    )
+                if limit.max_tokens is not None and stage["tokens"] + estimate > limit.max_tokens:
+                    raise BudgetLimit(
+                        f"{PHASE_LABELS[phase]}阶段剩余 Token 预算不足。",
+                        DeliberationPause(kind="tokens", phase=phase),
+                    )
             cursor = db.execute(
                 """INSERT INTO calls(run_id, task, role, input_hash, prompt_hash, reserved, status)
                    VALUES(?, ?, ?, ?, ?, ?, 'pending')""",
                 (run_id, task, role, input_hash, prompt_hash, estimate),
             )
             return int(cursor.lastrowid), min(120, remaining)
+
+    @staticmethod
+    def _usage(db: sqlite3.Connection, run_id: str, tasks: tuple[str, ...] = ()) -> sqlite3.Row:
+        query = (
+            "SELECT COUNT(*) n, COALESCE(SUM(COALESCE(tokens, reserved)), 0) tokens"
+            " FROM calls WHERE run_id=?"
+        )
+        if tasks:
+            placeholders = ", ".join("?" for _ in tasks)
+            query += f" AND substr(task, 1, instr(task, ':') - 1) IN ({placeholders})"
+        return db.execute(query, (run_id, *tasks)).fetchone()
+
+    def stage_token_usage(self, run_id: str, phase: BudgetPhase) -> int:
+        with self.connect() as db:
+            return self._usage(db, run_id, PHASE_TASKS[phase])["tokens"]
 
     def end_call(
         self,
@@ -337,7 +416,7 @@ class Store:
         *,
         diagnostic: str | None = None,
     ) -> None:
-        tokens = usage.get("total_tokens") if usage is not None else None
+        tokens = self._actual_tokens(usage)
         with self.connect(write=True) as db:
             db.execute(
                 "UPDATE calls SET status=?, tokens=?, usage=?, elapsed=?, diagnostic=? WHERE id=?",
@@ -350,6 +429,41 @@ class Store:
                     call_id,
                 ),
             )
+
+    @staticmethod
+    def _actual_tokens(usage: dict | None) -> int | None:
+        tokens = usage.get("total_tokens") if usage is not None else None
+        return tokens if type(tokens) is int and tokens >= 0 else None
+
+    def complete_call(self, call_id: int, payload: str, usage: dict | None, elapsed: float) -> None:
+        # Persist the validated output before settling it, so a restart can replay the final transaction.
+        with self.connect(write=True) as db:
+            db.execute(
+                "INSERT INTO call_receipts VALUES(?, ?, ?, ?, ?)",
+                (call_id, payload, self._actual_tokens(usage), canonical(usage) if usage is not None else None,
+                 elapsed),
+            )
+        with self.connect(write=True) as db:
+            self._apply_receipt(db, call_id)
+
+    @staticmethod
+    def _apply_receipt(db: sqlite3.Connection, call_id: int) -> None:
+        receipt = db.execute(
+            """SELECT call_receipts.*, calls.run_id, calls.task FROM call_receipts
+               JOIN calls ON calls.id=call_receipts.call_id WHERE call_id=?""",
+            (call_id,),
+        ).fetchone()
+        if receipt is None:
+            return
+        db.execute(
+            """UPDATE calls SET status='ok', tokens=?, usage=?, elapsed=?, diagnostic=NULL WHERE id=?""",
+            (receipt["tokens"], receipt["usage"], receipt["elapsed"], call_id),
+        )
+        db.execute(
+            "INSERT OR IGNORE INTO task_results VALUES(?, ?, ?)",
+            (receipt["run_id"], receipt["task"], receipt["payload"]),
+        )
+        db.execute("DELETE FROM call_receipts WHERE call_id=?", (call_id,))
 
     def cached(self, run_id: str, task: str) -> str | None:
         with self.connect() as db:

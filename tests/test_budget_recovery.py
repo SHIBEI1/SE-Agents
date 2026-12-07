@@ -1,0 +1,150 @@
+import json
+import sqlite3
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
+from types import SimpleNamespace
+
+import httpx
+import pytest
+from openai import APIConnectionError, APIStatusError
+from test_engineering import approve, design, plan
+
+from integration.cli import describe
+from integration.models import ModelError, ModelRunner
+from integration.schemas import Frame, RunConfig
+from integration.service import Service
+from integration.storage import BudgetLimit
+
+
+@pytest.mark.parametrize(("rejected", "expected", "tokens"), [(True, "rejected", 0), (False, "unknown", None)])
+def test_explicit_rejection_and_uncertain_usage_are_accounted_differently(tmp_path, rejected, expected, tokens):
+    service = Service(tmp_path)
+    config = RunConfig(max_calls=1)
+    run = service.create("测试模型请求结算", config)
+    service.store.begin(run)
+    runner = ModelRunner(service.store, run, config)
+    request = httpx.Request("POST", "https://example.invalid/chat/completions")
+
+    def provider(**kwargs):
+        if rejected:
+            raise APIStatusError("拒绝", response=httpx.Response(400, request=request), body=None)
+        raise APIConnectionError(request=request)
+
+    runner.client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=provider)))
+    with pytest.raises((ModelError, BudgetLimit)):
+        runner.run("chat_frame", "pm", {}, Frame)
+    call, = service.store.call_log(run)
+    assert (call["status"], call["tokens"]) == (expected, tokens)
+    with service.store.connect() as db:
+        reserved = db.execute("SELECT reserved FROM calls WHERE run_id=?", (run,)).fetchone()["reserved"]
+    assert service.store.stage_token_usage(run, "problem") == (0 if rejected else reserved)
+
+
+def test_concurrent_reservations_share_one_token_limit(tmp_path):
+    service = Service(tmp_path)
+    config = RunConfig(max_tokens=100)
+    run = service.create("并发预算", config)
+    service.store.begin(run)
+    start = Barrier(3)
+
+    def reserve(index):
+        start.wait(timeout=10)
+        try:
+            service.store.reserve(run, f"respond:pm:{index}", "pm", str(index), str(index), 60, config)
+        except BudgetLimit:
+            return False
+        return True
+
+    with ThreadPoolExecutor(3) as pool:
+        assert sum(pool.map(reserve, range(3))) == 1
+    assert service.store.call_log(run)[0]["status"] == "pending"
+
+
+def test_recovery_after_cache_insert_fault_does_not_repeat_provider_call(tmp_path, monkeypatch):
+    calls = []
+
+    def provider(phase, role, payload):
+        assert phase == "engineering_design"
+        calls.append(phase)
+        return design("故障恢复的设计")
+
+    monkeypatch.setattr("integration.models.mock_reply", provider)
+    service = Service(tmp_path)
+    run = service.create("导入设计规格并拆分任务", RunConfig(workflow_mode="planning"))
+    with service.store.connect(write=True) as db:
+        db.execute("""CREATE TRIGGER interrupt_cache BEFORE INSERT ON task_results
+                      BEGIN SELECT RAISE(ABORT, 'fault after settlement'); END""")
+    with pytest.raises(sqlite3.IntegrityError, match="fault after settlement"):
+        service.execute(run)
+    pending, = service.store.call_log(run)
+    assert pending["status"] == "pending" and pending["tokens"] is None
+    with service.store.connect(write=True) as db:
+        db.execute("DROP TRIGGER interrupt_cache")
+    restarted = Service(tmp_path)
+    assert restarted.execute(run)["status"] == "waiting_input"
+    assert restarted.request(run)["kind"] == "design_confirm"
+    accounted, = restarted.store.call_log(run)
+    assert accounted["status"] == "ok" and accounted["tokens"] > 0
+    assert calls == ["engineering_design"]
+
+
+def test_planning_resumes_from_same_checkpoint_after_raising_call_limit(tmp_path, monkeypatch):
+    phases = []
+
+    def provider(phase, role, payload):
+        phases.append(phase)
+        return {"engineering_design": design, "task_decompose": plan,
+                "plan_review": lambda: {"findings": []}}[phase]()
+
+    monkeypatch.setattr("integration.models.mock_reply", provider)
+    service = Service(tmp_path)
+    run = service.create("生成任务计划", RunConfig(workflow_mode="planning", max_calls=1))
+    assert service.execute(run)["status"] == "waiting_input"
+    stopped = approve(service, run)
+    assert stopped["status"] == "partial" and stopped["stage"] == "task_decompose"
+    board = service.store.board(run)
+    assert board.deliberation is None
+    assert describe(service, run)["pause"]["kind"] == "calls"
+    calls = service.store.call_log(run)
+    restarted = Service(tmp_path)
+    with pytest.raises(ValueError, match="提高触发停机"):
+        restarted.execute(run, budget_revision=stopped["revision"])
+    row = restarted.execute(run, budget_revision=stopped["revision"], resume_limit=5)
+    assert row["status"] == "waiting_input"
+    assert restarted.request(run)["kind"] == "plan_confirm"
+    assert restarted.store.board(run, stopped["revision"]) == board
+    assert restarted.store.call_log(run)[:len(calls)] == calls
+    assert phases == ["engineering_design", "task_decompose", "plan_review"]
+
+
+def test_sqlite_history_from_recommendation_trial_remains_readable(tmp_path):
+    service = Service(tmp_path)
+    run = service.create("历史推荐记录", RunConfig(workflow_mode="full"), Frame(
+        audience="学生", goal="查找教室", constraints="使用公开信息",
+    ))
+    board = service.store.board(run).model_dump()
+    config = service.config(run).model_dump()
+    config.update(
+        recommendation_trial=True, phase_models={"negotiation": "模型一"}, task_models={"score": "模型二"},
+    )
+    config["stage_budgets"]["recommendation"] = {"max_tokens": 40000}
+    board["deliberation"].update(
+        attempted_objections={"OBJ-001": "fingerprint"},
+        automatic_revisions={"OPT-001": 1}, round_checks=["HC-01"],
+        score_roles=["tech", "devil"], signoff_roles=["tech"],
+        pause={"kind": "tokens", "phase": "recommendation"},
+        convergence={"status": "BUDGET_EXHAUSTED", "reason": "预算用完", "pending_ids": ["OBJ-001"]},
+    )
+    board["objections"] = [{"id": "OBJ-001", "option_id": "OPT-001", "author": "devil",
+                            "kind": "technical", "severity": "major", "reason": "缺少批次校验",
+                            "action": "复核批次", "contributors": ["tech"]}]
+    with service.store.connect(write=True) as db:
+        db.execute("UPDATE runs SET status='partial', config=? WHERE id=?", (json.dumps(config), run))
+        db.execute("UPDATE revisions SET board=? WHERE run_id=?", (json.dumps(board), run))
+    restarted = Service(tmp_path)
+    assert restarted.config(run).phase_models == {"negotiation": "模型一"}
+    restored = restarted.store.board(run)
+    assert restored.objections[0].contributors == ["tech"]
+    assert restored.deliberation.automatic_revisions == {"OPT-001": 1}
+    assert describe(restarted, run)["pause"]["current_limit"] == 40000
+    assert restarted.store.stage_token_usage(run, "recommendation") == 0

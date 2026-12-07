@@ -13,7 +13,7 @@ from integration.presentation import (
     decision_text,
     zh,
 )
-from integration.schemas import ROLE_NAMES, Blackboard, RunConfig, canonical, digest
+from integration.schemas import ROLE_NAMES, Blackboard, Deliberation, RunConfig, canonical, digest
 
 
 def technical_body(title: str, body: str) -> str:
@@ -48,7 +48,9 @@ def export_json(board: Blackboard, config: RunConfig, run: dict, calls: list[dic
     )
 
 
-def export_design_spec(spec: DesignSpecification, *, confirmed: bool) -> str:
+def export_design_spec(
+    spec: DesignSpecification, *, confirmed: bool, deliberation: Deliberation | None = None,
+) -> str:
     def cell(value: str) -> str:
         return " ".join(value.splitlines()).replace("|", r"\|")
 
@@ -80,6 +82,24 @@ def export_design_spec(spec: DesignSpecification, *, confirmed: bool) -> str:
     for title, items in (("约束", spec.constraints), ("待验证假设", spec.assumptions)):
         if items:
             sections.extend([f"## {title}", "\n".join(f"- {item}" for item in items)])
+    if deliberation and deliberation.trace:
+        sections.extend(["## 需求来源", table(["需求编号", "来源", "依据"], [
+            (item.requirement_id, "、".join(item.source_ids), item.rationale)
+            for item in deliberation.trace.links
+        ])])
+        if deliberation.trace.unresolved_conditions:
+            sections.extend(["## 待验证条件与剩余风险", table(["编号", "内容"], [
+                (ref, text) for ref, text in deliberation.trace.unresolved_conditions.items()
+            ])])
+        for decision in deliberation.design_decisions:
+            if decision.status != "approved":
+                continue
+            sections.extend([
+                f"### {decision.id} · {decision.title} · v{decision.option_version}",
+                decision.rationale,
+                " · ".join([*decision.source_claim_ids, *decision.source_decision_ids,
+                            *decision.objection_ids, *decision.evidence_ids]),
+            ])
     return "\n\n".join(sections) + "\n"
 
 
@@ -114,7 +134,9 @@ def export_markdown(board: Blackboard, config: RunConfig, run: dict, calls: list
         return export_technical_report(board, run["name"])
     if board.engineering and board.engineering.design:
         spec = board.engineering.design
-        return export_design_spec(spec, confirmed=bool(board.engineering.design_approval))
+        return export_design_spec(
+            spec, confirmed=bool(board.engineering.design_approval), deliberation=board.deliberation,
+        )
     mode = "模拟演示" if config.mode == "mock" else config.model
     status = "可供用户审阅" if run["status"] == "completed" else "部分结果"
     lines = [

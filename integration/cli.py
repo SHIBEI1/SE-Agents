@@ -25,7 +25,7 @@ def read_idea(path: Path) -> str:
 def describe(service: Service, run_id: str) -> dict:
     row = service.store.run(run_id)
     board = service.store.board(run_id, row["revision"])
-    return {
+    description = {
         "id": run_id,
         "status": row["status"],
         "stage": row["stage"],
@@ -33,6 +33,14 @@ def describe(service: Service, run_id: str) -> dict:
         "reason": board.stop_reason or row["error"],
         "request": service.request(run_id),
     }
+    config = service.config(run_id)
+    if pause := service.resumable_pause(row, board, config):
+        verdict = board.deliberation.convergence if board.deliberation else None
+        description["pause"] = {**pause.model_dump(), "pending_ids": verdict.pending_ids if verdict else []}
+        if pause.kind != "graph_steps":
+            current, maximum = service.resume_bounds(pause, config)
+            description["pause"].update(current_limit=current, maximum_limit=maximum)
+    return description
 
 
 def demo(service: Service, blocked: bool) -> str:
@@ -76,8 +84,12 @@ def main() -> None:
     start.add_argument("file", type=Path)
     start.add_argument("--workflow", choices=["full", "planning", "legacy"], default="full")
     start.add_argument("--max-parallel", type=int, choices=range(1, 5), default=2)
-    for name in ("show", "resume", "cancel"):
+    for name in ("show", "cancel"):
         commands.add_parser(name).add_argument("run_id")
+    resume = commands.add_parser("resume", help="继续已中断的任务或从限额停机恢复")
+    resume.add_argument("run_id")
+    resume.add_argument("--revision", type=int, help="show 显示的停机版本")
+    resume.add_argument("--limit", type=int, help="触发停机的阶段或任务的新累计上限")
     answer = commands.add_parser("answer")
     answer.add_argument("run_id")
     answer.add_argument("file", type=Path, help="包含 request_id、value、reason 的 JSON")
@@ -106,7 +118,7 @@ def main() -> None:
             ):
                 raise ValueError("历史模拟任务只供查看。请使用真实模型新建技术报告任务。")
             if args.command == "resume":
-                service.execute(run_id)
+                service.execute(run_id, budget_revision=args.revision, resume_limit=args.limit)
             elif args.command == "answer":
                 service.execute(run_id, json.loads(args.file.read_text(encoding="utf-8")))
             elif args.command == "reply":

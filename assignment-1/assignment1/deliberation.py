@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from assignment1.argumentation import SUCCESSFULLY_CLOSED, option_ref, record_event
+from assignment1.options import next_id, option_id
 from integration.schemas import (
     DIMENSIONS,
     ROLES,
@@ -22,28 +24,29 @@ from integration.schemas import (
 
 def cluster(replies: dict[Role, Divergence], board: Blackboard) -> None:
     groups: dict[str, Option] = {}
+    first_claim = len(board.claims)
     for role in ROLES:
         reply = replies[role]
         board.divergence_notes[role] = reply.note
         for seed in reply.options:
             key = digest(seed.model_dump())
             if key not in groups:
-                option_id = f"OPT-{len(groups) + 1:03}"
+                identifier = option_id(board, len(groups) + 1)
                 assumptions = [
                     Assumption(
-                        **item.model_dump(), id=f"ASM-{option_id[4:]}-{index}", option_id=option_id
+                        **item.model_dump(), id=f"ASM-{identifier[4:]}-{index}", option_id=identifier
                     )
                     for index, item in enumerate(seed.assumptions, 1)
                 ]
                 groups[key] = Option(
                     **seed.model_dump(exclude={"assumptions"}),
-                    id=option_id,
+                    id=identifier,
                     claim_ids=[],
                     assumptions=assumptions,
                 )
             option = groups[key]
             claim = Claim(
-                id=f"CLM-{len(board.claims) + 1:03}",
+                id=next_id(board, "CLM", len(board.claims) + 1),
                 author=role,
                 option_id=option.id,
                 rationale=reply.note,
@@ -51,6 +54,15 @@ def cluster(replies: dict[Role, Divergence], board: Blackboard) -> None:
             board.claims.append(claim)
             option.claim_ids.append(claim.id)
     board.options = list(groups.values())
+    if board.deliberation:
+        by_id = {item.id: item for item in board.options}
+        for claim in board.claims[first_claim:]:
+            option = by_id[claim.option_id]
+            record_event(
+                board, option, author=claim.author, kind="PROPOSE", relation="derives_from",
+                targets=["USER-IDEA", claim.id], content=option.approach,
+                rationale=claim.rationale,
+            )
 
 
 def shortlisted(board: Blackboard) -> list[Option]:
@@ -61,13 +73,37 @@ def critique_input(board: Blackboard, options: list[Option] | None = None) -> di
     if options is None:
         options = shortlisted(board)
     ids = {option.id for option in options}
-    return {
+    payload = {
         "idea": board.idea,
         "frame": board.frame.model_dump(),
         "options": [item.model_dump() for item in options],
-        "claims": [claim.model_dump() for claim in board.claims if claim.option_id in ids],
+        "claims": [
+            claim.model_dump() for claim in board.claims
+            if claim.option_id in ids or (board.deliberation and any(
+                claim.id in option.claim_ids for option in options
+            ))
+        ],
         "critical_ids": [a.id for option in options for a in option.assumptions if a.critical],
     }
+    if board.deliberation and board.deliberation.problem:
+        problem = board.deliberation.problem
+        payload["problem"] = {
+            name: [item.model_dump(include={"id", "text", "origin"}) for item in getattr(problem, name)]
+            for name in ("goals", "non_goals", "hard_constraints", "success_criteria")
+        }
+        payload["options"] = [
+            option.model_dump(include={
+                "id", "version", "title", "approach", "features", "limitations", "assumptions",
+                "addressed_problem_ids", "hard_constraint_results", "estimated_cost", "validation_plan",
+            })
+            for option in options
+        ]
+        payload["previous_versions"] = [
+            item.model_dump(include={"id", "version", "approach", "features", "assumptions"})
+            for item in board.deliberation.option_history if item.id in ids
+            and any(option.id == item.id and option.version == item.version + 1 for option in options)
+        ]
+    return payload
 
 
 def critique_targets(payload: dict, role: Role) -> dict:
@@ -108,22 +144,53 @@ def validate_critique(
         raise ValueError(f"checked_assumptions 缺少必查编号：{missing}。超出本批的编号：{invalid}。")
 
 
-def record_objections(board: Blackboard, assumption_reviews: dict[str, AssumptionReview]) -> None:
+def record_objections(
+    board: Blackboard, assumption_reviews: dict[str, AssumptionReview], *,
+    critiques: dict[Role, Critique] | None = None, options: list[Option] | None = None,
+) -> None:
+    if critiques is None:
+        critiques = board.critiques
+    if options is None:
+        options = shortlisted(board)
+    initial_count = len(board.objections)
+    historical_count = len(board.deliberation.objection_history) if board.deliberation else 0
+    versions = {item.id: item for item in board.options}
     for role in ROLES:
-        for issue in board.critiques[role].objections:
+        if board.deliberation:
+            claims = {item.id: item for item in board.claims}
+            for review in critiques[role].reviews:
+                claim = claims[review.claim_id]
+                option = versions[claim.option_id]
+                opposition = review.stance == "oppose"
+                record_event(
+                    board, option, author=role, kind="CHALLENGE" if opposition else "SUPPORT",
+                    relation="attacks" if opposition else "supports", targets=[claim.id],
+                    content=review.stance, rationale=review.reason,
+                )
+        for issue in critiques[role].objections:
+            option = versions[issue.option_id]
+            if any(
+                item.option_id == option.id and item.option_version == option.version
+                and item.author == role and item.kind == issue.kind and item.reason == issue.reason
+                and item.assumption_id == issue.assumption_id
+                for item in board.objections
+            ):
+                continue
             board.objections.append(
                 Objection(
                     **issue.model_dump(),
-                    id=f"OBJ-{len(board.objections) + 1:03}",
+                    id=next_id(board, "OBJ", len(board.objections) + historical_count + 1),
                     author=role,
-                    status={
+                    status="open" if board.deliberation else {
                         "value": "needs_human",
                         "factual": "needs_evidence",
-                        "tradeoff": "open",
-                    }[issue.kind],
+                    }.get(issue.kind, "open"),
+                    option_version=option.version,
+                    target_ids=[option_ref(option), *([issue.assumption_id] if issue.assumption_id else [])]
+                    if board.deliberation else [],
                 )
             )
-    for option in shortlisted(board):
+    for option in options:
         for assumption in option.assumptions:
             if not assumption.critical or any(
                 item.kind == "factual"
@@ -135,7 +202,7 @@ def record_objections(board: Blackboard, assumption_reviews: dict[str, Assumptio
             review = assumption_reviews.get(assumption.id)
             board.objections.append(
                 Objection(
-                    id=f"OBJ-{len(board.objections) + 1:03}",
+                    id=next_id(board, "OBJ", len(board.objections) + historical_count + 1),
                     author="devil" if review else "program",
                     option_id=option.id,
                     assumption_id=assumption.id,
@@ -143,8 +210,17 @@ def record_objections(board: Blackboard, assumption_reviews: dict[str, Assumptio
                     severity="major",
                     reason=review.reason if review else assumption.statement,
                     action=review.action if review else assumption.verification_plan,
-                    status="needs_evidence",
+                    status="open" if board.deliberation else "needs_evidence",
+                    option_version=option.version,
+                    target_ids=[option_ref(option), assumption.id] if board.deliberation else [],
                 )
+            )
+    if board.deliberation:
+        for issue in board.objections[initial_count:]:
+            record_event(
+                board, versions[issue.option_id], author=issue.author, kind="CHALLENGE",
+                relation="attacks", targets=[issue.id, *issue.target_ids],
+                content=issue.reason, rationale=issue.action,
             )
 
 
@@ -153,7 +229,10 @@ def condition_status(board: Blackboard, option_id: str) -> dict[str, bool]:
     result = {item.id: item.status == "supported" for item in option.assumptions}
     result.update(
         {
-            item.id: item.status == "resolved"
+            item.id: (
+                item.status in SUCCESSFULLY_CLOSED and item.option_version == option.version
+                if board.deliberation else item.status == "resolved"
+            )
             for item in board.objections
             if item.option_id == option_id
         }
@@ -188,12 +267,13 @@ def validate_score(board: Blackboard, score: Scorecard, option_ids: list[str]) -
 
 
 def option_assessments(board: Blackboard, option_id: str) -> list[Assessment]:
+    version = next(item.version for item in board.options if item.id == option_id)
     return [
         item
         for role in ROLES
         if role in board.scores
         for item in board.scores[role].assessments
-        if item.option_id == option_id
+        if item.option_id == option_id and item.option_version == version
     ]
 
 
@@ -256,7 +336,10 @@ def blocking_ids(board: Blackboard, option_id: str) -> list[str]:
     ] + [
         issue.id
         for issue in board.objections
-        if issue.option_id == option_id and issue.severity == "major" and issue.status != "resolved"
+        if issue.option_id == option_id and issue.severity == "major" and (
+            issue.status not in (SUCCESSFULLY_CLOSED if board.deliberation else {"resolved"})
+            or issue.option_version != option.version
+        )
     ]
 
 
