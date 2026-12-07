@@ -223,3 +223,51 @@ def test_requirement_trace_and_stale_signoff_in_full_flow(tmp_path, monkeypatch)
     trace.links[0].source_ids = ["ADR-INVALID"]
     with pytest.raises(ValueError, match="不存在"):
         traceability.verify_baseline_trace(board)
+
+
+def test_stalled_major_issue_escalates_to_human_ruling_instead_of_bare_stop(tmp_path, monkeypatch):
+    """协商停滞不应裸停 partial；技术类重大异议升级为人工裁决，人接受风险后可继续收敛。"""
+    import copy
+
+    from integration import models
+
+    def stubborn(stage, role, payload):
+        reply = copy.deepcopy(mock_reply(stage, role, payload))
+        if stage == "critique" and role == "devil":
+            reply["objections"] = [
+                {"option_id": item["id"], "kind": "technical", "severity": "major",
+                 "reason": "并发更新会覆盖数据。", "action": "给出冲突处理规则。",
+                 "assumption_id": None}
+                for item in payload.get("options", [])
+            ]
+        if stage == "review_revision":
+            for finding in reply.get("findings", []):
+                finding["verdict"] = "retained"
+                finding["evidence_ids"] = []
+        return reply
+
+    monkeypatch.setattr(models, "mock_reply", stubborn)
+    service = Service(tmp_path)
+    run = service.create(IDEA, RunConfig(workflow_mode="full", escalate_on_stall=True), FRAME)
+    row = service.execute(run)
+
+    # 不再停在 convergence_check 的裸 partial，而是进入人工裁决点。
+    assert row["status"] == "waiting_input"
+    board = service.store.board(run)
+    assert service.request(run)["kind"] == "resolve"
+    assert board.deliberation.convergence.status == "HUMAN_REQUIRED"
+    escalated = [i for i in board.objections if i.status == "escalated" and i.kind == "technical"]
+    assert escalated
+
+    # 人工接受剩余风险后，阻塞解除，可继续到 Proposal 并达成 CONVERGED。
+    req = service.request(run)
+    row = service.execute(run, {
+        "request_id": req["id"], "reason": "人工接受剩余风险",
+        "value": {"choice": "接受该剩余风险并按现有冲突处理说明交付。"},
+    })
+    assert row["status"] == "waiting_input"
+    board = service.store.board(run)
+    assert board.deliberation.convergence.status == "CONVERGED"
+    # decision_gate 只裁决被选中方案的异议；其他候选的 escalated 记录保留用于审计。
+    assert not any(i.status == "escalated" and i.option_id == board.proposal.option_id
+                   for i in board.objections)

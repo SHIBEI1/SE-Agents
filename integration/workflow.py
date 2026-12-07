@@ -66,6 +66,7 @@ from integration.schemas import (
     DraftRevision,
     Evidence,
     Frame,
+    ObjectionTransition,
     Role,
     Scorecard,
     Signoff,
@@ -1301,6 +1302,22 @@ class Workshop:
         if stop and work:
             self.pause_rounds(board)
         elif stop:
+            # 协商停滞时，不再直接裸停在 partial。对 full 作业模式（含人工裁决点），
+            # 把仍滞留的重大异议升级为 escalated，让后续 decision_gate 走人工裁决出口；
+            # 人可「接受剩余风险」或给出修订意见，从而让流程继续走向可交付的需求规格。
+            # 这样既保留"不伪装共识"的诚实性，又避免真实模型下反复修订无进展时无路可走。
+            if self.model.config.escalate_on_stall:
+                escalated = self.escalate_stalled_objections(board, candidates)
+                if escalated and self.model.config.internal_deliberation:
+                    board.outcome, board.stop_reason = None, None
+                    ledger.convergence = result(
+                        "HUMAN_REQUIRED", "协商未形成可核查进展，剩余重大异议转人工裁决。",
+                        pending=unfinished_ids(board),
+                    )
+                    return self.commit(
+                        state, "convergence_check", board, halt=False, revise=False,
+                        negotiated=True, round_in_progress=False,
+                    )
             board.outcome = "partial"
             board.stop_reason = "当前待比较候选仍有重大阻塞，协商未形成可核查进展。"
             ledger.convergence = result("STAGNATED", board.stop_reason, pending=unfinished_ids(board))
@@ -1311,6 +1328,36 @@ class Workshop:
             state, "convergence_check", board, halt=stop, revise=revise,
             negotiated=True, round_in_progress=False,
         )
+
+    @staticmethod
+    def escalate_stalled_objections(board: Blackboard, candidates: dict) -> list[str]:
+        """把仍在滞留、且已无法再通过协商关闭的重大异议升级为人工裁决状态。
+
+        只处理仍开放/保留（open/retained）且属于可协商类别的重大异议；事实类异议
+        仍走证据门，value/requirement 已在 route_new_objections 中升级。返回被升级编号。
+        """
+        from assignment1.negotiation import REVIEWABLE_KINDS
+
+        upgraded = []
+        by_option = {item.id: item for item in board.options}
+        for issue in board.objections:
+            option = by_option.get(issue.option_id)
+            if option is None or issue.option_id not in candidates:
+                continue
+            if issue.severity != "major" or issue.kind not in REVIEWABLE_KINDS:
+                continue
+            if issue.status not in {"open", "retained"}:
+                continue
+            previous = issue.status
+            issue.status = "escalated"
+            issue.option_version = option.version
+            issue.transitions.append(ObjectionTransition(
+                from_status=previous, to_status="escalated",
+                rationale="协商停滞，转人工裁决以决定是否接受剩余风险。",
+                actor="program", option_version=option.version, created_at=time.time(),
+            ))
+            upgraded.append(issue.id)
+        return upgraded
 
     @staticmethod
     def pause_rounds(board: Blackboard) -> None:

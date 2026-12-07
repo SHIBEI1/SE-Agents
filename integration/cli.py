@@ -84,6 +84,10 @@ def main() -> None:
     start.add_argument("file", type=Path)
     start.add_argument("--workflow", choices=["full", "planning", "legacy"], default="full")
     start.add_argument("--max-parallel", type=int, choices=range(1, 5), default=2)
+    start.add_argument(
+        "--no-escalate-on-stall", action="store_true",
+        help="协商停滞时保持默认的诚实 partial 语义，不转人工裁决。",
+    )
     for name in ("show", "cancel"):
         commands.add_parser(name).add_argument("run_id")
     resume = commands.add_parser("resume", help="继续已中断的任务或从限额停机恢复")
@@ -107,6 +111,7 @@ def main() -> None:
                 "workflow_mode": args.workflow, "max_parallel_tasks": args.max_parallel,
                 "chat_mode": args.workflow == "full", "max_calls": 100, "max_tokens": 800_000,
                 "max_output_tokens": 8192,
+                "escalate_on_stall": args.workflow == "full" and not args.no_escalate_on_stall,
             })
             run_id = service.create(read_idea(args.file), config)
             service.execute(run_id)

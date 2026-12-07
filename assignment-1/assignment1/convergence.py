@@ -83,8 +83,11 @@ def candidate_deliberation(board: Blackboard, option: Option) -> CandidateDelibe
               and item.status in SUCCESSFULLY_CLOSED}
     missing_goals = [goal.id for goal in board.deliberation.problem.goals
                      if goal.id not in option.addressed_problem_ids] if board.deliberation.problem else []
+    # escalated 异议已交由 decision_gate 的人工裁决出口处理，不再作为程序侧阻塞，
+    # 否则协商停滞升级为人工裁决后仍会被可行性门拦住、回到裸停 partial 的老路。
     blocking = [
         *(item.id for item in issues if item.id not in closed
+          and item.status != "escalated"
           and item.kind not in {"factual", "requirement", "value"}),
         *(item.constraint_id for item in option.hard_constraint_results if item.result == "FAIL"),
         *(item.id for item in option.assumptions if item.critical and item.status == "refuted"),

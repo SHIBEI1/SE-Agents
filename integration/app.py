@@ -223,6 +223,12 @@ def new_chat(name: str) -> None:
                "技术报告与项目构建": "legacy"}
     mode = choices[st.selectbox("选择起点", list(choices), key="workflow-choice")]
     parallel = st.number_input("最大并行任务数", min_value=1, max_value=4, value=2, step=1)
+    escalate_on_stall = st.checkbox(
+        "协商停滞时转人工裁决（推荐用于完整流程）",
+        value=mode == "full",
+        help="开启后，若模型反复修订仍无法关闭重大异议，流程不再无解停住，"
+             "而是把剩余异议交给你裁决：可接受剩余风险后继续生成需求规格。",
+    )
     if mode == "planning":
         st.write("上传已有设计规格，确认模块与需求后，由 PM Agent 拆分任务。可编辑依赖并重排甘特图。")
     elif mode == "full":
@@ -236,6 +242,7 @@ def new_chat(name: str) -> None:
             "workflow_mode": mode, "max_parallel_tasks": int(parallel),
             "chat_mode": mode == "full", "max_calls": 100,
             "max_tokens": 800_000, "max_output_tokens": 8192,
+            "escalate_on_stall": bool(escalate_on_stall),
         })
     except ValueError as exc:
         st.warning(str(exc))

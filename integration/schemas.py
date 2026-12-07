@@ -66,6 +66,9 @@ class RunConfig(Record):
     max_negotiation_rounds: int = Field(default=3, ge=1, le=6)
     max_stalled_rounds: int = Field(default=2, ge=1, le=6)
     min_consensus: float = Field(default=0.75, gt=0, le=1)
+    # 协商停滞时把未解决的技术类重大异议升级为人工裁决出口（避免弱模型下无解裸停）。
+    # 默认关闭以保留“诚实停滞为 partial”的既有语义；真实模型演示可显式开启。
+    escalate_on_stall: bool = False
     deliberation_mode: Literal["complete", "negotiation", "baseline"] = "complete"
     evaluation_only: bool = False
     recommendation_trial: bool = Field(default=False, exclude_if=lambda value: not value)
