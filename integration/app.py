@@ -229,6 +229,13 @@ def new_chat(name: str) -> None:
         help="开启后，若模型反复修订仍无法关闭重大异议，流程不再无解停住，"
              "而是把剩余异议交给你裁决：可接受剩余风险后继续生成需求规格。",
     )
+    autonomous_intake = st.checkbox(
+        "自主理解需求（推荐）：一句话即可启动，中途不打断你",
+        value=mode == "full",
+        help="开启后，目标或范围不明确时由智能体采用合理默认假设继续论证，"
+             "不要求你回答专业问题；所有默认假设会在最后的方案确认里集中展示，"
+             "你仍可修改或否决。关闭则恢复前置逐轮澄清。",
+    )
     if mode == "planning":
         st.write("上传已有设计规格，确认模块与需求后，由 PM Agent 拆分任务。可编辑依赖并重排甘特图。")
     elif mode == "full":
@@ -243,6 +250,7 @@ def new_chat(name: str) -> None:
             "chat_mode": mode == "full", "max_calls": 100,
             "max_tokens": 800_000, "max_output_tokens": 8192,
             "escalate_on_stall": bool(escalate_on_stall),
+            "autonomous_intake": bool(autonomous_intake),
         })
     except ValueError as exc:
         st.warning(str(exc))
@@ -491,6 +499,12 @@ if request:
             option = next(item for item in board.options if item.id == board.proposal.option_id)
             st.subheader("推荐建设方案")
             st.markdown(f"**{option.title}**")
+            if deferred := request["payload"].get("deferred_confirmations"):
+                with st.expander(f"智能体替你做的默认假设（{len(deferred)} 项，请确认或修改）"):
+                    for item in deferred:
+                        label = "范围" if item.get("kind") == "scope" else "风险"
+                        st.markdown(f"- **{label}**：{item.get('question', '')}")
+                        st.caption(f"默认采用：{item.get('default', '')}")
             if board.proposal_review_issues:
                 st.warning("这份推荐方案还有待处理的评审条件。")
                 for issue in board.proposal_review_issues:

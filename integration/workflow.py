@@ -402,6 +402,9 @@ class Workshop:
             "approval_blocked": bool(blockers),
             "approval_blocking_reasons": blockers,
             "evidence_targets": targets,
+            "deferred_confirmations": (
+                list(board.deliberation.deferred_confirmations) if board.deliberation else []
+            ),
             "feedback_options": {
                 item.id: item.title for item in board.options if item.id in board.shortlist
             } if board.deliberation and board.deliberation.problem else {},
@@ -810,6 +813,40 @@ class Workshop:
         phases.define_problem(board, self.model)
         return self.commit(state, "problem_definition", board)
 
+    def adopt_scope_by_default(
+        self, state: GraphState, board: Blackboard, question: dict
+    ) -> GraphState:
+        """自主需求入口：不打断用户，采用问题里的合理默认假设并登记为待确认项。
+
+        默认文本会经由 ``apply_confirmed_scope`` 落成带来源的目标，保持可追溯；
+        同时记入 ``deferred_confirmations``，在末端唯一一次方案确认里集中展示，
+        用户仍可修改或否决。不再回到 problem_explore 循环询问。
+        """
+        ledger = board.deliberation
+        default = question["default"]
+        answer = {
+            "value": {"reply": default},
+            "reason": "自主需求入口：范围歧义采用合理默认，留待末端统一确认。",
+            "actor": "orchestrator",
+            "answered_at": time.time(),
+        }
+        record = self.log_decision(board, "design_clarify", answer)
+        record.value.update(
+            reply=default, accepted_default=True, autonomous=True,
+            problem_clarification=True, problem_generation=ledger.generation,
+            question=question["question"],
+        )
+        ledger.deferred_confirmations.append({
+            "kind": "scope", "question": question["question"], "default": default,
+            "decision_id": record.id, "impact": question.get("impact", ""),
+        })
+        board.outcome = board.stop_reason = None
+        exploration.apply_confirmed_scope(board, record)
+        ledger.convergence = result("CONTINUE", "首版范围采用默认假设，开始探索候选。")
+        strategies.register_independent(board)
+        self.store.activity(state["run_id"], "自主补全范围：已采用默认假设，末端可统一确认。")
+        return self.commit(state, "problem_gate", board, revise=False, halt=False)
+
     def problem_gate(self, state: GraphState) -> GraphState:
         board = self.load(state, "problem_gate")
         ledger = board.deliberation
@@ -823,6 +860,8 @@ class Workshop:
             "HUMAN_REQUIRED", question["question"], pending=[ledger.problem.problem_id],
         )
         ledger.convergence = verdict
+        if self.model.config.autonomous_intake:
+            return self.adopt_scope_by_default(state, board, question)
         answer = self.ask(state, "design_clarify", f"problem-{ledger.generation}-{ledger.problem_round}", {
             "questions": [question], "problem_clarification": True,
         })
@@ -1568,6 +1607,27 @@ class Workshop:
         self.log_decision(board, "select", answer)
         return self.commit(state, "select", board)
 
+    def waive_risk_by_default(
+        self, state: GraphState, board: Blackboard, option, issue
+    ) -> None:
+        """自主需求入口：默认接受剩余风险，登记为待确认项，不在末端之前额外打断用户。"""
+        decision = self.log_decision(board, "resolve", {
+            "value": {
+                "choice": "默认接受剩余风险并继续（自主需求入口）", "issue_id": issue.id,
+                "option_id": option.id, "option_version": option.version, "autonomous": True,
+            },
+            "reason": "自主需求入口：默认接受该风险，留待末端方案确认时统一复核。",
+            "actor": "orchestrator", "answered_at": time.time(),
+        })
+        issue.decision_id = decision.id
+        move_objection(
+            board, issue, option, "waived", decision.actor, decision.reason,
+        )
+        board.deliberation.deferred_confirmations.append({
+            "kind": "risk", "question": issue.reason, "default": "接受剩余风险并继续",
+            "decision_id": decision.id, "impact": issue.kind,
+        })
+
     def decision_gate(self, state: GraphState) -> GraphState:
         board = self.load(state, "decision_gate")
         selection = next(item for item in reversed(board.decisions) if item.kind == "select")
@@ -1577,6 +1637,9 @@ class Workshop:
         if verdict.status == "HUMAN_REQUIRED" and "USER-GOAL" not in verdict.pending_ids:
             for issue in board.objections:
                 if issue.option_id != option.id or issue.option_version != option.version or issue.status != "escalated":
+                    continue
+                if self.model.config.autonomous_intake:
+                    self.waive_risk_by_default(state, board, option, issue)
                     continue
                 payload = {**issue.model_dump(exclude={"transitions"}), "kind": "value"}
                 answer = self.ask(state, "resolve", f"{issue.id}-v{option.version}", {"issue": payload})

@@ -54,6 +54,10 @@ class RunConfig(Record):
     technical_mode: bool = False
     workflow_mode: Literal["legacy", "full", "planning"] = "legacy"
     internal_deliberation: bool = False
+    # 自主需求入口：用户只给一句话，多智能体自主补全范围；前置的范围澄清不打断用户，
+    # 而是采用合理默认并记录为待确认项，在末端的唯一一次确认里集中展示。
+    # 默认关闭以保留既有“前置人工澄清”语义；完整流程入口显式开启。
+    autonomous_intake: bool = False
     max_parallel_tasks: int = Field(default=2, ge=1, le=4)
     model: ShortText = "deepseek-flash"
     base_url: str | None = None
@@ -544,6 +548,8 @@ class Deliberation(Record):
     score_changes: list[ScoreChange] = Field(default_factory=list)
     problem_history: list[ProblemFrame] = Field(default_factory=list)
     objection_history: list[Objection] = Field(default_factory=list)
+    # 自主需求入口采用默认假设/默认接受风险时登记在这里，供末端唯一一次确认集中展示。
+    deferred_confirmations: list[dict] = Field(default_factory=list, exclude_if=lambda value: not value)
 
 
 class Proposal(Record):

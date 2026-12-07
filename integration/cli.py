@@ -88,6 +88,10 @@ def main() -> None:
         "--no-escalate-on-stall", action="store_true",
         help="协商停滞时保持默认的诚实 partial 语义，不转人工裁决。",
     )
+    start.add_argument(
+        "--no-autonomous-intake", action="store_true",
+        help="保留前置人工澄清：范围歧义会先打断用户，而不是采用默认假设留待末端确认。",
+    )
     for name in ("show", "cancel"):
         commands.add_parser(name).add_argument("run_id")
     resume = commands.add_parser("resume", help="继续已中断的任务或从限额停机恢复")
@@ -112,6 +116,7 @@ def main() -> None:
                 "chat_mode": args.workflow == "full", "max_calls": 100, "max_tokens": 800_000,
                 "max_output_tokens": 8192,
                 "escalate_on_stall": args.workflow == "full" and not args.no_escalate_on_stall,
+                "autonomous_intake": args.workflow == "full" and not args.no_autonomous_intake,
             })
             run_id = service.create(read_idea(args.file), config)
             service.execute(run_id)

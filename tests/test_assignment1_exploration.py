@@ -235,3 +235,44 @@ def test_pareto_and_reassessment_use_real_evidence_and_leave_unknown_scores(tmp_
     }])
     with pytest.raises(ValueError, match="需要当前设计细节"):
         trade_study.validate_reassessment(board, "tech", [current], unaudited)
+
+
+def test_autonomous_intake_reaches_plan_without_front_questions(tmp_path):
+    """自主需求入口：一句话即可跑通，首次人工请求是末端方案确认，而非前置范围澄清。"""
+    service = Service(tmp_path)
+    run_id = service.create(
+        "工具", RunConfig(workflow_mode="full", autonomous_intake=True), None,
+    )
+    row = service.execute(run_id)
+    assert row["status"] == "waiting_input"
+    request = service.request(run_id)
+    assert request["kind"] == "proposal_confirm"
+    board = service.store.board(run_id)
+    ledger = board.deliberation
+    assert not ledger.deferred_confirmations or all(
+        item["kind"] in {"scope", "risk"} for item in ledger.deferred_confirmations
+    )
+    defaulted = [item for item in ledger.deferred_confirmations if item["kind"] == "scope"]
+    assert len(defaulted) == 1
+    assert defaulted[0]["default"]
+    decision = next(
+        item for item in board.decisions
+        if item.id == defaulted[0]["decision_id"]
+    )
+    assert decision.value["accepted_default"] is True
+    assert decision.value["autonomous"] is True
+    assert decision.actor == "orchestrator"
+    assert any(
+        goal.quote == defaulted[0]["default"] and decision.id in goal.source_ids
+        for goal in ledger.problem.goals
+    )
+    assert not ledger.problem_question
+    payload = request["payload"]
+    assert payload["deferred_confirmations"] == ledger.deferred_confirmations
+
+
+def test_autonomous_intake_is_opt_in_so_legacy_clarification_still_applies(tmp_path):
+    service = Service(tmp_path)
+    run_id, pending = start(service, "工具", None)
+    assert pending["status"] == "waiting_input"
+    assert service.request(run_id)["kind"] == "design_clarify"
