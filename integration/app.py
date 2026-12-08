@@ -223,6 +223,11 @@ def new_chat(name: str) -> None:
                "技术报告与项目构建": "legacy"}
     mode = choices[st.selectbox("选择起点", list(choices), key="workflow-choice")]
     parallel = st.number_input("最大并行任务数", min_value=1, max_value=4, value=2, step=1)
+    autonomous_intake = st.checkbox(
+        "自主补全首版范围",
+        value=mode == "full",
+        help="开启后，系统补全可合理推断的范围，汇总供你确认。需要你决定产品方向时会单独询问。",
+    )
     if mode == "planning":
         st.write("上传已有设计规格，确认模块与需求后，由 PM Agent 拆分任务。可编辑依赖并重排甘特图。")
     elif mode == "full":
@@ -236,6 +241,7 @@ def new_chat(name: str) -> None:
             "workflow_mode": mode, "max_parallel_tasks": int(parallel),
             "chat_mode": mode == "full", "max_calls": 100,
             "max_tokens": 800_000, "max_output_tokens": 8192,
+            "autonomous_intake": bool(autonomous_intake),
         })
     except ValueError as exc:
         st.warning(str(exc))
@@ -484,13 +490,19 @@ if request:
             option = next(item for item in board.options if item.id == board.proposal.option_id)
             st.subheader("推荐建设方案")
             st.markdown(f"**{option.title}**")
+            if deferred := request["payload"].get("deferred_confirmations"):
+                with st.expander(f"智能体替你做的默认假设（{len(deferred)} 项，请确认或修改）"):
+                    for item in deferred:
+                        label = "范围" if item.get("kind") == "scope" else "风险"
+                        st.markdown(f"- **{label}**：{item.get('question', '')}")
+                        st.caption(f"默认采用：{item.get('default', '')}")
             if board.proposal_review_issues:
                 st.warning("这份推荐方案还有待处理的评审条件。")
                 for issue in board.proposal_review_issues:
                     st.write(zh(issue))
             for title, content in board.proposal.sections.items():
                 with st.expander(title, expanded=title in {
-                    "范围与非目标", "核心功能", "决策依据", "未决问题与分歧",
+                    "产品目标", "核心场景", "范围与非目标", "核心功能", "验收标准", "实施前待验证条件",
                 }):
                     st.markdown(zh(content))
             with st.expander("各角色的复核结论"):
@@ -516,12 +528,16 @@ if request:
                                 "source": source, "excerpt": excerpt,
                             }, "补充该事实异议的核查材料")
         confirmation_labels = {
-            "proposal_confirm": "采纳方案并整理需求",
+            "proposal_confirm": "确认产品方向",
             "design_confirm": "确认设计规格并拆任务",
             "plan_confirm": (
                 "复核并确认任务计划" if request["payload"].get("review_required") else "确认任务计划"
             ),
         }
+        if request["kind"] == "requirements_confirm" and (
+            (request["payload"]["document"].get("decision_context") or {}).get("execution_status") == "conditional"
+        ):
+            confirmation_labels["requirements_confirm"] = "确认规格并保留待验证条件"
         with (approval_slot or st.container()), st.form(f"approval-{request['id']}"):
             feedback = st.text_area("修改意见，退回时必填", max_chars=2400)
             feedback_options = request["payload"].get("feedback_options", {})
@@ -534,7 +550,7 @@ if request:
                     "goal": "改变核心目标", "scope": "改变范围或约束",
                 }
                 feedback_scope = st.selectbox("退回修改的范围", list(scopes), format_func=scopes.get)
-                if len(feedback_options) > 1:
+                if len(feedback_options) > 1 and feedback_scope in {"candidate", "technical"}:
                     selected_ref = board.proposal.option_id
                     options = [selected_ref, *(ref for ref in feedback_options if ref != selected_ref)]
                     feedback_option = st.selectbox(
@@ -550,7 +566,7 @@ if request:
                 type="primary",
                 disabled=bool(request["payload"].get("approval_blocked")),
             )
-            rejected = reject.form_submit_button("退回重新论证" if proposal_question else "退回修改")
+            rejected = reject.form_submit_button("调整方向或补充需求" if proposal_question else "退回修改")
         if approved or rejected:
             if rejected and not feedback.strip():
                 st.error("请填写修改意见。")
@@ -618,10 +634,29 @@ if config.mode != "mock" and (pause := service.resumable_pause(run, board, confi
                     st.caption("已累计的用量和轮次继续计入对应的上限。")
                     if st.form_submit_button("更新上限并继续", type="primary"):
                         schedule_budget_resume(run_id, run["revision"], int(new_limit))
+elif (config.mode != "mock" and (can_reopen_conditional := getattr(service, "can_reopen_conditional", None))
+      and can_reopen_conditional(run, board)):
+    with thread:
+        st.info("产品方向和规格已保存。以下条件待验证，实施暂缓。")
+        conditions = board.engineering.requirements.decision_context.verification_conditions
+        linked_assumptions = {
+            item.assumption_id for item in board.objections if item.id in conditions and item.kind == "factual"
+        }
+        for ref, condition in conditions.items():
+            if ref not in linked_assumptions:
+                st.write(zh(f"{ref} · {condition}"))
+        if st.button("补充条件或调整方案", key=f"reopen-conditional-{run_id}", type="primary"):
+            schedule(run_id)
 elif config.mode != "mock" and service.can_reopen_problem(run, board):
     with thread:
         st.info("任务已保留当前进度。确认首版范围后可以从这里继续。")
         if st.button("补充首版范围并继续", key=f"reopen-problem-{run_id}", type="primary"):
+            schedule(run_id)
+elif (config.mode != "mock" and (can_recheck_coverage := getattr(service, "can_recheck_coverage", None))
+      and can_recheck_coverage(run, board)):
+    with thread:
+        st.info("已有候选覆盖核心目标并具备验证路径，可以继续评审。")
+        if st.button("从已保存的候选继续", key=f"recheck-coverage-{run_id}", type="primary"):
             schedule(run_id)
 elif not plan_failed and (board.stop_reason or run["error"]):
     with thread:

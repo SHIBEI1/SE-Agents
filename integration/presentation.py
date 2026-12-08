@@ -34,6 +34,7 @@ STAGES = {
     "review_revision": "独立复核异议",
     "convergence_check": "检查协商进展",
     "decision_gate": "核对正式设计决策",
+    "adjudicate": "内部裁决",
     "requirement_trace": "建立需求来源追踪",
     "internal_resolution": "Agent 处理方案取舍",
     "proposal_confirm": "确认推荐方案",
@@ -79,11 +80,15 @@ STAGES = {
     "select": "选择方案",
     "draft": "起草方案",
     "signoff": "签署方案",
+    "hard_block_review": "复核硬性缺陷",
     "revise": "修订方案",
     "budget": "达到预算上限",
     "stop": "保留部分结果",
 }
-SIGNOFF = {"approve": "同意", "conditional": "有条件同意", "reject": "不同意"}
+SIGNOFF = {
+    "approve": "认可可执行", "accept_with_reservation": "保留意见接受",
+    "conditional": "有条件接受", "dissent": "设计取舍异议", "block": "硬性阻断", "reject": "不同意",
+}
 STANCE = {
     "support": "支持",
     "conditional": "有条件支持",
@@ -96,6 +101,7 @@ ISSUE_KIND = {
     "value": "目标取舍", "resource": "资源估算", "tradeoff": "方案权衡",
 }
 ISSUE_STATUS = {
+    "adjudicated": "已内部裁决", "deferred": "已登记后续",
     "open": "待处理",
     "needs_evidence": "待补材料",
     "needs_human": "待你决定",
@@ -155,6 +161,11 @@ def zh(text: str) -> str:
 
 def decision_text(decision: Decision) -> str:
     value = decision.value
+    if decision.kind == "adjudicate" and (option := value.get("option_id")):
+        version = value.get("option_version")
+        target = f"{option}@v{version}" if version is not None else option
+        issues = "、".join(value.get("issue_ids", []))
+        return zh(f"{target} · {issues}" if issues else target)
     if "reply" in value:
         question = value.get("question")
         return zh(f"{question} → {value['reply']}" if question else value["reply"])

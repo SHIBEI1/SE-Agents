@@ -6,8 +6,8 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from typing import Annotated, TypedDict, TypeVar
 
-from assignment1 import deliberation as rules
 from assignment1 import (
+    decision_policy,
     exploration,
     negotiation,
     phases,
@@ -18,11 +18,14 @@ from assignment1 import (
     traceability,
     trade_study,
 )
+from assignment1 import deliberation as rules
 from assignment1.argumentation import move_objection, option_ref, record_event
 from assignment1.chat import UNDECIDED, frame_notes
 from assignment1.convergence import (
     DeliberationController,
+    assumption_pending,
     candidate_deliberation,
+    constraint_pending,
     pending_options,
     progress,
     result,
@@ -66,13 +69,16 @@ from integration.schemas import (
     DraftRevision,
     Evidence,
     Frame,
+    Objection,
+    ObjectionTransition,
+    ReviewBinding,
     Role,
     Scorecard,
     Signoff,
     TradeoffDecisions,
     digest,
 )
-from integration.storage import Store
+from integration.storage import BudgetLimit, Store
 
 T = TypeVar("T")
 
@@ -91,6 +97,10 @@ class GraphState(TypedDict, total=False):
     feedback_route: str
     round_in_progress: bool
     negotiation_targets: list[str]
+    negotiation_budget_stop: bool
+    hard_repair: bool
+    coverage_recheck: bool
+    reopened_conditional: bool
 
 
 class ProjectDecisionStopped(Exception):
@@ -324,7 +334,7 @@ class Workshop:
         graph.add_conditional_edges(
             "signoff",
             self.after_signoff,
-            ["revise", "proposal_confirm", "requirements_spec", END],
+            ["revise", "respond", "proposal_confirm", "requirements_spec", END],
         )
         graph.add_edge("revise", "signoff")
         graph.add_conditional_edges(
@@ -365,6 +375,8 @@ class Workshop:
     def after_signoff(self, state: GraphState) -> str:
         if state.get("halt"):
             return END
+        if state.get("hard_repair"):
+            return "respond"
         if state.get("revise"):
             return "revise"
         if self.model.config.internal_deliberation:
@@ -379,7 +391,9 @@ class Workshop:
             return END
         if self.exploration_enabled(state):
             board = self.store.board(state["run_id"], state["revision"])
-            if trade_study.targets(board, self.model.config.max_score_rounds):
+            if not state.get("negotiation_budget_stop") and trade_study.targets(
+                board, self.model.config.max_score_rounds,
+            ):
                 return "score_feedback"
         return "select"
 
@@ -395,35 +409,46 @@ class Workshop:
         if board.deliberation:
             option = next(item for item in board.options if item.id == board.proposal.option_id)
             blockers = signoff_blockers(board, option)
+            verdict = board.deliberation.convergence
+            if decision_policy.enabled(board) and verdict.status not in {"CONVERGED", "ADJUDICATED", "CONDITIONAL"}:
+                blockers = blockers or [verdict.reason]
         answer = self.ask(state, "proposal_confirm", snapshot[:12], {
             "snapshot": snapshot,
             "needs_risk_ack": bool(board.proposal_review_issues) and not blockers,
             "approval_blocked": bool(blockers),
             "approval_blocking_reasons": blockers,
             "evidence_targets": targets,
+            "deferred_confirmations": (
+                list(board.deliberation.deferred_confirmations) if board.deliberation else []
+            ),
             "feedback_options": {
                 item.id: item.title for item in board.options if item.id in board.shortlist
             } if board.deliberation and board.deliberation.problem else {},
         })
         if answer["value"] == {"stop": True}:
             return self.user_stop(state, "proposal_confirm", board, answer)
+        if state.get("reopened_conditional"):
+            board.outcome = board.stop_reason = None
+            board.engineering.requirements_approval = None
         if answer["value"].get("action") == "provide_evidence":
+            option_id = board.proposal.option_id
             self.register_proposal_evidence(board, answer)
             return self.commit(
-                state, "proposal_confirm", board, evidence_submitted=True,
-                review_targets=[board.proposal.option_id] if board.deliberation.problem else [],
+                state, "proposal_confirm", board, evidence_submitted=True, negotiation_budget_stop=False,
+                reopened_conditional=False,
+                review_targets=[option_id] if board.deliberation.problem else [],
             )
         approval = self.log_decision(board, "proposal_confirm", answer)
         if board.deliberation and answer["value"]["approve"]:
             for item in board.deliberation.design_decisions:
                 if item.status == "proposed" and item.selected_option == board.proposal.option_id:
                     item.status, item.approved_by = "approved", approval.id
-            if board.deliberation.convergence.status == "CONVERGED":
+            if board.deliberation.convergence.status in {"CONVERGED", "ADJUDICATED"}:
                 option = next(item for item in board.options if item.id == board.proposal.option_id)
                 option.status = "selected"
         return self.commit(
             state, "proposal_confirm", board, revise=not answer["value"]["approve"],
-            evidence_submitted=False,
+            evidence_submitted=False, reopened_conditional=False,
         )
 
     def register_proposal_evidence(self, board: Blackboard, answer: dict) -> None:
@@ -457,8 +482,9 @@ class Workshop:
             rationale=answer["reason"], evidence_ids=[evidence.id],
         )
         option.hard_constraint_results.clear()
-        board.signoffs.clear()
-        board.review_snapshot_hash = None
+        decision_policy.archive_reviews(board)
+        if decision_policy.enabled(board):
+            board.proposal = None
 
     def reopen_discussion(self, state: GraphState) -> GraphState:
         board = self.load(state, "reopen_discussion")
@@ -482,7 +508,7 @@ class Workshop:
                 board.deliberation.candidate_deliberation.pop(option.id, None)
                 return self.commit(
                     state, "reopen_discussion", board, feedback_route="critique",
-                    revise=False, halt=False, review_targets=[option.id],
+                    revise=False, halt=False, review_targets=[option.id], negotiation_budget_stop=False,
                 )
             revisions.archive_problem(board, impact)
             board.deliberation.candidate_deliberation.clear()
@@ -580,6 +606,11 @@ class Workshop:
         setattr(engineering, field, expected if approved else None)
         if not approved:
             engineering.feedback.append(answer["value"]["feedback"])
+        if (approved and kind == "requirements_confirm" and document.decision_context
+                and document.decision_context.execution_status == "conditional"):
+            board.outcome = "partial"
+            board.stop_reason = "已确认产品方向和条件性规格。完成待验证条件后方可进入实施。"
+            return self.commit(state, kind, board, halt=True, revise=False)
         return self.commit(state, kind, board, halt=False, revise=not approved)
 
     def requirements_confirm(self, state: GraphState) -> GraphState:
@@ -591,6 +622,8 @@ class Workshop:
         engineering = board.engineering
         baseline = engineering.requirements
         if board.deliberation:
+            if baseline and baseline.decision_context and baseline.decision_context.execution_status == "conditional":
+                raise ValueError("条件性需求规格尚不可进入实施设计。")
             if engineering.requirements_approval != fingerprint(baseline):
                 raise ValueError("当前需求尚未确认。")
             traceability.verify_baseline_trace(board)
@@ -809,6 +842,40 @@ class Workshop:
         phases.define_problem(board, self.model)
         return self.commit(state, "problem_definition", board)
 
+    def adopt_scope_by_default(
+        self, state: GraphState, board: Blackboard, question: dict
+    ) -> GraphState:
+        """自主需求入口：不打断用户，采用问题里的合理默认假设并登记为待确认项。
+
+        默认文本会经由 ``apply_confirmed_scope`` 落成带来源的目标，保持可追溯；
+        同时记入 ``deferred_confirmations``，在末端唯一一次方案确认里集中展示，
+        用户仍可修改或否决。不再回到 problem_explore 循环询问。
+        """
+        ledger = board.deliberation
+        default = question["default"]
+        answer = {
+            "value": {"reply": default},
+            "reason": "自主需求入口：范围歧义采用合理默认，留待末端统一确认。",
+            "actor": "orchestrator",
+            "answered_at": time.time(),
+        }
+        record = self.log_decision(board, "design_clarify", answer)
+        record.value.update(
+            reply=default, accepted_default=True, autonomous=True,
+            problem_clarification=True, problem_generation=ledger.generation,
+            question=question["question"],
+        )
+        ledger.deferred_confirmations.append({
+            "kind": "scope", "question": question["question"], "default": default,
+            "decision_id": record.id, "impact": question.get("impact", ""),
+        })
+        board.outcome = board.stop_reason = None
+        exploration.apply_confirmed_scope(board, record)
+        ledger.convergence = result("CONTINUE", "首版范围采用默认假设，开始探索候选。")
+        strategies.register_independent(board)
+        self.store.activity(state["run_id"], "自主补全范围：已采用默认假设，末端可统一确认。")
+        return self.commit(state, "problem_gate", board, revise=False, halt=False)
+
     def problem_gate(self, state: GraphState) -> GraphState:
         board = self.load(state, "problem_gate")
         ledger = board.deliberation
@@ -822,6 +889,8 @@ class Workshop:
             "HUMAN_REQUIRED", question["question"], pending=[ledger.problem.problem_id],
         )
         ledger.convergence = verdict
+        if self.model.config.autonomous_intake and not question.get("requires_user_input"):
+            return self.adopt_scope_by_default(state, board, question)
         answer = self.ask(state, "design_clarify", f"problem-{ledger.generation}-{ledger.problem_round}", {
             "questions": [question], "problem_clarification": True,
         })
@@ -834,8 +903,17 @@ class Workshop:
             reply=question["default"] if using_default else reply, accepted_default=using_default,
             problem_clarification=True, problem_generation=ledger.generation, question=question["question"],
         )
+        if question.get("requires_user_input"):
+            record.value["authority"] = {
+                "category": question.get("user_decision", {}).get("category", "core_goal"),
+                "reported_conflicts": question.get("conflicts", []),
+                "basis": question.get("user_decision"),
+            }
         board.outcome = board.stop_reason = None
         if ledger.problem_round >= self.model.config.max_problem_rounds:
+            if decision_policy.enabled(board) and (question.get("conflicts") or question.get("user_decision")):
+                board.outcome, board.stop_reason = "partial", "首版方向仍有事项需要用户明确。"
+                return self.commit(state, "problem_gate", board, halt=True, revise=False)
             exploration.apply_confirmed_scope(board, record)
             ledger.convergence = result("CONTINUE", "首版范围已确认，开始探索候选。")
             strategies.register_independent(board)
@@ -1056,8 +1134,12 @@ class Workshop:
         config = self.model.config
         quality = exploration.quality(board, config)
         ledger.divergence_quality = quality
+        if state.get("coverage_recheck"):
+            board.outcome = board.stop_reason = None
+            ledger.convergence = None
         if (
-            quality.needs_supplement and ledger.supplement_round < config.max_supplement_rounds
+            not state.get("coverage_recheck") and quality.needs_supplement
+            and ledger.supplement_round < config.max_supplement_rounds
             and (not ledger.supplement_round or quality.new_contributions)
         ):
             return self.commit(state, "divergence_gate", board, revise=True)
@@ -1071,7 +1153,8 @@ class Workshop:
             )
             ledger.convergence = verdict
             board.outcome, board.stop_reason = "partial", verdict.reason
-        return self.commit(state, "divergence_gate", board, revise=False, halt=board.outcome is not None)
+        return self.commit(state, "divergence_gate", board, revise=False, halt=board.outcome is not None,
+                           coverage_recheck=False)
 
     def supplement_divergence(self, state: GraphState) -> GraphState:
         board = self.load(state, "supplement_divergence")
@@ -1232,7 +1315,11 @@ class Workshop:
         active = {item.id for item in pending_options(board, only=scope)
                   if candidate_deliberation(board, item).stalled_rounds < self.model.config.max_stalled_rounds}
         planned = negotiation.pending(board, only=active, include_minor=not ledger.negotiation_round)
-        if planned and ledger.negotiation_round >= self.model.config.max_negotiation_rounds:
+        if (planned and ledger.negotiation_round >= self.model.config.max_negotiation_rounds
+                and not state.get("hard_repair")):
+            if decision_policy.enabled(board):
+                return self.commit(state, "respond", board, round_in_progress=False,
+                                   negotiation_targets=[], evidence_submitted=False, halt=False)
             self.pause_rounds(board)
             return self.commit(state, "respond", board, halt=True, revise=False)
         if not planned:
@@ -1242,7 +1329,15 @@ class Workshop:
             )
         ledger.negotiation_round += 1
         ledger.round_progress = progress(board)
-        phases.respond(board, self.model, only=active)
+        try:
+            phases.respond(board, self.model, only=active)
+        except BudgetLimit:
+            if not decision_policy.enabled(board):
+                raise
+            return self.commit(
+                state, "respond", board, round_in_progress=False, negotiation_budget_stop=True,
+                negotiation_targets=[], evidence_submitted=False, halt=False,
+            )
         return self.commit(
             state, "respond", board, round_in_progress=True, evidence_submitted=False, halt=False,
             negotiation_targets=[ref for ref, issues in planned.items() if any(
@@ -1252,13 +1347,31 @@ class Workshop:
 
     def revise_option(self, state: GraphState) -> GraphState:
         board = self.load(state, "revise_option")
-        phases.prepare_revisions(board, self.model)
+        budget_stop = state.get("negotiation_budget_stop", False)
+        if not budget_stop:
+            try:
+                phases.prepare_revisions(board, self.model)
+            except BudgetLimit:
+                if not decision_policy.enabled(board):
+                    raise
+                budget_stop = True
         negotiation.revise_options(board)
-        return self.commit(state, "revise_option", board)
+        return self.commit(state, "revise_option", board, negotiation_budget_stop=budget_stop)
 
     def review_revision(self, state: GraphState) -> GraphState:
         board = self.load(state, "review_revision")
-        phases.review(board, self.model, only=set(state.get("review_targets", [])) or None)
+        scope = set(state.get("review_targets", [])) or None
+        budget_stop = state.get("negotiation_budget_stop", False)
+        try:
+            if not budget_stop:
+                phases.review(board, self.model, only=scope)
+                if decision_policy.enabled(board):
+                    for option in pending_options(board, only=scope):
+                        decision_policy.review_hard_claims(board, option, self.model)
+        except BudgetLimit:
+            if not decision_policy.enabled(board):
+                raise
+            budget_stop = True
         existing = {(item.value.get("issue_id"), item.value.get("option_version"))
                     for item in board.decisions if item.kind == "resolve"}
         for issue in board.objections:
@@ -1281,7 +1394,7 @@ class Workshop:
                 "reason": issue.transitions[-1].rationale, "actor": "agent", "answered_at": time.time(),
             })
             issue.decision_id = decision.id
-        return self.commit(state, "review_revision", board)
+        return self.commit(state, "review_revision", board, negotiation_budget_stop=budget_stop)
 
     def convergence_check(self, state: GraphState) -> GraphState:
         board = self.load(state, "convergence_check")
@@ -1296,11 +1409,45 @@ class Workshop:
         work = any(ref in candidates and candidates[ref].stalled_rounds < self.model.config.max_stalled_rounds
                    for ref in pending)
         rounds_left = ledger.negotiation_round < self.model.config.max_negotiation_rounds
-        revise = work and rounds_left
+        budget_stop = state.get("negotiation_budget_stop", False)
+        revise = work and rounds_left and not budget_stop and not state.get("hard_repair")
         stop = not revise and not ready and bool(candidates)
+        if decision_policy.enabled(board):
+            if stop:
+                board.outcome = "partial"
+                board.stop_reason = "没有可继续评估的候选，仍有硬性缺陷或核心目标缺失。"
+                ledger.convergence = result(
+                    "BUDGET_EXHAUSTED" if budget_stop else "STAGNATED",
+                    board.stop_reason, pending=unfinished_ids(board),
+                )
+            else:
+                ledger.convergence = result(
+                    "CONTINUE", "继续定向处理异议。" if revise else "结束协商并比较候选。",
+                    pending=unfinished_ids(board),
+                )
+            return self.commit(
+                state, "convergence_check", board, halt=stop, revise=revise,
+                negotiated=True, round_in_progress=False, hard_repair=False,
+            )
         if stop and work:
             self.pause_rounds(board)
         elif stop:
+            # 协商停滞时，不再直接裸停在 partial。对 full 作业模式（含人工裁决点），
+            # 把仍滞留的重大异议升级为 escalated，让后续 decision_gate 走人工裁决出口；
+            # 人可「接受剩余风险」或给出修订意见，从而让流程继续走向可交付的需求规格。
+            # 这样既保留"不伪装共识"的诚实性，又避免真实模型下反复修订无进展时无路可走。
+            if self.model.config.escalate_on_stall:
+                escalated = self.escalate_stalled_objections(board, candidates)
+                if escalated and self.model.config.internal_deliberation:
+                    board.outcome, board.stop_reason = None, None
+                    ledger.convergence = result(
+                        "HUMAN_REQUIRED", "协商未形成可核查进展，剩余重大异议转人工裁决。",
+                        pending=unfinished_ids(board),
+                    )
+                    return self.commit(
+                        state, "convergence_check", board, halt=False, revise=False,
+                        negotiated=True, round_in_progress=False,
+                    )
             board.outcome = "partial"
             board.stop_reason = "当前待比较候选仍有重大阻塞，协商未形成可核查进展。"
             ledger.convergence = result("STAGNATED", board.stop_reason, pending=unfinished_ids(board))
@@ -1311,6 +1458,36 @@ class Workshop:
             state, "convergence_check", board, halt=stop, revise=revise,
             negotiated=True, round_in_progress=False,
         )
+
+    @staticmethod
+    def escalate_stalled_objections(board: Blackboard, candidates: dict) -> list[str]:
+        """把仍在滞留、且已无法再通过协商关闭的重大异议升级为人工裁决状态。
+
+        只处理仍开放/保留（open/retained）且属于可协商类别的重大异议；事实类异议
+        仍走证据门，value/requirement 已在 route_new_objections 中升级。返回被升级编号。
+        """
+        from assignment1.negotiation import REVIEWABLE_KINDS
+
+        upgraded = []
+        by_option = {item.id: item for item in board.options}
+        for issue in board.objections:
+            option = by_option.get(issue.option_id)
+            if option is None or issue.option_id not in candidates:
+                continue
+            if issue.severity != "major" or issue.kind not in REVIEWABLE_KINDS:
+                continue
+            if issue.status not in {"open", "retained"}:
+                continue
+            previous = issue.status
+            issue.status = "escalated"
+            issue.option_version = option.version
+            issue.transitions.append(ObjectionTransition(
+                from_status=previous, to_status="escalated",
+                rationale="协商停滞，转人工裁决以决定是否接受剩余风险。",
+                actor="program", option_version=option.version, created_at=time.time(),
+            ))
+            upgraded.append(issue.id)
+        return upgraded
 
     @staticmethod
     def pause_rounds(board: Blackboard) -> None:
@@ -1455,10 +1632,16 @@ class Workshop:
                     "evidence": [item.model_dump() for item in board.evidence if item.id in relevant],
                     "rubric": rules.scoring_rubric(config.weights),
                 }
-                answer = self.model.run(
-                    "score_feedback", role, payload, trade_study.ReassessmentBatch,
-                    lambda reply: trade_study.validate_reassessment(board, role, batch, reply),
-                )
+                try:
+                    answer = self.model.run(
+                        "score_feedback", role, payload, trade_study.ReassessmentBatch,
+                        lambda reply: trade_study.validate_reassessment(board, role, batch, reply),
+                    )
+                except BudgetLimit:
+                    if not decision_policy.enabled(board):
+                        raise
+                    trade_study.evaluate(board, config)
+                    return self.commit(state, "score_feedback", board, negotiation_budget_stop=True)
                 trade_study.record_reassessment(board, role, batch, answer)
         ledger.score_round += 1
         trade_study.evaluate(board, config)
@@ -1478,16 +1661,22 @@ class Workshop:
                 if item["option_id"] == selected.id
             )
             score = row["score"] if row["score"] is not None else "资料不足"
+            if decision_policy.enabled(board):
+                board.deliberation.frozen_option = selected.id
+                board.deliberation.frozen_version = selected.version
             record = self.log_decision(board, "select", {
                 "value": {"option_id": selected.id, "option_version": selected.version},
                 "reason": (
                     f"按硬约束、重大异议及可验证前提筛选后排序。"
                     f"综合评分 {score}，有效支持 {row['consensus']:.0%}。"
+                    + (f"实现成本与复杂度：{selected.estimated_cost or selected.limitations}"[:900]
+                       if decision_policy.enabled(board) else "")
                 ),
                 "actor": "orchestrator", "answered_at": time.time(),
             })
-            traceability.record_selection(board, selected, record, self.model.config)
-            board.deliberation.convergence = controller.evaluate(board, selected, signed=False)
+            if not decision_policy.enabled(board):
+                traceability.record_selection(board, selected, record, self.model.config)
+                board.deliberation.convergence = controller.evaluate(board, selected, signed=False)
             return self.commit(state, "select", board, halt=False)
         if self.model.config.internal_deliberation:
             ranked = rules.rankings(board, self.model.config.weights)
@@ -1521,15 +1710,56 @@ class Workshop:
         self.log_decision(board, "select", answer)
         return self.commit(state, "select", board)
 
+    def waive_risk_by_default(
+        self, state: GraphState, board: Blackboard, option, issue
+    ) -> None:
+        """自主需求入口：默认接受剩余风险，登记为待确认项，不在末端之前额外打断用户。"""
+        decision = self.log_decision(board, "resolve", {
+            "value": {
+                "choice": "默认接受剩余风险并继续（自主需求入口）", "issue_id": issue.id,
+                "option_id": option.id, "option_version": option.version, "autonomous": True,
+            },
+            "reason": "自主需求入口：默认接受该风险，留待末端方案确认时统一复核。",
+            "actor": "orchestrator", "answered_at": time.time(),
+        })
+        issue.decision_id = decision.id
+        move_objection(
+            board, issue, option, "waived", decision.actor, decision.reason,
+        )
+        board.deliberation.deferred_confirmations.append({
+            "kind": "risk", "question": issue.reason, "default": "接受剩余风险并继续",
+            "decision_id": decision.id, "impact": issue.kind,
+        })
+
     def decision_gate(self, state: GraphState) -> GraphState:
         board = self.load(state, "decision_gate")
         selection = next(item for item in reversed(board.decisions) if item.kind == "select")
         option = next(item for item in board.options if item.id == selection.value["option_id"])
         controller = DeliberationController(self.model.config)
+        if decision_policy.enabled(board):
+            candidate = candidate_deliberation(board, option)
+            if candidate.scoring_eligible:
+                opposition = {
+                    role for role, score in trade_study.role_scores(board, option).items()
+                    if score.stance == "oppose"
+                } if rules.consensus(board, option.id) < self.model.config.min_consensus else set()
+                decision_policy.adjudicate(board, option, selection, roles=opposition)
+                traceability.record_selection(board, option, selection, self.model.config)
+            verdict = controller.preflight(board, option)
+            board.deliberation.convergence = verdict
+            stop = verdict.status not in {"CONTINUE", "CONDITIONAL"}
+            if stop:
+                board.outcome, board.stop_reason = "partial", verdict.reason
+            if verdict.status == "CONDITIONAL":
+                option.status = "conditional"
+            return self.commit(state, "decision_gate", board, halt=stop)
         verdict = controller.evaluate(board, option, signed=False)
         if verdict.status == "HUMAN_REQUIRED" and "USER-GOAL" not in verdict.pending_ids:
             for issue in board.objections:
                 if issue.option_id != option.id or issue.option_version != option.version or issue.status != "escalated":
+                    continue
+                if self.model.config.autonomous_intake:
+                    self.waive_risk_by_default(state, board, option, issue)
                     continue
                 payload = {**issue.model_dump(exclude={"transitions"}), "kind": "value"}
                 answer = self.ask(state, "resolve", f"{issue.id}-v{option.version}", {"issue": payload})
@@ -1565,12 +1795,17 @@ class Workshop:
         board.proposal = rules.compose(
             board, selection.value["option_id"], self.model.config.weights
         )
+        if decision_policy.enabled(board):
+            board.proposal.option_version = selection.value["option_version"]
+            traceability.describe_recommendation(board)
         return self.commit(state, "draft", board)
 
     def signoff(self, state: GraphState) -> GraphState:
         board = self.load(state, "signoff")
         proposal = board.proposal
         option_id = proposal.option_id
+        if decision_policy.enabled(board):
+            return self.signoff_delegated(state, board)
         blocking = rules.blocking_ids(board, option_id)
         snapshot = digest(proposal.model_dump())
         payload = {
@@ -1643,6 +1878,150 @@ class Workshop:
         board.stop_reason = "；".join(reasons) if reasons else "选定方向通过共识与版本签署门槛。"
         return self.commit(state, "signoff", board, revise=False)
 
+    def signoff_delegated(self, state: GraphState, board: Blackboard) -> GraphState:
+        ledger = board.deliberation
+        option = next(item for item in board.options if item.id == board.proposal.option_id)
+        controller = DeliberationController(self.model.config)
+        preflight = controller.preflight(board, option)
+        if preflight.status not in {"CONTINUE", "CONDITIONAL"}:
+            ledger.convergence = preflight
+            board.outcome, board.stop_reason = "partial", preflight.reason
+            return self.commit(state, "signoff", board, revise=False, halt=True)
+
+        snapshot = digest(board.proposal.model_dump())
+        decisions = decision_policy.current_decisions(board, option)
+        conditions = rules.condition_status(board, option.id)
+        checks = constraint_pending(board, option)
+        facts = assumption_pending(board, option)
+        relevant = [o for o in board.objections if o.option_id == option.id and o.option_version == option.version]
+        focus = {
+            "pm": "首版范围、成本、实现顺序",
+            "user": "用户目标、核心场景、验收与隐私",
+            "tech": "架构、关键依赖、技术可行性与硬约束",
+            "devil": "反证、硬性缺陷、重大剩余风险",
+        }
+        previous = ledger.review_source
+        prior_signoffs = ledger.prior_signoffs
+        board.signoffs = {}
+        board.review_snapshot_hash = snapshot
+        ledger.review_bindings = {}
+        for role in ROLES:
+            dependencies = decision_policy.review_dependencies(board, option, role)
+            old = previous.get(role)
+            review = prior_signoffs.get(role)
+            if (review and old and old.option_id == option.id and old.dependencies == dependencies
+                    and old.review_digest == digest(review.model_dump())
+                    and review.verdict in {"approve", "accept_with_reservation", "conditional"}):
+                reused = old.snapshot
+            else:
+                reused = None
+                related = [
+                    item for item in relevant if role in {item.author, *item.contributors}
+                    or item.blocking_level == "P0" or item.kind == "factual"
+                ]
+                payload = {
+                    "decision_policy": True,
+                    "proposal": {"option_id": option.id, "option_version": option.version,
+                                 "sections": decision_policy.review_sections(board, role)},
+                    "goals": [{"id": item.id, "text": item.text, "origin": item.origin}
+                              for item in exploration.core_goals(board)],
+                    "hard_constraints": decision_policy.constraints(board),
+                    "role_focus": focus[role], "review_snapshot": snapshot,
+                    "expected_conditions": list(dict.fromkeys([*checks, *facts, *preflight.pending_ids])),
+                    "blocking_ids": list(dict.fromkeys([*checks, *facts, *preflight.pending_ids])),
+                    "conditions": conditions,
+                    "objections": [item.model_dump(exclude={"transitions"}) for item in related],
+                    "tradeoff_decisions": [
+                        item.model_dump() for item in decisions
+                        if role in item.value["affected_roles"]
+                    ],
+                }
+                review = self.model.run(
+                    "signoff", role, payload, Signoff, lambda reply: rules.validate_signoff(board, reply),
+                )
+            row = ReviewBinding(
+                role=role, option_id=option.id, option_version=option.version, snapshot=snapshot,
+                dependencies=dependencies, review_digest=digest(review.model_dump()), reused_from=reused,
+            )
+            if reused:
+                ledger.review_reuse.append(row)
+            ledger.review_bindings[role] = row
+            board.signoffs[role] = review
+
+        selection = next(item for item in reversed(board.decisions) if item.kind == "select")
+        hard_reports = [role for role, reply in board.signoffs.items() if reply.verdict == "block"]
+        if hard_reports:
+            return self.route_signed_blocks(state, board, option, hard_reports)
+
+        dissent = [role for role, reply in board.signoffs.items() if reply.verdict == "dissent"]
+        if dissent and not any(reply.verdict == "reject" for reply in board.signoffs.values()):
+            decision_policy.adjudicate(board, option, selection, roles=dissent, during_signoff=True)
+            traceability.link_adjudications(board, option)
+        verdict = controller.evaluate(board, option, signed=True)
+        ledger.convergence = verdict
+        blockers = signoff_blockers(board, option)
+        board.proposal_review_issues = blockers or (
+            [verdict.reason, *verdict.pending_ids] if verdict.status == "CONDITIONAL" else []
+        )
+        return self.commit(state, "signoff", board, revise=False, halt=False, hard_repair=False)
+
+    def route_signed_blocks(self, state: GraphState, board: Blackboard, option, roles: list[Role]) -> GraphState:
+        ledger = board.deliberation
+        for role in roles:
+            review = board.signoffs[role]
+            quote = review.design_quote or review.basis_ids[0]
+            candidate = Objection(
+                id=next_id(board, "OBJ", len(board.objections) + len(ledger.objection_history) + 1),
+                author=role, option_id=option.id, option_version=option.version,
+                kind="technical", severity="major", reason=review.reason, action=review.repair,
+                basis_ids=review.basis_ids, hard_block_quote=quote,
+            )
+            if decision_policy.duplicate_issue(board, candidate, option):
+                continue
+            prior = decision_policy.duplicate_issue(board, candidate, option, ignore_new_basis=True)
+            if prior and prior.status in {"adjudicated", "resolved", "deferred"}:
+                ledger.objection_history.append(prior.model_copy(deep=True))
+                prior.basis_ids = sorted(set(prior.basis_ids) | set(candidate.basis_ids))
+                prior.hard_block_quote = candidate.hard_block_quote
+                prior.action = candidate.action
+                prior.decision_id = None
+                if role != prior.author and role not in prior.contributors:
+                    prior.contributors.append(role)
+                move_objection(board, prior, option, "awaiting_review", "program", "签署发现新的依据。")
+                candidate = prior
+            else:
+                board.objections.append(candidate)
+            decision_policy.triage(board, option, candidate)
+            record_event(
+                board, option, author=role, kind="CHALLENGE", relation="attacks",
+                targets=[candidate.id, option_ref(option)], content=review.reason, rationale=review.repair,
+            )
+        decision_policy.review_hard_claims(board, option, self.model)
+        verified = [issue for issue in board.objections if issue.option_id == option.id
+                    and issue.option_version == option.version and issue.blocking_level == "P0"
+                    and issue.status in {"open", "retained", "awaiting_review"}]
+        if verified and not ledger.hard_review_attempts.get(option.id):
+            ledger.hard_review_attempts[option.id] = 1
+            ledger.candidate_deliberation.pop(option.id, None)
+            for issue in verified:
+                if issue.status == "awaiting_review":
+                    move_objection(board, issue, option, "retained", "program", "缺陷已确认，进入定向修复。")
+            decision_policy.archive_reviews(board)
+            board.proposal = None
+            return self.commit(
+                state, "signoff", board, hard_repair=True, revise=False, halt=False,
+                review_targets=[option.id], negotiation_budget_stop=False,
+            )
+        reasons = [board.signoffs[role].reason for role in roles]
+        board.proposal_review_issues = reasons
+        board.outcome, board.stop_reason = "partial", "报告的硬性缺陷未通过本版本最终审查。"
+        ledger.convergence = result(
+            "STAGNATED", board.stop_reason, option,
+            [item.id for item in board.objections if item.option_id == option.id
+             and item.status in {"open", "retained"}],
+        )
+        return self.commit(state, "signoff", board, hard_repair=False, revise=False, halt=True)
+
     def revise(self, state: GraphState) -> GraphState:
         board = self.load(state, "revise")
         revision = self.model.run(
@@ -1656,10 +2035,9 @@ class Workshop:
             },
             DraftRevision,
         )
+        decision_policy.archive_reviews(board)
         board.proposal.revision += 1
         board.proposal.sections["修订与验证补充"] = (
             revision.rationale + "\n\n" + "\n".join(f"- {line}" for line in revision.changes)
         )
-        board.signoffs = {}
-        board.review_snapshot_hash = None
         return self.commit(state, "revise", board, revise=False)

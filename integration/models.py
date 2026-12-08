@@ -144,7 +144,7 @@ class ModelRunner:
             "problem_explore", "problem_definition", "semantic_cluster", "supplement_divergence",
             "diverge", "score_feedback", "feedback_impact",
             "revise_feedback_option", "revise_feedback_wording",
-            "revise_option_design",
+            "revise_option_design", "hard_block_review", "signoff",
         }
         cached = self.store.cached(self.run_id, task)
         if cached is not None:
@@ -154,7 +154,7 @@ class ModelRunner:
                 "problem_explore", "problem_definition", "semantic_cluster", "supplement_divergence",
                 "diverge", "score_feedback", "feedback_impact",
                 "revise_feedback_option", "revise_feedback_wording",
-                "revise_option_design",
+                "revise_option_design", "hard_block_review", "signoff", "score",
             }:
                 validate(result)
             return result
@@ -300,6 +300,8 @@ def allowed_generated_annotations(phase: str, errors: list[dict]) -> bool:
     annotations = {("fusions_note",), ("note",), ("relations",)} if phase in {
         "synthesize", "supplement_divergence",
     } else set()
+    if phase == "supplement_divergence":
+        annotations.add(("round",))
     return all(
         ("option" in error["loc"] and error["loc"][-1] in program_fields)
         or error["loc"] in annotations

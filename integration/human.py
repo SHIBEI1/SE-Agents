@@ -65,7 +65,12 @@ def validate_answer(request: dict, answer: dict) -> None:
     elif kind in DEVELOPMENT_QUESTIONS:
         reply = value.get("reply")
         if not isinstance(reply, str) or not 1 <= len(reply.strip()) <= 2400:
-            raise ValueError("请用自然语言回复，也可以说「你决定」。")
+            raise ValueError("请用自然语言回复。")
+        if reply.strip().rstrip("。！!") == "你决定" and any(
+            question.get("user_decision", {}).get("category") in {"authorization", "missing_fact"}
+            for question in payload["questions"]
+        ):
+            raise ValueError("请明确回复这项授权或补充实际情况。")
     elif kind == "frame":
         Frame.model_validate(value)
     elif kind == "shortlist":

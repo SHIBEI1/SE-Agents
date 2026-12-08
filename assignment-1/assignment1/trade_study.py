@@ -5,7 +5,9 @@ from statistics import mean
 
 from pydantic import Field
 
+from assignment1 import decision_policy
 from assignment1.deliberation import blocking_ids, consensus, shortlisted, validate_score
+from assignment1.exploration import missing_core_goals
 from assignment1.options import constraints
 from integration.schemas import (
     DIMENSIONS,
@@ -68,12 +70,11 @@ def summarize(board: Blackboard, option: Option, config: RunConfig) -> ScoreSumm
 
 
 def eligibility(board: Blackboard, option: Option, config: RunConfig) -> tuple:
-    problem = board.deliberation.problem
     unknown_constraints = set(constraints(board)) - {
         row.constraint_id for row in option.hard_constraint_results if row.result == "PASS"
     }
     return (
-        sum(row.id not in option.addressed_problem_ids for row in problem.goals) if problem else 0,
+        len(missing_core_goals(board, option)),
         bool(blocking_ids(board, option.id) or unknown_constraints),
         consensus(board, option.id) < config.min_consensus,
     )
@@ -111,7 +112,8 @@ def targets(board: Blackboard, limit: int) -> dict[Role, list[str]]:
         role: options for role in ROLES if (options := [
             row.option_id for row in ledger.score_summaries.values()
             if row.option_id not in ledger.dominated_by
-            and any(role in roles for roles in row.disagreements.values())
+            and any(role in roles for dimension, roles in row.disagreements.items()
+                    if dimension != "stance" or not decision_policy.enabled(board))
         ])
     }
 

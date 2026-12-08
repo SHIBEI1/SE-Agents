@@ -2,9 +2,10 @@ from __future__ import annotations
 
 from pydantic import Field
 
+from assignment1 import decision_policy
 from assignment1.convergence import assumption_pending, constraint_pending, unresolved
 from assignment1.deliberation import rankings
-from assignment1.exploration import source_texts
+from assignment1.exploration import core_goals, source_texts
 from assignment1.options import constraints
 from assignment1.scope_contract import (
     excluded_dependencies,
@@ -14,7 +15,12 @@ from assignment1.scope_contract import (
     validate_ruling_requirements,
     validate_ruling_text,
 )
-from integration.planning import DesignSpecification, fingerprint, validate_spec
+from integration.planning import (
+    DesignSpecification,
+    SpecificationDecisionContext,
+    fingerprint,
+    validate_spec,
+)
 from integration.schemas import (
     Blackboard,
     Decision,
@@ -83,6 +89,25 @@ def record_selection(
     ))
     review_backed_decisions(board, option, related)
     record_human_tradeoffs(board, option)
+    if decision_policy.enabled(board):
+        link_adjudications(board, option)
+
+
+def link_adjudications(board: Blackboard, option: Option) -> None:
+    record = next(item for item in reversed(board.deliberation.design_decisions)
+                  if item.selected_option == option.id and item.option_version == option.version
+                  and item.status != "superseded")
+    for decision in decision_policy.current_decisions(board, option):
+        if decision.id in record.source_decision_ids:
+            continue
+        value = decision.value
+        record.source_decision_ids.append(decision.id)
+        record.evidence_ids = sorted(set(record.evidence_ids) | set(value["evidence_ids"]))
+        record.affected_roles = sorted(set(record.affected_roles) | set(value["affected_roles"]))
+        record.tradeoffs.append(f"{decision.id} {decision.reason}")
+        record.remaining_risks.extend(
+            f"{ref} 保留风险或意见：{risk}" for ref, risk in value["accepted_risks"].items()
+        )
 
 
 def human_tradeoffs(board: Blackboard, option: Option) -> list[tuple[Objection, Decision]]:
@@ -216,6 +241,9 @@ def specification_context(board: Blackboard) -> dict:
             for issue, decision in rulings
         ]} if rulings else {}),
         "硬约束原文": constraints(board),
+        **({"内部裁决": [item.model_dump() for item in decision_policy.current_decisions(board, option)],
+            "产品可执行状态": decision_snapshot(board, option).model_dump()}
+           if decision_policy.enabled(board) else {}),
         "关联异议": [
             item.model_dump(exclude={"transitions", "action"} if rulings else {"transitions"})
             for item in board.objections
@@ -285,6 +313,9 @@ def retain_uncertainties(board: Blackboard, spec: DesignSpecification) -> Design
     decisions = approved_decisions(board)
     if not decisions:
         return spec
+    if decision_policy.enabled(board):
+        option = next(item for item in board.options if item.id == board.proposal.option_id)
+        spec = spec.model_copy(update={"decision_context": decision_snapshot(board, option)})
     risks = list(dict.fromkeys(r for item in decisions for r in item.remaining_risks))
     if not risks:
         return spec
@@ -299,3 +330,59 @@ def retain_uncertainties(board: Blackboard, spec: DesignSpecification) -> Design
     else:
         assumptions.append(text)
     return DesignSpecification.model_validate({**spec.model_dump(), "assumptions": assumptions})
+
+
+def decision_snapshot(board: Blackboard, option: Option) -> SpecificationDecisionContext:
+    ledger = board.deliberation
+    problem = ledger.problem
+    records = decision_policy.current_decisions(board, option)
+    entries = [problem.problem_statement, *problem.goals, *problem.stakeholders, *problem.scenarios,
+               *problem.hard_constraints, *problem.soft_constraints, *problem.non_goals,
+               *problem.preferences, *problem.success_criteria]
+    conditions = unresolved_conditions(board)
+    return SpecificationDecisionContext(
+        option_id=option.id, option_version=option.version,
+        execution_status="conditional" if ledger.convergence.status == "CONDITIONAL" else "ready",
+        user_requirements={item.id: item.text for item in entries if item.origin == "user"},
+        inferred_requirements={item.id: item.text for item in entries if item.origin == "inference"},
+        inference_reasons={item.id: item.inference_reason for item in entries if item.inference_reason},
+        hard_constraints=constraints(board),
+        decision_ids=[item.id for item in approved_decisions(board)] + [item.id for item in records],
+        accepted_risks={ref: risk for item in records for ref, risk in item.value["accepted_risks"].items()},
+        verification_conditions=conditions,
+    )
+
+
+def describe_recommendation(board: Blackboard) -> None:
+    proposal = board.proposal
+    problem = board.deliberation.problem
+    option = next(item for item in board.options if item.id == proposal.option_id)
+    sections = proposal.sections
+
+    def bullets(values) -> str:
+        return "\n".join(f"- {value}" for value in values)
+
+    sections["产品目标"] = bullets(item.text for item in core_goals(board))
+    if problem.stakeholders:
+        sections["目标用户"] = bullets(item.text for item in problem.stakeholders)
+    if problem.scenarios:
+        sections["核心场景"] = bullets(item.text for item in problem.scenarios)
+    if problem.non_goals:
+        sections["首版之外"] = bullets(item.text for item in problem.non_goals)
+    if problem.success_criteria:
+        sections["验收标准"] = bullets(item.text for item in problem.success_criteria)
+    inferred = [item for item in [*problem.goals, *problem.scenarios, *problem.soft_constraints]
+                if item.origin == "inference"]
+    if inferred:
+        sections["自主推断的需求"] = bullets(
+            f"{item.text}（{item.inference_reason or '依据用户描述推断'}，可调整）" for item in inferred
+        )
+    records = decision_policy.current_decisions(board, option)
+    if records:
+        sections["关键设计取舍"] = bullets(f"{item.id} {item.reason}" for item in records)
+        risks = {ref: risk for item in records for ref, risk in item.value["accepted_risks"].items()}
+        if risks:
+            sections["已接受风险与保留意见"] = bullets(f"{ref} {risk}" for ref, risk in risks.items())
+    conditions = unresolved_conditions(board)
+    if conditions:
+        sections["实施前待验证条件"] = bullets(f"{ref} {text}" for ref, text in conditions.items())

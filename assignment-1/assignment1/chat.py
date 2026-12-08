@@ -74,7 +74,7 @@ def frame_notes(text: str, model: ModelRunner) -> dict[str, str]:
 def question_text(request: dict) -> str:
     kind, payload = request["kind"], request["payload"]
     if kind == "proposal_confirm":
-        return "Agent 已汇总一个推荐方案。请审阅后确认，或者填写意见退回重新论证。"
+        return "已汇总一个推荐方案。你可以确认产品方向、调整方向或补充实际需求。"
     if kind == "plan_confirm" and payload.get("approval_blocked"):
         return "计划还有重大评审问题。请查看评审意见，调整排期或填写意见退回 PM 重新拆分。"
     if kind == "plan_confirm" and payload.get("review_required"):

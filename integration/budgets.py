@@ -5,7 +5,7 @@ from integration.schemas import BudgetPhase, StageBudget
 PHASE_TASKS: dict[BudgetPhase, tuple[str, ...]] = {
     "problem": ("chat_frame", "problem_explore", "problem_definition"),
     "exploration": ("diverge", "synthesize", "semantic_cluster", "supplement_divergence", "feasibility_gate"),
-    "negotiation": ("critique", "critique_assumption", "respond", "review_revision",
+    "negotiation": ("critique", "critique_assumption", "respond", "review_revision", "hard_block_review",
                     "feedback_impact", "revise_feedback_option", "revise_feedback_wording",
                     "revise_option_design"),
     "trade_study": ("score", "score_feedback", "signoff", "revise"),

@@ -36,12 +36,18 @@ TASKS = {
     ),
     "problem_definition": (
         "综合各角色独立观察，输出一条 statement 及关联目标、场景、非目标、偏好、假设、成功标准。"
+        "goals 写希望产品实现的结果。将待检验的判断写为假设，将首版选择写为推断或偏好。"
         "origin=user 的 text 和 quote 必须逐字相同并引用真实用户来源，其他观察可引用 VIEW 编号。"
         "hard_constraints 仅来自用户明确的强制约束，软约束与偏好另列。"
         "只有核心目标或范围的不同理解会决定首版方向时提出一条 question。"
         "已明确的目标和范围不应重复追问。若已得到人工澄清，仅当用户原文相互冲突且阻止确定首版时保留提问。"
         "这种冲突的 question_conflicts 引用至少两条不同 source_id 和逐字 quote；"
-        "技术细节和可验证默认值放入推断或假设。"
+        "技术细节和可验证默认值放入推断或假设，给出 inference_reason。"
+        "同一段用户原文也可引用两个不同的冲突短句。"
+        "只在目标无法推断、产品方向会实质不同、缺不可获取的实际资料，或涉及未授予的"
+        "重大费用、隐私、权限、不可逆操作时填写 user_decision，引用原文并说明理由。"
+        "确需用户决定时提供 2–3 个通俗业务选项，并在 default 与 impact 说明推荐及原因。"
+        "用户已经明确回答时纳入最新回答，除非它仍未解决冲突。"
         "按当前项目选择若干最影响设计的探索维度，每维提供 2–5 个机制不同的选择。"
         "成功标准写可观察的变化或测试方法。不要枚举维度的笛卡儿积。"
     ),
@@ -53,7 +59,9 @@ TASKS = {
         "补充功能、数据策略或交互有重要差异时，不能标记为重复。"
     ),
     "supplement_divergence": (
+        "输出顶层仅包含 fusions。输入中的 round 由系统管理。"
         "根据 coverage 和未覆盖目标、维度、约束失败原因，只补当前缺口。"
+        "core_goal_ids 是须核对的目标。只在方案设计确实支持目标时填写其编号。"
         "根据 exploration_strategy 和 strategy_focus 先尝试尚少覆盖的选项，保留硬约束。"
         "返回零到两个可行方向，kind 可以是 new、extend、revise 或 combine。"
         "用实际问题、维度和选项 ID，写清机制、费用、验证路径与为什么是新增贡献。"
@@ -285,6 +293,7 @@ TASKS = {
         "为何接受或跳过重点选择。重点选择若违反约束或互斥，可换可行选择。"
         "如有 problem 和 dimensions，选择有代表性的组合并填写 exploration_choices（维度到选项 ID）、"
         "addressed_problem_ids、benefits、estimated_cost、implementation_path、validation_plan。"
+        "优先覆盖 core_goal_ids，在 addressed_problem_ids 中填写方案实际覆盖的编号。"
         "如有 confirmed_scope，按用户确认的首版范围探索，早期推断只作为背景。"
         "不同维度的选择须相互兼容，不要穷举所有组合。"
         "若有 feedback，结合用户退回意见重新构思，并解释方案如何回应意见。"
@@ -297,7 +306,9 @@ TASKS = {
         "每条异议填写 option_id、assumption_id（无则 null）、"
         "kind（factual、technical、requirement、value、resource 或 tradeoff）、severity（major 或 minor）、reason、action。"
         "option_id 逐字复制候选 id。assumption_id 只能逐字复制该候选 assumptions 内的 id。"
-        "重大级别限于会阻止实施或违背核心目标的具体问题。优先保留影响决策的异议，合并重复异议。"
+        "重大级别限于有实际影响的问题。只在发现具体硬约束、严重安全隐私或不可实现缺陷时，"
+        "提供 hard_block_quote（当前方案中可逐字核对的片段）和可用的 basis_ids（约束、事实或证据编号）。"
+        "纯偏好可以标记 preference_only。优先保留影响决策的异议，合并重复异议。"
         "objections 最多 16 条，没有异议用空数组。"
         "质疑者检查 required_checked_assumption_ids，只在 checked_assumptions 中填写实际检查的编号。"
         "如无法完成某项检查，保留已经写好的评审和异议，未填写的编号将单独补查。"
@@ -318,9 +329,19 @@ TASKS = {
         "至少一个且不重复。没有适用编号时，资料不足用 abstain，明确不支持用 oppose。"
         "无条件立场用空的 condition_ids。用户材料中的判断须注明来源。"
     ),
+    "hard_block_review": (
+        "独立复核每条异议。只在当前设计违反明确约束、造成严重安全隐私风险或确实不可执行，"
+        "且输入中有可核对依据时返回 confirmed。能用方案或证据排除时返回 refuted，"
+        "证据不足时返回 uncertain。输出每条 issue_id、verdict、rationale。"
+    ),
     "signoff": (
-        "审阅当前 Proposal 和对应未解决的异议。返回 approve、conditional 或 reject，"
-        "给出具体理由。条件须引用关联的假设或异议 ID。"
+        "审阅当前版本的可执行性，检查用户目标、硬约束和本角色负责的风险。"
+        "合理而非首选的方案用 approve 或 accept_with_reservation。"
+        "仍反对重要设计取舍但无硬性缺陷用 dissent，由内部裁决。"
+        "已裁决事项无新证据不得重复提出。conditional 须引用已列出的可验证条件 ID。"
+        "仅有严重具体缺陷才用 block，填写 basis_ids 或逐字 design_quote，给出最低限度 repair。"
+        "偏好、更优实现方式和非核心功能缺失不构成 block。保留所有实际缺陷。"
+        "如果输入未启用决策授权，沿用 approve、conditional、reject。"
     ),
     "revise": (
         "针对签署反馈提出局部表述和验证计划修订。保持选定方向和已确定的范围。"

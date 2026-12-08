@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import re
 from collections import defaultdict
+from typing import Literal
 
 from pydantic import Field
 
@@ -46,11 +47,19 @@ class ScopeConflict(Record):
     quote: Text
 
 
+class UserDecisionNeed(Record):
+    category: Literal["core_goal", "product_direction", "missing_fact", "authorization"]
+    reason: Text
+    source_id: str
+    quote: Text
+
+
 class ProblemDefinition(Record):
     observations: list[ProblemObservation] = Field(min_length=1, max_length=48)
     dimensions: list[DimensionSeed] = Field(min_length=1, max_length=8)
     question: DesignQuestion | None = None
     question_conflicts: list[ScopeConflict] = Field(default_factory=list, max_length=4)
+    user_decision: UserDecisionNeed | None = None
 
 
 NO_CONSTRAINT = {"暂无限制", "没有限制", "暂无额外限制", "没有额外限制", "无", "无限制"}
@@ -73,6 +82,7 @@ def source_texts(board: Blackboard) -> dict[str, str]:
     sources.update({
         item.id: item.value["reply"] for item in board.decisions
         if item.kind == "design_clarify" and item.value.get("problem_clarification")
+        and not (board.deliberation.delegated_decisions and item.value.get("autonomous"))
     })
     sources.update({
         item.id: item.value["feedback"] for item in board.decisions
@@ -95,11 +105,15 @@ def apply_confirmed_scope(board: Blackboard, decision: Decision) -> None:
     problem = ledger.problem
     ledger.problem_history.append(problem.model_copy(deep=True))
     reply = decision.value["reply"]
+    inferred = ledger.delegated_decisions and bool(
+        decision.value.get("autonomous") or decision.value.get("accepted_default")
+    )
     goal = ProblemEntry(
         id=next_id(board, PREFIX["goals"], len(problem.goals) + 1), category="goals", text=reply,
-        origin="user", source_ids=[decision.id], quote=reply,
+        origin="inference" if inferred else "user", source_ids=["USER-IDEA"] if inferred else [decision.id],
+        quote=None if inferred else reply, inference_reason=decision.reason if inferred else None,
     )
-    goals = [item for item in problem.goals if item.origin == "user"]
+    goals = list(problem.goals) if inferred else [item for item in problem.goals if item.origin == "user"]
     if not any(normalized(item.text) == normalized(reply) for item in goals):
         goals.append(goal)
     ledger.problem = problem.model_copy(update={
@@ -176,10 +190,14 @@ def validate_definition(board: Blackboard, definition: ProblemDefinition) -> Non
     if sum(item.category == "statement" for item in definition.observations) != 1:
         raise ValueError("问题定义必须包含一条核心问题陈述。")
     if definition.question_conflicts and (
-        definition.question is None or len({item.source_id for item in definition.question_conflicts}) < 2
+        definition.question is None or len({normalized(item.quote) for item in definition.question_conflicts}) < 2
         or any(item.quote not in sources.get(item.source_id, "") for item in definition.question_conflicts)
     ):
         raise ValueError("仍需人工裁决的范围冲突必须引用两条不同的用户原文。")
+    need = definition.user_decision
+    if need and (definition.question is None or need.source_id not in sources
+                 or need.quote not in sources[need.source_id]):
+        raise ValueError("用户专属事项须说明原因并绑定用户原文。")
     labels = [normalized(item.label) for item in definition.dimensions]
     if not all(labels) or len(set(labels)) != len(labels):
         raise ValueError("探索维度必须可区分。")
@@ -231,6 +249,15 @@ def record_definition(board: Blackboard, definition: ProblemDefinition) -> None:
             id=f"HC-{len(current) + 1:02}" if category == "hard_constraints"
             else next_id(board, PREFIX[category], len(current) + 1),
         ))
+    if ledger.delegated_decisions:
+        for category, entries in fields.items():
+            fields[category] = [
+                entry.model_copy(update={"inference_reason": (
+                    entry.inference_reason or ("根据用户描述和独立需求分析推断。"
+                                              if entry.origin == "inference" else "需要核查的项目事实。")
+                )}) if entry.origin != "user" else entry
+                for entry in entries
+            ]
     statement = fields.pop("statement")[0]
     ledger.problem = ProblemFrame(
         problem_id=next_id(board, "PRB", 1), version=ledger.problem_round,
@@ -258,7 +285,8 @@ def record_definition(board: Blackboard, definition: ProblemDefinition) -> None:
     uncertain = len(ledger.problem_ambiguity) >= 2 or (not has_scope and ledger.problem_ambiguity)
     if clarified and has_goal and not definition.question_conflicts:
         uncertain = False
-    question = definition.question if uncertain or not has_goal else None
+    needs_confirmation = bool(definition.question_conflicts or definition.user_decision or not has_goal)
+    question = definition.question if uncertain or needs_confirmation else None
     if question is None and (not has_goal or (uncertain and len(ledger.problem_ambiguity) >= 2)):
         question = DesignQuestion(
             question="你希望首版软件具体解决哪个问题，哪些功能应排除？",
@@ -269,6 +297,13 @@ def record_definition(board: Blackboard, definition: ProblemDefinition) -> None:
             ),
         )
     ledger.problem_question = question.model_dump() if question else None
+    if question and ledger.delegated_decisions and needs_confirmation:
+        ledger.problem_question["requires_user_input"] = True
+        ledger.problem_question["conflicts"] = [item.model_dump() for item in definition.question_conflicts]
+        if not question.options and definition.question_conflicts:
+            ledger.problem_question["options"] = [item.quote[:120] for item in definition.question_conflicts][:3]
+        if definition.user_decision:
+            ledger.problem_question["user_decision"] = definition.user_decision.model_dump()
 
 
 def problem_items(board: Blackboard) -> dict[str, str]:
@@ -277,6 +312,22 @@ def problem_items(board: Blackboard) -> dict[str, str]:
         return {}
     entries = [problem.problem_statement, *problem.scenarios, *problem.pain_points, *problem.goals]
     return {item.id: item.text for item in entries}
+
+
+def core_goals(board: Blackboard) -> list[ProblemEntry]:
+    ledger = board.deliberation
+    if not ledger or not ledger.problem:
+        return []
+    goals = ledger.problem.goals
+    if not ledger.delegated_decisions:
+        return goals
+    return [item for item in goals if item.origin == "user"] or [
+        item for item in goals if item.origin == "inference"
+    ]
+
+
+def missing_core_goals(board: Blackboard, option: OptionSeed) -> list[str]:
+    return [item.id for item in core_goals(board) if item.id not in option.addressed_problem_ids]
 
 
 def validate_option(board: Blackboard, option: OptionSeed) -> None:
@@ -333,7 +384,7 @@ def review_candidates(board: Blackboard, limit: int) -> list[str]:
     if len(viable) <= limit:
         return [item.id for item in viable]
     problem = board.deliberation.problem if board.deliberation else None
-    goals = {item.id for item in problem.goals} if problem else set()
+    goals = {item.id for item in core_goals(board)}
     selected = []
     covered_problems = set()
     covered_choices = set()
@@ -367,7 +418,7 @@ def quality(board: Blackboard, config: RunConfig) -> DivergenceQuality:
             item.exploration_choices[dim.id] for item in viable if dim.id in item.exploration_choices
         )) for dim in ledger.exploration_dimensions
     }
-    goals = [row.id for row in ledger.problem.goals]
+    goals = [row.id for row in core_goals(board)]
     if viable:
         most_aligned = max(viable, key=lambda item: len(set(item.addressed_problem_ids) & set(goals)))
         missing = [ref for ref in goals if ref not in most_aligned.addressed_problem_ids]

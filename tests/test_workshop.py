@@ -2,13 +2,15 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event
+from typing import get_args
 
 import pytest
 
 from integration.cli import demo
 from integration.mock import mock_reply
+from integration.presentation import STAGES
 from integration.reporting import export_markdown
-from integration.schemas import ROLES, Frame, RunConfig
+from integration.schemas import ROLES, Decision, Frame, RunConfig
 from integration.service import Service
 
 
@@ -18,6 +20,10 @@ def create_run(service, **config):
         RunConfig(**config),
         Frame(audience="大学生", goal="减少查找时间", constraints="六周课程项目"),
     )
+
+
+def test_every_decision_kind_has_a_display_label():
+    assert set(get_args(Decision.model_fields["kind"].annotation)) <= STAGES.keys()
 
 
 @pytest.mark.parametrize(("blocked", "status"), [(False, "completed"), (True, "partial")])

@@ -92,6 +92,9 @@ def mock_problem(task: str, role: str, payload: dict) -> dict:
         problem_observation("statement", idea[:2400], origin="user"),
         *[view["observations"][0] for view in payload["role_views"].values()],
     ]
+    if "大学生" in idea:
+        observation = problem_observation("stakeholders", "大学生", origin="user")
+        observations.append(observation)
     if not ambiguous:
         observations.append(problem_observation(
             "goals", sources[goal_ref][:2400], ref=goal_ref, origin="user",
@@ -309,6 +312,11 @@ def mock_reply(task: str, role: str, payload: dict) -> dict:
                 }
             )
         return {"assessments": assessments}
+
+    if task == "hard_block_review":
+        return {"findings": [{"issue_id": item["id"], "verdict": "uncertain",
+                              "rationale": "模拟模型无法独立核查此项报告。"}
+                             for item in payload["issues"]]}
 
     if task == "signoff":
         blocking = payload["blocking_ids"]
