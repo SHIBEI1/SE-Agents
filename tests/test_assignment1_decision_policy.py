@@ -290,3 +290,46 @@ def test_new_hard_evidence_reopens_only_frozen_option(tmp_path, monkeypatch):
     assert len(tasks(service, run, "diverge")) == 4
     assert board.proposal is None or board.proposal.option_id != "OPT-001"
     assert row["status"] in {"waiting_input", "partial"}
+
+
+def test_mock_full_flow_generates_spec_after_proposal_approval(tmp_path):
+    """无 key 演示：确定方案后应能生成设计规格，而不是崩在 Unknown mock task。
+
+    修复前 mock_reply 只在「对照实验」标志下才兜底 requirements_spec，
+    正常 full 流程 approve 方案后立即 failed。这里走真实 mock 路径，不做 monkeypatch。
+    """
+    service = Service(tmp_path)
+    run, row = start(service)
+    assert row["status"] == "waiting_input"
+    assert service.request(run)["kind"] == "proposal_confirm"
+
+    request = service.request(run)
+    after = service.execute(run, {
+        "request_id": request["id"], "reason": "采用推荐方案",
+        "value": {"snapshot": request["payload"]["snapshot"], "approve": True},
+    })
+
+    board = service.store.board(run)
+    # 关键断言：规格已生成，流程没有失败停机
+    assert board.engineering.requirements is not None
+    assert board.engineering.requirements.title
+    assert after["status"] != "failed"
+    assert tasks(service, run, "requirements_spec")
+    assert tasks(service, run, "requirement_trace")
+
+
+def test_default_stage_budgets_let_real_model_reach_specification(tmp_path):
+    """真实模型 4 角色评分+签署+重签，每阶段 Token 远超 mock 估算。
+
+    原先 trade_study 90k / specification 100k 的硬上限会在「确定方案 → 生成设计规格」
+    这一段被真实模型的长上下文撞穿，触发 BUDGET_EXHAUSTED 停机。这里锁定放宽后的下限，
+    并确认它不会超过完整流程 800k 的总预算。
+    """
+    from integration.budgets import default_stage_budgets
+
+    budgets = default_stage_budgets()
+    assert budgets["trade_study"].max_tokens >= 200_000
+    assert budgets["specification"].max_tokens >= 150_000
+    assert budgets["negotiation"].max_tokens >= 150_000
+    # 各阶段上限之和不应超过 app/CLI 的完整流程总预算
+    assert sum(b.max_tokens or 0 for b in budgets.values()) <= 800_000
