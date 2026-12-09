@@ -45,9 +45,11 @@
     background-image: radial-gradient(var(--flow-border) .8px, transparent .8px);
     background-size: 20px 20px;
     touch-action: none;
+    user-select: none;
     cursor: grab;
 }
-.workflow-viewport[data-dragging] { cursor: grabbing; user-select: none; }
+.workflow-viewport[data-dragging],
+.workflow-viewport[data-dragging] .workflow-node { cursor: grabbing; }
 .workflow-world {
     position: absolute;
     inset: 0 auto auto 0;
@@ -123,7 +125,7 @@
         </div>
     </div>
     <div class="workflow-viewport" tabindex="0"
-         aria-label="拖动空白处移动，滚轮缩放，方向键移动">
+         aria-label="拖动移动画布，滚轮缩放，方向键移动">
         <div class="workflow-world"></div>
     </div>
     <div class="workflow-inspector" hidden></div>
@@ -147,12 +149,15 @@
     const cameras = panel.workflowCameras ??= new Map();
     if (!cameras.has(graph.id)) cameras.set(graph.id, {x: null, y: 30, zoom: 1, selected: null});
     const camera = cameras.get(graph.id);
-    let drag;
     canvas.workflowListeners?.abort();
     const listeners = new AbortController();
     canvas.workflowListeners = listeners;
     const options = {signal: listeners.signal};
     const steps = graph.groups.flatMap(group => group.nodes);
+    canvas.workflowView = {camera, viewport, paint};
+    if (panel.workflowDrag?.camera === camera && panel.workflowDrag.active && panel.workflowDrag.moved) {
+        viewport.dataset.dragging = "";
+    }
 
     function paint() {
         world.style.transform = `translate(${camera.x}px, ${camera.y}px) scale(${camera.zoom})`;
@@ -379,6 +384,9 @@
         }
         const selected = event.target.closest(".workflow-node")?.dataset.node;
         if (selected !== undefined) {
+            if (event.detail && panel.workflowDrag?.camera === camera && panel.workflowDrag.moved) {
+                return;
+            }
             camera.selected = camera.selected === selected ? null : selected;
             showSelection();
         }
@@ -391,36 +399,48 @@
     }, {...options, passive: false});
 
     viewport.addEventListener("pointerdown", event => {
-        if (event.button !== 0 || event.target.closest("button") || drag) return;
+        if (event.button !== 0 || !event.isPrimary || panel.workflowDrag?.active) return;
+        // The Streamlit fragment can replace the canvas while the pointer is held down.
+        const drag = {camera, active: true, moved: false};
+        panel.workflowDrag = drag;
         const pointer = event.pointerId;
-        const startX = event.clientX - camera.x;
-        const startY = event.clientY - camera.y;
-        drag = new AbortController();
-        const dragOptions = {capture: true, signal: AbortSignal.any([drag.signal, listeners.signal])};
-        viewport.dataset.dragging = "";
-        event.preventDefault();
+        const {clientX: startX, clientY: startY} = event;
+        const originX = camera.x;
+        const originY = camera.y;
+        const gesture = new AbortController();
+        const dragOptions = {capture: true, signal: gesture.signal};
+        const currentView = () => panel.querySelector(".workflow-canvas")?.workflowView;
         const finish = () => {
-            drag.abort();
-            drag = undefined;
-            delete viewport.dataset.dragging;
+            gesture.abort();
+            drag.active = false;
+            const view = currentView();
+            if (view?.camera === camera) delete view.viewport.dataset.dragging;
         };
         window.addEventListener("pointermove", move => {
             if (move.pointerId !== pointer) return;
-            if (!canvas.isConnected || !move.buttons) {
+            const view = currentView();
+            if (!move.buttons || view?.camera !== camera || !view.viewport.clientWidth) {
                 finish();
                 return;
             }
-            camera.x = move.clientX - startX;
-            camera.y = move.clientY - startY;
+            const dx = move.clientX - startX;
+            const dy = move.clientY - startY;
+            if (!drag.moved && Math.hypot(dx, dy) < 4) return;
+            drag.moved = true;
+            view.viewport.dataset.dragging = "";
+            camera.x = originX + dx;
+            camera.y = originY + dy;
             camera.fit = false;
-            paint();
+            view.paint();
         }, dragOptions);
         for (const type of ["pointerup", "pointercancel"]) {
             window.addEventListener(type, end => {
                 if (end.pointerId === pointer) finish();
             }, dragOptions);
         }
-        window.addEventListener("blur", finish, dragOptions);
+        window.addEventListener("blur", event => {
+            if (event.target === window) finish();
+        }, dragOptions);
     }, options);
     viewport.addEventListener("keydown", event => {
         if (event.target !== viewport) return;
