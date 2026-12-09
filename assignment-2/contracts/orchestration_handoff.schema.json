@@ -1,0 +1,65 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://se-agents.local/contracts/orchestration_handoff.schema.json",
+  "title": "Homework 2 -> Homework 3 handoff manifest (draft 0.1)",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "artifact_type",
+    "produced_by",
+    "produced_at",
+    "project",
+    "input_ref",
+    "files",
+    "handoff"
+  ],
+  "properties": {
+    "schema_version": { "const": "0.1" },
+    "artifact_type": { "const": "orchestration_handoff" },
+    "produced_by": { "const": "homework2" },
+    "produced_at": { "type": "string", "minLength": 1 },
+    "project": {
+      "type": "object",
+      "required": ["project_id"],
+      "properties": {
+        "project_id": { "type": "string", "minLength": 1 },
+        "project_name": { "type": "string" }
+      },
+      "additionalProperties": false
+    },
+    "input_ref": {
+      "type": "object",
+      "required": ["spec_id", "spec_version", "content_hash"],
+      "properties": {
+        "spec_id": { "type": "string", "minLength": 1 },
+        "spec_version": { "type": "integer", "minimum": 1 },
+        "content_hash": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" }
+      },
+      "additionalProperties": false
+    },
+    "files": {
+      "type": "object",
+      "required": ["spec", "plan", "execution", "artifacts_dir", "reports_dir"],
+      "properties": {
+        "spec": { "type": "string", "minLength": 1 },
+        "plan": { "type": "string", "minLength": 1 },
+        "execution": { "type": "string", "minLength": 1 },
+        "artifacts_dir": { "type": "string", "minLength": 1 },
+        "reports_dir": { "type": "string", "minLength": 1 }
+      },
+      "additionalProperties": false
+    },
+    "handoff": {
+      "type": "object",
+      "required": ["target", "ready"],
+      "properties": {
+        "target": { "const": "homework3" },
+        "ready": { "type": "boolean" },
+        "notes": { "type": "string" }
+      },
+      "additionalProperties": false
+    },
+    "extensions": { "type": "object" }
+  },
+  "additionalProperties": false
+}

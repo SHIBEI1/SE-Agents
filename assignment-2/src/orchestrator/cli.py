@@ -8,18 +8,31 @@ import sys
 from pathlib import Path
 
 from . import Orchestrator, PlanError, TaskStatus, load_plan
+from .plan import validate_plan
 
 
-from .agent import decompose
+from .agent import ModelRequestError, decompose
 from .agent_executor import execute_agent
 from .assembly import assemble
+from .contracts import (
+    ContractError,
+    build_handoff,
+    load_design_spec,
+    validate_handoff_manifest,
+)
 from .executor import execute
+from .quality import quality_decompose
 
 
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="homework2", description="作业二任务编排原型")
     parser.add_argument("--plan", default="task-plan-v0.1.yaml", help="YAML 任务计划路径")
     parser.add_argument("--db", default="data/orchestration.sqlite3", help="SQLite 状态库路径")
+    parser.add_argument(
+        "--recover-running",
+        action="store_true",
+        help="启动时把上次中断的 running 任务标记为失败（单看板演示可用）",
+    )
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("validate", help="检查任务计划")
     sub.add_parser("assemble", help="组装已验收的书店源文件")
@@ -34,13 +47,31 @@ def _parser() -> argparse.ArgumentParser:
     planner = sub.add_parser("decompose", help="从规格生成任务计划")
     planner.add_argument("specification")
     planner.add_argument("--output", required=True)
+    quality = sub.add_parser("quality-decompose", help="分解、审核并保存候选计划")
+    quality.add_argument("specification")
+    quality.add_argument("--output", required=True, help="审核记录及候选计划")
+    quality.add_argument("--max-revisions", type=int, default=3)
+    quality.add_argument("--threshold", type=int, default=90)
+    confirm = sub.add_parser("confirm-plan", help="人工确认并导出可执行计划")
+    confirm.add_argument("review_bundle")
+    confirm.add_argument("--reviewer", required=True)
+    confirm.add_argument("--output", required=True)
+    import_spec = sub.add_parser("import-spec", help="校验并规范化作业1的设计规格")
+    import_spec.add_argument("input")
+    import_spec.add_argument("--output", required=True)
+    import_spec.add_argument("--project-id")
+    import_spec.add_argument("--project-name")
+    import_spec.add_argument("--spec-id")
+    export_handoff = sub.add_parser("export-handoff", help="导出作业3可读取的 JSON 交接包")
+    export_handoff.add_argument("--spec", required=True, help="规范化的设计规格 JSON")
+    export_handoff.add_argument("--out", required=True, help="交接包目录")
     submit = sub.add_parser("submit", help="提交运行结果，进入待验收")
     submit.add_argument("task_id")
     submit.add_argument("result", help="结果摘要或证据位置")
     accept = sub.add_parser("accept", help="记录人工验收通过")
     accept.add_argument("task_id")
     accept.add_argument("--reviewer", required=True)
-    accept.add_argument("--evidence", help="人工任务必填：完成证据")
+    accept.add_argument("--evidence", required=True, help="验收说明/证据，不能为空")
     reject = sub.add_parser("reject", help="验收退回")
     reject.add_argument("task_id")
     reject.add_argument("--reviewer", required=True)
@@ -57,6 +88,40 @@ def _parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     try:
+        if args.command == "import-spec":
+            spec = load_design_spec(
+                args.input,
+                project_id=args.project_id,
+                project_name=args.project_name,
+                spec_id=args.spec_id,
+            )
+            with Path(args.output).open("w", encoding="utf-8") as output:
+                json.dump(spec, output, ensure_ascii=False, indent=2)
+                output.write("\n")
+            print(args.output)
+            return 0
+        if args.command == "quality-decompose":
+            specification = Path(args.specification).read_text(encoding="utf-8-sig")
+            output_path = Path(args.output)
+            if output_path.exists():
+                raise PlanError(f"输出已存在：{output_path}")
+            bundle = quality_decompose(specification, args.max_revisions, args.threshold)
+            with output_path.open("x", encoding="utf-8") as output:
+                json.dump(bundle, output, ensure_ascii=False, indent=2)
+            print(f"{bundle['status']}：{output_path}")
+            return 0
+        if args.command == "confirm-plan":
+            bundle = json.loads(Path(args.review_bundle).read_text(encoding="utf-8-sig"))
+            if (not isinstance(bundle, dict) or bundle.get("status") != "awaiting_confirmation"
+                    or not args.reviewer.strip()):
+                raise PlanError("仅可确认已通过质量检查的候选计划，且必须填写确认人")
+            plan = bundle.get("plan")
+            validate_plan(plan)
+            plan["confirmed_by"] = args.reviewer.strip()
+            with Path(args.output).open("x", encoding="utf-8") as output:
+                json.dump(plan, output, ensure_ascii=False, indent=2)
+            print(args.output)
+            return 0
         if args.command == "decompose":
             plan = decompose(Path(args.specification).read_text(encoding="utf-8-sig"))
             with Path(args.output).open("x", encoding="utf-8") as output:
@@ -67,10 +132,18 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "validate":
             print(f"计划通过结构校验：{plan['plan_id']}，{len(plan['tasks'])} 个任务")
             return 0
-        orchestrator = Orchestrator(plan, args.db)
+        orchestrator = Orchestrator(
+            plan, args.db, recover_running=args.recover_running
+        )
         run_db = Path(args.db).resolve()
         artifact_root = run_db.parent / (run_db.name + ".artifacts")
-        if args.command == "assemble":
+        if args.command == "export-handoff":
+            spec = load_design_spec(args.spec)
+            package = build_handoff(orchestrator, plan, spec, args.out)
+            manifest = json.loads((package / "manifest.json").read_text(encoding="utf-8"))
+            validate_handoff_manifest(manifest)
+            print(package)
+        elif args.command == "assemble":
             print(assemble(orchestrator, artifact_root))
         elif args.command == "status":
             print(json.dumps({key: {"status": rec.status.value, "attempts": rec.attempts,
@@ -106,13 +179,10 @@ def main(argv: list[str] | None = None) -> int:
             orchestrator.resume(args.task_id, args.approver)
             print(f"已恢复 {args.task_id}")
         return 0
-    except (PlanError, OSError) as exc:
+    except (PlanError, OSError, ModelRequestError, ContractError) as exc:
         print(f"计划/状态错误：{exc}", file=sys.stderr)
         return 2
 
 
 if __name__ == "__main__":
     raise SystemExit(main())
-
-
-
