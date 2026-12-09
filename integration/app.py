@@ -12,6 +12,7 @@ from assignment1 import deliberation as rules
 from assignment1.chat import question_text
 from assignment1.discussion_ui import render_discussion
 from assignment3.build_ui import render_build_monitor
+from assignment3.flow_graph import render_workflow_graph
 from dotenv import load_dotenv
 
 from integration.budgets import PHASE_LABELS
@@ -151,7 +152,18 @@ def new_task_settings() -> tuple[str, str, int]:
 def live_build_panel(run_id: str) -> None:
     run = service.store.run(run_id)
     board = service.store.board(run_id, run["revision"])
-    render_build_monitor(service.store, run, board, live=True)
+    render_panel_content(run, board, live=True)
+
+
+def render_panel_content(run, board, *, live: bool = False) -> None:
+    if board.project_build:
+        flow_tab, details_tab = st.tabs(["流程图", "构建记录"])
+        with flow_tab:
+            render_workflow_graph(service.store, run, board, service.config(run["id"]))
+        with details_tab:
+            render_build_monitor(service.store, run, board, live=live)
+    else:
+        render_workflow_graph(service.store, run, board, service.config(run["id"]))
 
 
 def build_panel(run: dict | None = None, board=None, *, live: bool = False) -> None:
@@ -169,12 +181,12 @@ def build_panel(run: dict | None = None, board=None, *, live: bool = False) -> N
     with st.container(key="build-panel"):
         st.html(Path(__file__).with_name("build_panel_resize.html"), unsafe_allow_javascript=True)
         with st.container(key="build-panel-body"):
-            if board is None or not board.project_build:
-                st.caption("打开一个项目构建任务，或确认技术报告后开始构建。")
+            if board is None:
+                st.caption("发送软件想法或打开一条历史会话，即可查看流程图。")
             elif live:
                 live_build_panel(run["id"])
             else:
-                render_build_monitor(service.store, run, board)
+                render_panel_content(run, board)
 
 
 def schedule(run_id: str, chat: tuple[str, str] | None = None) -> None:

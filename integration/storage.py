@@ -153,6 +153,18 @@ class Store:
                 dict(row) for row in db.execute("SELECT * FROM runs ORDER BY created DESC, id DESC")
             ]
 
+    def latest_project_build(self, source_id: str, source_revision: int) -> dict | None:
+        with self.connect() as db:
+            row = db.execute(
+                """SELECT runs.* FROM runs
+                   JOIN revisions ON revisions.run_id=runs.id AND revisions.revision=0
+                   WHERE json_extract(revisions.board, '$.project_build.source_run_id')=?
+                     AND json_extract(revisions.board, '$.project_build.source_revision')=?
+                   ORDER BY runs.created DESC, runs.id DESC LIMIT 1""",
+                (source_id, source_revision),
+            ).fetchone()
+        return dict(row) if row else None
+
     def rename(self, run_id: str, name: str) -> None:
         name = name.strip()
         if not 1 <= len(name) <= 60:
