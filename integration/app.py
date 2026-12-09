@@ -12,7 +12,7 @@ from assignment1 import deliberation as rules
 from assignment1.chat import question_text
 from assignment1.discussion_ui import render_discussion
 from assignment3.build_ui import render_build_monitor
-from assignment3.flow_graph import render_workflow_graph
+from assignment3.flow_graph import render_workflow_canvas, render_workflow_data
 from dotenv import load_dotenv
 
 from integration.budgets import PHASE_LABELS
@@ -84,6 +84,21 @@ main.stMain {
     box-sizing: border-box; height: 100%; min-height: 0;
     overflow: auto; overscroll-behavior: contain; padding: 1.25rem;
 }
+.st-key-build-panel-body:has(.workflow-canvas) {padding: .45rem .5rem .5rem; gap: 0;}
+.st-key-build-panel-body :is([data-testid="stLayoutWrapper"], [data-testid="stVerticalBlock"],
+                            [data-testid="stTabs"], [data-testid="stElementContainer"],
+                            [data-testid="stHtml"], [role="tabpanel"],
+                            div:has(> [role="tablist"])):has(.workflow-canvas) {
+    display: flex; flex-direction: column; flex: 1; min-height: 0;
+}
+.st-key-build-panel-body [role="tabpanel"]:has(.workflow-canvas) [data-testid="stVerticalBlock"] {
+    gap: 0;
+}
+.st-key-build-panel-body [role="tabpanel"][hidden] {display: none;}
+.st-key-build-panel-body [role="tablist"] {flex: 0 0 auto;}
+.st-key-build-panel-body [data-testid="stElementContainer"]:has([data-workflow-snapshot]) {
+    display: none;
+}
 .build-panel-resize {display: none;}
 @media (min-width: 980px) {
     main.stMain {
@@ -149,21 +164,38 @@ def new_task_settings() -> tuple[str, str, int]:
 
 
 @st.fragment(run_every="1s")
-def live_build_panel(run_id: str) -> None:
+def live_workflow_data(run_id: str) -> None:
     run = service.store.run(run_id)
     board = service.store.board(run_id, run["revision"])
-    render_panel_content(run, board, live=True)
+    render_workflow_data(service.store, run, board, service.config(run_id))
+
+
+@st.fragment(run_every="1s")
+def live_build_monitor(run_id: str) -> None:
+    run = service.store.run(run_id)
+    board = service.store.board(run_id, run["revision"])
+    render_build_monitor(service.store, run, board, live=True)
 
 
 def render_panel_content(run, board, *, live: bool = False) -> None:
+    def show_flow() -> None:
+        render_workflow_canvas()
+        if live:
+            live_workflow_data(run["id"])
+        else:
+            render_workflow_data(service.store, run, board, service.config(run["id"]))
+
     if board.project_build:
         flow_tab, details_tab = st.tabs(["流程图", "构建记录"])
         with flow_tab:
-            render_workflow_graph(service.store, run, board, service.config(run["id"]))
+            show_flow()
         with details_tab:
-            render_build_monitor(service.store, run, board, live=live)
+            if live:
+                live_build_monitor(run["id"])
+            else:
+                render_build_monitor(service.store, run, board)
     else:
-        render_workflow_graph(service.store, run, board, service.config(run["id"]))
+        show_flow()
 
 
 def build_panel(run: dict | None = None, board=None, *, live: bool = False) -> None:
@@ -183,10 +215,8 @@ def build_panel(run: dict | None = None, board=None, *, live: bool = False) -> N
         with st.container(key="build-panel-body"):
             if board is None:
                 st.caption("发送软件想法或打开一条历史会话，即可查看流程图。")
-            elif live:
-                live_build_panel(run["id"])
             else:
-                render_panel_content(run, board)
+                render_panel_content(run, board, live=live)
 
 
 def schedule(run_id: str, chat: tuple[str, str] | None = None) -> None:
