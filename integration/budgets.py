@@ -5,7 +5,7 @@ from integration.schemas import BudgetPhase, StageBudget
 PHASE_TASKS: dict[BudgetPhase, tuple[str, ...]] = {
     "problem": ("chat_frame", "problem_explore", "problem_definition"),
     "exploration": ("diverge", "synthesize", "semantic_cluster", "supplement_divergence", "feasibility_gate"),
-    "negotiation": ("critique", "critique_assumption", "respond", "review_revision",
+    "negotiation": ("critique", "critique_assumption", "respond", "review_revision", "hard_block_review",
                     "feedback_impact", "revise_feedback_option", "revise_feedback_wording",
                     "revise_option_design"),
     "trade_study": ("score", "score_feedback", "signoff", "revise"),
@@ -23,10 +23,15 @@ PHASE_LABELS: dict[BudgetPhase, str] = {
 
 
 def default_stage_budgets() -> dict[BudgetPhase, StageBudget]:
+    # 真实模型下 4 角色各自评分、签署，方案修订后还要重签，单个阶段的输入输出是完整方案加全部
+    # 异议与裁决，原先 90k/100k 的硬上限在「确定方案 → 生成设计规格」这一段太紧：签署阶段撞顶
+    # 就会 BUDGET_EXHAUSTED 停机，流程走不到规格生成。这里提高协商、评分签署与规格三段的
+    # Token 上限，使默认完整流程（app/CLI 均为 800k 总预算）能真正跑到生成设计规格；
+    # 各阶段合计仍低于总预算，总预算与调用次数上限依旧生效。
     return {
         "problem": StageBudget(max_calls=20, max_tokens=70_000),
-        "exploration": StageBudget(max_calls=36, max_tokens=110_000),
-        "negotiation": StageBudget(max_calls=36, max_tokens=100_000),
-        "trade_study": StageBudget(max_calls=32, max_tokens=90_000),
-        "specification": StageBudget(max_calls=24, max_tokens=100_000),
+        "exploration": StageBudget(max_calls=36, max_tokens=140_000),
+        "negotiation": StageBudget(max_calls=36, max_tokens=160_000),
+        "trade_study": StageBudget(max_calls=32, max_tokens=220_000),
+        "specification": StageBudget(max_calls=24, max_tokens=160_000),
     }

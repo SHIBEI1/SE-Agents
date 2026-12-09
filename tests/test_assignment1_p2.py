@@ -71,7 +71,9 @@ def test_stage_token_resume_preserves_usage_and_terminal_snapshots(tmp_path):
 
 def test_phase_budget_carries_across_proposal_return(tmp_path):
     service = Service(tmp_path)
-    identifier, initial = start(service, stage_budgets={"negotiation": StageBudget(max_calls=6)})
+    identifier, initial = start(
+        service, decision_policy=False, stage_budgets={"negotiation": StageBudget(max_calls=6)},
+    )
     assert initial["status"] == "waiting_input"
     request = service.request(identifier)
     updated = service.execute(identifier, {
@@ -107,7 +109,7 @@ def test_round_limit_reports_unfinished_work_beyond_the_response_batch(tmp_path,
         return reply
 
     monkeypatch.setattr("integration.models.mock_reply", provider)
-    trial = run_trial("study", "D", RunConfig(max_negotiation_rounds=1), tmp_path)
+    trial = run_trial("study", "D", RunConfig(decision_policy=False, max_negotiation_rounds=1), tmp_path)
     assert trial["status"] == "partial" and trial["last_stage"] == "convergence_check"
     pending = trial["unfinished_work"]
     assert pending["verdict"]["status"] == "BUDGET_EXHAUSTED"
@@ -376,7 +378,7 @@ def test_clear_scope_reply_prevents_repeated_questions_without_source_conflict(t
 
     monkeypatch.setattr("integration.models.mock_reply", provider)
     service = Service(tmp_path)
-    identifier, result = start(service)
+    identifier, result = start(service, autonomous_intake=False)
     assert result["status"] == "waiting_input"
     first = service.request(identifier)
     assert first["kind"] == "design_clarify"
@@ -422,7 +424,8 @@ def test_problem_confirmation_survives_round_limit_and_applies_default(tmp_path,
     board = service.store.board(identifier)
     decision = next(item for item in board.decisions if item.kind == "design_clarify")
     assert decision.value["accepted_default"] is True and decision.value["reply"] == default
-    assert any(goal.quote == default and goal.source_ids == [decision.id] for goal in board.deliberation.problem.goals)
+    assert any(goal.text == default and goal.quote is None and goal.origin == "inference"
+               and goal.inference_reason for goal in board.deliberation.problem.goals)
     assert not board.stop_reason and board.deliberation.problem_round == 1
     assert [row for row in service.store.call_log(identifier) if row["task"].startswith("problem_")] == before_problem
 
@@ -451,7 +454,7 @@ def test_convergence_state_is_visible_while_awaiting_human_decision(tmp_path, mo
 
     monkeypatch.setattr("integration.models.mock_reply", provider)
     service = Service(tmp_path)
-    identifier, run = start(service)
+    identifier, run = start(service, decision_policy=False)
     assert run["status"] == "waiting_input"
     request = service.request(identifier)
     assert request["kind"] == "resolve"
@@ -568,6 +571,12 @@ def test_model_runner_ignores_seed_ids_assigned_by_the_program():
     assert not allowed_generated_annotations("synthesize", [
         {"type": "extra_forbidden", "loc": ("fusions", 0, "option", "archive")},
     ])
+    round_echo = {"type": "extra_forbidden", "loc": ("round",)}
+    assert allowed_generated_annotations("supplement_divergence", [round_echo])
+    assert not allowed_generated_annotations("synthesize", [round_echo])
+    assert not allowed_generated_annotations("supplement_divergence", [
+        round_echo, {"type": "missing", "loc": ("fusions",)},
+    ])
 
 
 def test_invalid_optional_fusion_preserves_the_original_candidates(tmp_path, monkeypatch):
@@ -608,4 +617,5 @@ def test_partial_response_leaves_unanswered_objections_open(tmp_path):
     ))
     negotiation.record_responses(board, option, [first], grounded)
     assert first.status == "awaiting_review" and second.status == "open"
+    negotiation.route_new_objections(board)
     assert second in negotiation.pending(board)[option.id]

@@ -9,7 +9,8 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from assignment1.chat import chat_answer, question_text, structured_reply
-from assignment1.convergence import result, unfinished_ids
+from assignment1.convergence import candidate_deliberation, result, unfinished_ids
+from assignment1.exploration import complete_candidate, core_goals
 from assignment3.project import project_destination
 from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.errors import GraphRecursionError
@@ -18,7 +19,7 @@ from langgraph.types import Command
 from integration.budgets import PHASE_LABELS, default_stage_budgets
 from integration.human import validate_answer
 from integration.models import ModelError, ModelRunner, configured_model
-from integration.planning import Engineering
+from integration.planning import Engineering, fingerprint
 from integration.schemas import (
     Blackboard,
     BudgetPhase,
@@ -98,6 +99,12 @@ class Service:
         if config.workflow_mode != "legacy":
             if config.workflow_mode == "full":
                 updates = {"internal_deliberation": True}
+                if "decision_policy" not in config.model_fields_set:
+                    updates["decision_policy"] = config.deliberation_mode == "complete"
+                if "autonomous_intake" not in config.model_fields_set and updates.get(
+                    "decision_policy", config.decision_policy,
+                ):
+                    updates["autonomous_intake"] = True
                 if config.deliberation_mode == "complete":
                     updates["stage_budgets"] = default_stage_budgets() | config.stage_budgets
                 config = config.model_copy(update=updates)
@@ -108,7 +115,7 @@ class Service:
         return self.store.create(
             Blackboard(
                 idea=idea, frame=frame, frame_hints=frame_hints, engineering=engineering,
-                deliberation=Deliberation() if config.workflow_mode == "full"
+                deliberation=Deliberation(delegated_decisions=config.decision_policy) if config.workflow_mode == "full"
                 and config.deliberation_mode != "baseline" else None,
             ),
             config, name,
@@ -154,6 +161,10 @@ class Service:
         if source["revision"] != revision:
             raise ValueError("报告版本已更新，请刷新后重新选择。")
         board = self.store.board(source_id, revision)
+        if board.deliberation and board.deliberation.convergence and (
+            board.deliberation.convergence.status == "CONDITIONAL"
+        ):
+            raise ValueError("条件性方案尚不能进入任务编排。")
         if not board.technical_report:
             raise ValueError("请先生成技术报告。")
         text = "\n\n".join(
@@ -214,6 +225,35 @@ class Service:
             ledger and ledger.problem_question and ledger.convergence
             and ledger.convergence.status == "HUMAN_REQUIRED"
             and board.stop_reason == ledger.problem_question["question"]
+        )
+
+    @staticmethod
+    def can_recheck_coverage(run: dict, board: Blackboard) -> bool:
+        ledger = board.deliberation
+        if not (run["status"] == "partial" and run["stage"] == "divergence_gate"
+                and board.outcome == "partial" and ledger and ledger.delegated_decisions
+                and not ledger.problem_question and ledger.divergence_quality
+                and ledger.divergence_quality.missing_problem_ids
+                and ledger.convergence and ledger.convergence.status == "STAGNATED"):
+            return False
+        return bool(core_goals(board)) and any(
+            complete_candidate(option) and candidate_deliberation(board, option).scoring_eligible
+            for option in board.options
+        )
+
+    @staticmethod
+    def can_reopen_conditional(run: dict, board: Blackboard) -> bool:
+        if (run["status"] != "partial" or run["stage"] != "requirements_confirm"
+                or board.outcome != "partial" or not board.proposal or not board.engineering
+                or not board.deliberation or not board.deliberation.convergence):
+            return False
+        spec = board.engineering.requirements
+        last = board.decisions[-1] if board.decisions else None
+        return bool(
+            board.deliberation.convergence.status == "CONDITIONAL"
+            and spec and spec.decision_context and spec.decision_context.execution_status == "conditional"
+            and board.engineering.requirements_approval == fingerprint(spec)
+            and last and last.kind == "requirements_confirm" and last.value.get("approve") is True
         )
 
     @staticmethod
@@ -323,10 +363,13 @@ class Service:
                     pause.kind == "rounds" and config.max_negotiation_rounds > saved.deliberation.negotiation_round
                 ):
                     raise ValueError("请提高触发停机的上限后继续。")
-            reopen_problem = row["status"] == "partial" and self.can_reopen_problem(
-                row, self.store.board(run_id, row["revision"]),
-            )
-            if not (reopen_problem or pause) and row["status"] not in {
+            reopen_problem = recheck_coverage = reopen_conditional = False
+            if row["status"] == "partial":
+                saved = self.store.board(run_id, row["revision"])
+                reopen_problem = self.can_reopen_problem(row, saved)
+                recheck_coverage = self.can_recheck_coverage(row, saved)
+                reopen_conditional = self.can_reopen_conditional(row, saved)
+            if not (reopen_problem or recheck_coverage or reopen_conditional or pause) and row["status"] not in {
                 "queued", "waiting_input", "failed", "interrupted",
             }:
                 raise ValueError("该运行已结束。")
@@ -340,7 +383,8 @@ class Service:
                 raise ValueError("演示决策仅用于模拟模式。")
             runner = ModelRunner(
                 self.store, run_id, config,
-                resuming=bool(pause) or row["status"] in {"failed", "interrupted"},
+                resuming=bool(pause or recheck_coverage or reopen_conditional)
+                or row["status"] in {"failed", "interrupted"},
             )
             try:
                 with SqliteSaver.from_conn_string(str(self.checkpoints)) as checkpointer:
@@ -371,6 +415,28 @@ class Service:
                             graph_config, {"halt": False, "revise": False}, as_node="problem_definition",
                         )
                         snapshot = graph.get_state(graph_config)
+                    if recheck_coverage:
+                        if (answer is not None or chat is not None or self.pending(snapshot)
+                                or snapshot.values.get("revision") != row["revision"]
+                                or snapshot.next not in ((), ("divergence_gate",))):
+                            raise ValueError("未找到可重新检查目标覆盖的检查点。")
+                        if not snapshot.next:
+                            graph.update_state(
+                                graph_config, {"halt": False, "negotiated": False, "coverage_recheck": True},
+                                as_node="feasibility_gate",
+                            )
+                            snapshot = graph.get_state(graph_config)
+                    if reopen_conditional:
+                        if (answer is not None or chat is not None or self.pending(snapshot)
+                                or snapshot.values.get("revision") != row["revision"]
+                                or snapshot.next not in ((), ("proposal_confirm",))):
+                            raise ValueError("未找到可补充待验证条件的检查点。")
+                        if not snapshot.next:
+                            graph.update_state(
+                                graph_config, {"halt": False, "revise": False, "hard_repair": False,
+                                               "reopened_conditional": True}, as_node="signoff",
+                            )
+                            snapshot = graph.get_state(graph_config)
                     request = self.pending(snapshot)
                     if request:
                         self.store.add_chat_message(

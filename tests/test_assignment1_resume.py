@@ -68,7 +68,7 @@ def test_round_resume_keeps_open_issues_and_prioritizes_unanswered_batch(tmp_pat
 
     monkeypatch.setattr("integration.models.mock_reply", provider)
     service = Service(tmp_path)
-    run_id = make_run(service, max_negotiation_rounds=1)
+    run_id = make_run(service, decision_policy=False, max_negotiation_rounds=1)
     stopped = service.execute(run_id)
     saved = service.store.board(run_id)
     assert stopped["stage"] == "convergence_check" and stopped["status"] == "partial"

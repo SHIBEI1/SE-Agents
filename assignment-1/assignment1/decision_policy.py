@@ -1,0 +1,253 @@
+"""Authority, versioned decisions, and review dependencies for assignment one."""
+from __future__ import annotations
+
+import time
+from typing import Literal
+
+from pydantic import Field
+
+from assignment1.argumentation import SUCCESSFULLY_CLOSED, move_objection, option_ref, record_event
+from assignment1.exploration import core_goals
+from assignment1.options import constraints, normalized
+from integration.schemas import ROLES, Blackboard, Decision, Objection, Option, Record, Text, digest
+
+
+def enabled(board: Blackboard) -> bool:
+    return bool(board.deliberation and board.deliberation.delegated_decisions)
+
+
+def design_text(option: Option) -> list[str]:
+    return [option.title, option.approach, *option.features, option.limitations,
+            *option.implementation_path, option.validation_plan or ""]
+
+
+def evidence_for(board: Blackboard, option: Option, issue: Objection) -> set[str]:
+    refs = {issue.evidence_id} | set(issue.basis_ids)
+    refs.update(ref for item in option.assumptions if item.id == issue.assumption_id
+                for ref in item.evidence_ids)
+    refs.update(ref for row in issue.transitions if row.option_version == option.version
+                for ref in row.evidence_ids)
+    return refs & {item.id for item in board.evidence}
+
+
+def triage(board: Blackboard, option: Option, issue: Objection) -> None:
+    """Model severity is advisory. Corroboration must be tied to this version."""
+    if issue.blocking_level == "P0" and issue.option_version == option.version:
+        return
+    failed = {check.constraint_id for check in option.hard_constraint_results if check.result == "FAIL"}
+    refuted = {item.id for item in option.assumptions if item.critical and item.status == "refuted"}
+    linked_refs = set(issue.basis_ids) | {issue.assumption_id}
+    issue.blocking_level = (
+        "P0" if linked_refs & (failed | refuted)
+        else "P1" if issue.severity == "major"
+        else "P3" if issue.preference_only and issue.kind in {"value", "tradeoff"}
+        else "P2"
+    )
+    issue.decision_owner = "decision_owner" if issue.blocking_level == "P1" else "agent"
+    issue.requires_user_input = False
+
+
+def duplicate_issue(
+    board: Blackboard, issue, option: Option, *, ignore_new_basis: bool = False,
+) -> Objection | None:
+    def grams(value: str) -> set[str]:
+        text = normalized(value)
+        return {text[i:i + 3] for i in range(len(text) - 2)}
+
+    for prior in board.objections:
+        if (prior.option_id != option.id or prior.option_version != option.version
+                or prior.assumption_id != issue.assumption_id
+                or (not ignore_new_basis and (
+                    set(getattr(issue, "basis_ids", [])) - set(prior.basis_ids)
+                    or getattr(issue, "hard_block_quote", None) != prior.hard_block_quote
+                ))):
+            continue
+        if normalized(prior.reason) == normalized(issue.reason):
+            return prior
+        left, right = grams(prior.reason), grams(issue.reason)
+        if prior.kind == issue.kind and min(len(left), len(right)) >= 4 and (
+            len(left & right) / len(left | right) >= 0.72
+            or (normalized(prior.action) == normalized(issue.action)
+                and len(left & right) / min(len(left), len(right)) >= 0.5)
+        ):
+            return prior
+    return None
+
+
+def adjudicate(
+    board: Blackboard, option: Option, selection: Decision, roles=(), *, during_signoff: bool = False,
+) -> Decision | None:
+    from assignment1.trade_study import role_scores
+
+    issues = [item for item in board.objections if item.option_id == option.id
+              and item.option_version == option.version and item.blocking_level == "P1"
+              and item.decision_owner == "decision_owner" and item.kind != "factual"
+              and item.status not in SUCCESSFULLY_CLOSED]
+    roles = tuple(role for role in ROLES if role in roles)
+    if not issues and not roles:
+        return None
+    issue_ids = [item.id for item in issues]
+    role_field = "review_roles" if during_signoff else "score_roles"
+    if not issue_ids and roles:
+        for entry in current_decisions(board, option):
+            if set(roles) <= set(entry.value.get(role_field, [])):
+                return entry
+    evidence_ids = sorted(set().union(*(evidence_for(board, option, issue) for issue in issues)))
+    responses = {}
+    for event in board.deliberation.events:
+        if (event.option_id == option.id and event.option_version in {option.version, option.version - 1}
+                and event.relation == "responds_to"):
+            for ref in set(issue_ids).intersection(event.target_ids):
+                responses[ref] = event.id
+    risks = {item.id: item.reason for item in issues}
+    scores = role_scores(board, option)
+    relevant = set(roles) | {item.author for item in issues} | {
+        role for item in issues for role in item.contributors
+    }
+    reasons = {
+        role: scores[role].rationale for role in ROLES if role in relevant and role in scores
+    }
+    dissent = {role: board.signoffs[role].reason for role in roles} if during_signoff else {}
+    rationale = (
+        f"{selection.reason} 保留当前版本的功能和实现边界。"
+        "未纳入的设计建议进入后续验证，相关异议及不同立场保留在记录中。"
+    )[:2400]
+    decision = Decision(
+        id=f"DEC-{len(board.decisions) + 1:03}", kind="adjudicate",
+        reason=rationale, actor="orchestrator", answered_at=time.time(),
+        value={
+            "option_id": option.id, "option_version": option.version, "selection_id": selection.id,
+            "issue_ids": issue_ids, "review_roles": list(roles) if during_signoff else [],
+            "score_roles": [] if during_signoff else list(roles),
+            "disposition": "retain_selected_design", "evidence_ids": evidence_ids,
+            "responses": responses, "accepted_risks": {**risks, **dissent},
+            "rejected_alternatives": {item.id: item.action for item in issues},
+            "affected_roles": [role for role in ROLES if role in relevant],
+            "score_rationales": reasons, "guardrails": constraints(board),
+            "estimated_cost": option.estimated_cost,
+        },
+    )
+    board.decisions.append(decision)
+    for issue in issues:
+        move_objection(board, issue, option, "adjudicated", "program", rationale)
+        issue.decision_id = decision.id
+    record_event(
+        board, option, author="program", kind="ACCEPT", relation="resolves",
+        targets=[option_ref(option), decision.id, *issue_ids], content="采用当前候选的设计取舍。",
+        rationale=rationale, evidence_ids=evidence_ids,
+    )
+    return decision
+
+
+def current_decisions(board: Blackboard, option: Option) -> list[Decision]:
+    return [item for item in board.decisions if item.kind == "adjudicate"
+            and item.value.get("option_id") == option.id
+            and item.value.get("option_version") == option.version
+            and all(any(issue.id == ref and issue.status == "adjudicated"
+                        and issue.decision_id == item.id for issue in board.objections)
+                    for ref in item.value["issue_ids"])]
+
+
+def archive_reviews(board: Blackboard) -> None:
+    ledger = board.deliberation
+    if ledger and ledger.delegated_decisions and board.proposal:
+        snapshot = digest(board.proposal.model_dump())
+        if snapshot == board.review_snapshot_hash:
+            ledger.prior_signoffs = {role: item.model_copy(deep=True) for role, item in board.signoffs.items()
+                                     if role in ledger.review_bindings
+                                     and ledger.review_bindings[role].snapshot == snapshot}
+            ledger.review_source = {role: ledger.review_bindings[role] for role in ledger.prior_signoffs}
+        ledger.review_bindings.clear()
+    board.signoffs.clear()
+    board.review_snapshot_hash = None
+
+
+def review_sections(board: Blackboard, role) -> dict[str, str]:
+    excluded = {"背景与问题", "决策依据", "未决问题与分歧", "讨论中的取舍", "关键设计取舍",
+                "已接受风险与保留意见"}
+    if role in {"tech", "user"} and not constraints(board):
+        excluded.add("里程碑")
+    return {key: value for key, value in board.proposal.sections.items() if key not in excluded}
+
+
+def review_dependencies(board: Blackboard, option: Option, role) -> str:
+    issues = [o.model_dump(exclude={"transitions"}) for o in board.objections if o.option_id == option.id]
+    evidence_ids = {ref for a in option.assumptions for ref in a.evidence_ids}
+    evidence_ids.update(ref for check in option.hard_constraint_results for ref in check.evidence_ids)
+    for issue in board.objections:
+        if issue.option_id == option.id:
+            evidence_ids.update(evidence_for(board, option, issue))
+    return digest({
+        "generation": board.deliberation.generation,
+        "problem": board.deliberation.problem.model_dump() if board.deliberation.problem else None,
+        "frame": board.frame.model_dump() if board.frame else None,
+        "candidate": option.model_dump(exclude={
+            "status", "claim_ids", "parent_option_ids", "parent_versions", "change_reason",
+        }),
+        "document": review_sections(board, role), "issues": issues,
+        "evidence": [e.model_dump() for e in board.evidence if e.id in evidence_ids],
+        "decisions": [entry.model_dump() for entry in current_decisions(board, option)
+                      if entry.value["issue_ids"] and entry.value["selection_id"]],
+    })
+
+
+class HardFinding(Record):
+    issue_id: str
+    verdict: Literal["confirmed", "refuted", "uncertain"]
+    rationale: Text
+
+
+class HardReview(Record):
+    findings: list[HardFinding] = Field(min_length=1, max_length=16)
+
+
+def review_hard_claims(board: Blackboard, option: Option, model) -> None:
+    issues = [item for item in board.objections if item.option_id == option.id
+              and item.option_version == option.version and item.hard_block_quote
+              and item.status not in SUCCESSFULLY_CLOSED and item.blocking_level != "P0"]
+    groups = {role: [] for role in ROLES}
+    for issue in issues:
+        reporters = {issue.author, *issue.contributors}
+        reviewer = next((role for role in ("devil", "tech", "user", "pm") if role not in reporters), None)
+        if reviewer:
+            groups[reviewer].append(issue)
+    for reviewer, batch in groups.items():
+        for offset in range(0, len(batch), 12):
+            group = batch[offset:offset + 12]
+            by_id = {item.id: item for item in group}
+
+            def validate(reply: HardReview) -> None:
+                ids = [item.issue_id for item in reply.findings]
+                if len(ids) != len(by_id) or set(ids) != by_id.keys():
+                    raise ValueError("硬性缺陷复核须逐条引用本批异议。")
+
+            relevant = set().union(*(evidence_for(board, option, issue) for issue in group))
+            goals = core_goals(board)
+            grounding_refs = constraints(board).keys() | relevant | {item.id for item in goals}
+            answer = model.run(
+                "hard_block_review", reviewer,
+                {"option": option.model_dump(), "constraints": constraints(board),
+                 "goals": [item.model_dump() for item in goals],
+                 "issues": [item.model_dump(exclude={"transitions"}) for item in group],
+                 "evidence": [e.model_dump() for e in board.evidence if e.id in relevant]},
+                HardReview, validate,
+            )
+            for finding in answer.findings:
+                issue = by_id[finding.issue_id]
+                grounded = (
+                    len(issue.hard_block_quote) >= 4
+                    and any(issue.hard_block_quote in value for value in design_text(option))
+                ) or bool(set(issue.basis_ids) & grounding_refs)
+                if finding.verdict == "confirmed" and grounded:
+                    issue.blocking_level = "P0"
+                    issue.decision_owner = "agent"
+                elif finding.verdict == "refuted" and grounded:
+                    # Keep the independent finding in the ledger and treat the concern as a design tradeoff.
+                    issue.hard_block_quote = None
+                    issue.blocking_level = "P1"
+                    issue.decision_owner = "decision_owner"
+                record_event(
+                    board, option, author=reviewer, kind="ACCEPT" if finding.verdict == "refuted" else "CHALLENGE",
+                    relation="resolves" if finding.verdict == "refuted" else "attacks",
+                    targets=[issue.id, option_ref(option)], content=finding.verdict, rationale=finding.rationale,
+                )

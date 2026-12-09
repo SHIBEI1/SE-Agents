@@ -4,6 +4,7 @@ from typing import Literal
 
 from pydantic import Field
 
+from assignment1 import decision_policy
 from assignment1.chat import UNDECIDED
 from assignment1.exploration import validate_option
 from assignment1.options import core
@@ -113,9 +114,8 @@ def archive_problem(board: Blackboard, impact: FeedbackImpact) -> None:
 
 
 def invalidate_proposal(board: Blackboard) -> None:
+    decision_policy.archive_reviews(board)
     board.proposal = None
-    board.signoffs.clear()
-    board.review_snapshot_hash = None
     board.proposal_review_issues.clear()
     ledger = board.deliberation
     ledger.trace = ledger.convergence = None
@@ -163,7 +163,6 @@ def update_wording(board: Blackboard, model: ModelRunner, decision: Decision) ->
         {"sections": editable, "feedback": decision.value["feedback"], "revision": proposal.revision},
         DocumentUpdate, check,
     )
+    decision_policy.archive_reviews(board)
     proposal.revision += 1
     proposal.sections.update(result.sections)
-    board.signoffs.clear()
-    board.review_snapshot_hash = None

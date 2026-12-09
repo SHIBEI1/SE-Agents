@@ -98,14 +98,35 @@ class Store:
                 db.execute("UPDATE runs SET name=? WHERE id=?", (name, row["id"]))
             db.execute("CREATE UNIQUE INDEX IF NOT EXISTS runs_name ON runs(name)")
 
-    @contextmanager
-    def connect(self, *, write: bool = False):
+    def _open(self) -> sqlite3.Connection:
         db = sqlite3.connect(self.path, timeout=15)
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA foreign_keys=ON")
+        db.execute("PRAGMA busy_timeout=15000")
+        return db
+
+    @staticmethod
+    def _transient(exc: sqlite3.OperationalError) -> bool:
+        message = str(exc).lower()
+        return "locked" in message or "readonly" in message
+
+    @contextmanager
+    def connect(self, *, write: bool = False):
+        db = self._open()
         try:
             if write:
-                db.execute("BEGIN IMMEDIATE")
+                # WAL 模式下 Windows 并发写偶发 “readonly database / database is locked”：
+                # 这是 -shm 映射被并发重建时的瞬时状态；重建连接并退避重试即可恢复。
+                for attempt in range(10):
+                    try:
+                        db.execute("BEGIN IMMEDIATE")
+                        break
+                    except sqlite3.OperationalError as exc:
+                        if not self._transient(exc) or attempt == 9:
+                            raise
+                        db.close()
+                        time.sleep(min(0.05 * 2 ** attempt, 1.0))
+                        db = self._open()
             yield db
             db.commit()
         except BaseException:
@@ -419,6 +440,31 @@ class Store:
                     "剩余 Token 预算不足以启动下一次请求。", DeliberationPause(kind="tokens"),
                 )
             task_name = task.partition(":")[0]
+            phase = TASK_PHASE.get(task_name)
+            if config.decision_policy and phase in {"problem", "exploration", "negotiation", "trade_study"}:
+                final_tasks = ("score", "signoff", "revise", "hard_block_review")
+                if task_name == "score":
+                    signed = self._usage(db, run_id, ("signoff",))
+                    protected = max(0, config.validation_reserve_calls - signed["n"])
+                    if usage["n"] + 1 + protected > config.max_calls:
+                        raise BudgetLimit("剩余调用额度留给必要签署。", DeliberationPause(kind="calls"))
+                    protected_tokens = max(
+                        0, int(config.max_tokens * config.validation_reserve_fraction) - signed["tokens"],
+                    )
+                    if usage["tokens"] + estimate + protected_tokens > config.max_tokens:
+                        raise BudgetLimit("剩余 Token 额度留给必要签署。", DeliberationPause(kind="tokens"))
+                elif task_name not in final_tasks:
+                    used = self._usage(db, run_id, final_tasks)
+                    # Preserve first-pass scoring and final validation while discussion is running.
+                    required_calls = config.validation_reserve_calls + (4 if task_name != "score_feedback" else 0)
+                    protected_calls = max(0, required_calls - used["n"])
+                    protected_tokens = max(
+                        0, int(config.max_tokens * config.validation_reserve_fraction) - used["tokens"],
+                    )
+                    if usage["n"] + 1 + protected_calls > config.max_calls:
+                        raise BudgetLimit("剩余调用额度留给候选评分与签署。", DeliberationPause(kind="calls"))
+                    if usage["tokens"] + estimate + protected_tokens > config.max_tokens:
+                        raise BudgetLimit("剩余 Token 额度留给候选评分与签署。", DeliberationPause(kind="tokens"))
             phases = [TASK_PHASE[task_name]] if task_name in TASK_PHASE else []
             if task_name in PHASE_TASKS["recommendation"]:
                 phases.append("recommendation")

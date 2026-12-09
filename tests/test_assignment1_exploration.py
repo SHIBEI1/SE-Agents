@@ -124,7 +124,51 @@ def test_duplicate_relation_requires_matching_all_features(tmp_path):
         semantic.validate_review(options, [("OPT-001", "OPT-003")], relation)
 
 
-def test_uncovered_goal_uses_one_targeted_supplement(tmp_path, monkeypatch):
+@pytest.mark.parametrize("covers_user", [True, False], ids=["restore-checkpoint", "keep-stop"])
+def test_recheck_saved_goal_coverage_respects_requirement_authority(tmp_path, monkeypatch, covers_user):
+    def provider(stage, role, payload):
+        reply = mock_reply(stage, role, payload)
+        if stage == "problem_definition":
+            reply["observations"].append({
+                "category": "goals", "text": "可考虑兼顾运营人员的内容维护。",
+                "origin": "inference", "source_ids": ["VIEW-pm"],
+            })
+        if stage == "diverge":
+            optional = {goal["id"] for goal in payload["problem"]["goals"] if goal["origin"] == "inference"}
+            excluded = optional if covers_user else {goal["id"] for goal in payload["problem"]["goals"]}
+            for option in reply["options"]:
+                option["addressed_problem_ids"] = [ref for ref in option["addressed_problem_ids"] if ref not in excluded]
+        return reply
+
+    monkeypatch.setattr("integration.models.mock_reply", provider)
+    service = Service(tmp_path)
+    with monkeypatch.context() as previous_version:
+        previous_version.setattr(exploration, "core_goals", lambda board: board.deliberation.problem.goals)
+        run_id, stopped = start(service, max_supplement_rounds=0)
+    old = service.store.board(run_id)
+    assert stopped["stage"] == "divergence_gate"
+    assert old.deliberation.convergence.status == "STAGNATED"
+    assert service.can_recheck_coverage(stopped, old) is covers_user
+    if not covers_user:
+        with pytest.raises(ValueError, match="已结束"):
+            service.execute(run_id)
+        return
+
+    before = len(service.store.call_log(run_id))
+    resumed = service.execute(run_id)
+    assert resumed["status"] == "waiting_input"
+    assert service.request(run_id)["kind"] == "proposal_confirm"
+    board = service.store.board(run_id)
+    assert not board.stop_reason and not board.deliberation.divergence_quality.missing_problem_ids
+    inferred = next(item for item in board.deliberation.problem.goals if item.origin == "inference")
+    assert inferred.text in board.proposal.sections["自主推断的需求"]
+    calls = service.store.call_log(run_id)[before:]
+    assert calls and not any(call["task"].startswith(("diverge:", "synthesize:", "supplement_divergence:"))
+                             for call in calls)
+
+
+@pytest.mark.parametrize("extra", [{}, {"round": 99}], ids=["schema", "echoed-round"])
+def test_uncovered_goal_uses_one_targeted_supplement(tmp_path, monkeypatch, extra):
     requests = []
 
     def provider(stage, role, payload):
@@ -144,7 +188,7 @@ def test_uncovered_goal_uses_one_targeted_supplement(tmp_path, monkeypatch):
             return {"fusions": [{
                 "kind": "new", "parent_option_ids": [], "option": option,
                 "reason": "覆盖减少寻找空座时间的核心目标，并保留人工维护边界。",
-            }]}
+            }], **extra}
         return fallback
 
     monkeypatch.setattr("integration.models.mock_reply", provider)
@@ -152,6 +196,7 @@ def test_uncovered_goal_uses_one_targeted_supplement(tmp_path, monkeypatch):
     run_id, row = start(service, min_distinct_options=2, max_supplement_rounds=1)
     assert row["status"] == "waiting_input"
     ledger = service.store.board(run_id).deliberation
+    assert ledger.supplement_round == 1
     assert not ledger.divergence_quality.missing_problem_ids
     assert ledger.divergence_quality.new_contributions == 1
     assert [role for stage, role in requests if stage == "supplement_divergence"] == ["user"]
@@ -235,3 +280,44 @@ def test_pareto_and_reassessment_use_real_evidence_and_leave_unknown_scores(tmp_
     }])
     with pytest.raises(ValueError, match="需要当前设计细节"):
         trade_study.validate_reassessment(board, "tech", [current], unaudited)
+
+
+def test_autonomous_intake_reaches_plan_without_front_questions(tmp_path):
+    """自主需求入口：一句话即可跑通，首次人工请求是末端方案确认，而非前置范围澄清。"""
+    service = Service(tmp_path)
+    run_id = service.create(
+        "工具", RunConfig(workflow_mode="full", decision_policy=False, autonomous_intake=True), None,
+    )
+    row = service.execute(run_id)
+    assert row["status"] == "waiting_input"
+    request = service.request(run_id)
+    assert request["kind"] == "proposal_confirm"
+    board = service.store.board(run_id)
+    ledger = board.deliberation
+    assert not ledger.deferred_confirmations or all(
+        item["kind"] in {"scope", "risk"} for item in ledger.deferred_confirmations
+    )
+    defaulted = [item for item in ledger.deferred_confirmations if item["kind"] == "scope"]
+    assert len(defaulted) == 1
+    assert defaulted[0]["default"]
+    decision = next(
+        item for item in board.decisions
+        if item.id == defaulted[0]["decision_id"]
+    )
+    assert decision.value["accepted_default"] is True
+    assert decision.value["autonomous"] is True
+    assert decision.actor == "orchestrator"
+    assert any(
+        goal.quote == defaulted[0]["default"] and decision.id in goal.source_ids
+        for goal in ledger.problem.goals
+    )
+    assert not ledger.problem_question
+    payload = request["payload"]
+    assert payload["deferred_confirmations"] == ledger.deferred_confirmations
+
+
+def test_autonomous_intake_is_opt_in_so_legacy_clarification_still_applies(tmp_path):
+    service = Service(tmp_path)
+    run_id, pending = start(service, "工具", None)
+    assert pending["status"] == "waiting_input"
+    assert service.request(run_id)["kind"] == "design_clarify"

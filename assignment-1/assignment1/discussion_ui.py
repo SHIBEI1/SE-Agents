@@ -156,6 +156,8 @@ def arguments_view(board: Blackboard, key: str) -> None:
     for issue in [item for item in board.objections if item.severity == "major"]:
         with st.expander(f"{issue.id} · {issue.option_id}@v{issue.option_version} · {ISSUE_STATUS[issue.status]}"):
             st.caption(f"{ACTORS[issue.author]} · {ISSUE_KIND[issue.kind]}")
+            if issue.blocking_level:
+                st.caption(f"{issue.blocking_level} · 归属 {issue.decision_owner} · 可复查当前版本")
             st.write(issue.reason)
             st.write(issue.action)
             table([

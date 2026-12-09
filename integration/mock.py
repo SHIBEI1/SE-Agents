@@ -92,6 +92,9 @@ def mock_problem(task: str, role: str, payload: dict) -> dict:
         problem_observation("statement", idea[:2400], origin="user"),
         *[view["observations"][0] for view in payload["role_views"].values()],
     ]
+    if "大学生" in idea:
+        observation = problem_observation("stakeholders", "大学生", origin="user")
+        observations.append(observation)
     if not ambiguous:
         observations.append(problem_observation(
             "goals", sources[goal_ref][:2400], ref=goal_ref, origin="user",
@@ -124,8 +127,13 @@ def mock_semantic(payload: dict) -> dict:
 
 
 def mock_reply(task: str, role: str, payload: dict) -> dict:
-    if task == "benchmark_direct_spec" or (
-        payload.get("对照实验") and task in {"requirements_spec", "engineering_design"}
+    # 正常完整流程（无对照实验标志）走到任务一末端也会调用 requirements_spec。
+    # 之前只有 benchmark 设置「对照实验」时才有兜底，导致无 key 演示在「确定方案 → 生成设计规格」
+    # 这一步直接抛 Unknown mock task 而失败。这里对 requirements_spec 无条件复用同一套固定规格，
+    # engineering_design（任务二）仍保持仅在对照实验下提供，避免改变任务二的既有语义。
+    if (
+        task in {"benchmark_direct_spec", "requirements_spec"}
+        or (payload.get("对照实验") and task == "engineering_design")
     ):
         return spec_reply(task, payload)
     if task == "feedback_impact":
@@ -309,6 +317,11 @@ def mock_reply(task: str, role: str, payload: dict) -> dict:
                 }
             )
         return {"assessments": assessments}
+
+    if task == "hard_block_review":
+        return {"findings": [{"issue_id": item["id"], "verdict": "uncertain",
+                              "rationale": "模拟模型无法独立核查此项报告。"}
+                             for item in payload["issues"]]}
 
     if task == "signoff":
         blocking = payload["blocking_ids"]

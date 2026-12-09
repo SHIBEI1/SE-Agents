@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+from assignment1 import decision_policy
 from assignment1.argumentation import SUCCESSFULLY_CLOSED, option_ref, record_event
+from assignment1.exploration import core_goals
 from assignment1.options import next_id, option_id
 from integration.schemas import (
     DIMENSIONS,
@@ -169,6 +171,12 @@ def record_objections(
                 )
         for issue in critiques[role].objections:
             option = versions[issue.option_id]
+            if decision_policy.enabled(board):
+                duplicate = decision_policy.duplicate_issue(board, issue, option)
+                if duplicate:
+                    if role != duplicate.author and role not in duplicate.contributors:
+                        duplicate.contributors.append(role)
+                    continue
             if any(
                 item.option_id == option.id and item.option_version == option.version
                 and item.author == role and item.kind == issue.kind and item.reason == issue.reason
@@ -226,7 +234,18 @@ def record_objections(
 
 def condition_status(board: Blackboard, option_id: str) -> dict[str, bool]:
     option = next(item for item in board.options if item.id == option_id)
-    result = {item.id: item.status == "supported" for item in option.assumptions}
+    supported = {item.id for item in board.evidence if item.judgment == "supported"}
+    result = {
+        item.id: item.status == "supported" and (
+            not decision_policy.enabled(board) or bool(set(item.evidence_ids) & supported)
+        ) for item in option.assumptions
+    }
+    if decision_policy.enabled(board):
+        result.update({
+            ref: any(check.constraint_id == ref and check.result == "PASS"
+                     for check in option.hard_constraint_results)
+            for ref in decision_policy.constraints(board)
+        })
     result.update(
         {
             item.id: (
@@ -291,7 +310,11 @@ def rankings(board: Blackboard, weights: dict[str, float]) -> list[dict]:
     results = []
     for option in shortlisted(board):
         assessments = option_assessments(board, option.id)
-        complete = len(assessments) == len(ROLES) and all(
+        complete = all(
+            role in board.scores and sum(entry.option_id == option.id and entry.option_version == option.version
+                                         for entry in board.scores[role].assessments) == 1
+            for role in ROLES
+        ) and all(
             None not in item.scores.model_dump().values() for item in assessments
         )
         values = []
@@ -331,6 +354,14 @@ def sensitivity(board: Blackboard, weights: dict[str, float]) -> bool | None:
 
 def blocking_ids(board: Blackboard, option_id: str) -> list[str]:
     option = next(item for item in board.options if item.id == option_id)
+    if decision_policy.enabled(board):
+        status = condition_status(board, option_id)
+        return [
+            *[item.id for item in option.assumptions if item.critical and not status[item.id]],
+            *[issue.id for issue in board.objections if issue.option_id == option_id
+              and (issue.blocking_level == "P0" or (issue.kind == "factual" and issue.severity == "major"))
+              and (issue.status not in SUCCESSFULLY_CLOSED or issue.option_version != option.version)],
+        ]
     return [
         item.id for item in option.assumptions if item.critical and item.status != "supported"
     ] + [
@@ -392,10 +423,34 @@ def compose(board: Blackboard, option_id: str, weights: dict[str, float]) -> Pro
 def validate_signoff(board: Blackboard, reply: Signoff) -> None:
     status = condition_status(board, board.proposal.option_id)
     if not valid_conditions(reply.condition_ids, status, reply.verdict == "conditional"):
-        raise ValueError("签署条件必须引用当前方案的假设或异议。")
+        raise ValueError("签署条件必须引用当前方案的约束、假设或异议。")
+    if reply.verdict == "block":
+        option = next(item for item in board.options if item.id == board.proposal.option_id)
+        relevant = set(status) | {
+            ref for item in option.assumptions for ref in item.evidence_ids
+        } | {ref for item in option.hard_constraint_results for ref in item.evidence_ids} | {
+            item.evidence_id for item in board.objections if item.option_id == option.id and item.evidence_id
+        }
+        if board.deliberation and board.deliberation.problem:
+            relevant.update(item.id for item in core_goals(board))
+        quote = reply.design_quote
+        has_quote = quote and len(quote) >= 4 and any(quote in text for text in decision_policy.design_text(option))
+        if (not reply.repair or (quote and not has_quote) or set(reply.basis_ids) - relevant
+                or not (reply.basis_ids or has_quote)):
+            raise ValueError("硬性拒签须引用当前方案的约束、事实或设计原文，并给出最小修复。")
 
 
 def signoffs_pass(board: Blackboard) -> bool:
+    if not board.proposal:
+        return False
+    if decision_policy.enabled(board):
+        from assignment1.convergence import signoff_blockers
+
+        option = next(item for item in board.options if item.id == board.proposal.option_id)
+        status = condition_status(board, option.id)
+        return not signoff_blockers(board, option) and all(
+            all(status.get(ref, False) for ref in item.condition_ids) for item in board.signoffs.values()
+        )
     status = condition_status(board, board.proposal.option_id)
     return set(board.signoffs) == set(ROLES) and all(
         item.verdict in {"approve", "conditional"}

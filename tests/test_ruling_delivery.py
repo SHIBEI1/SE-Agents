@@ -58,7 +58,7 @@ def test_major_ruling_and_confirmed_requirement_id_follow_formal_path(tmp_path, 
 
     monkeypatch.setattr("integration.models.mock_reply", provider)
     service = Service(tmp_path)
-    run, row = start(service)
+    run, row = start(service, decision_policy=False)
     assert row["status"] == "waiting_input"
     request = service.request(run)
     assert request["kind"] == "resolve"
