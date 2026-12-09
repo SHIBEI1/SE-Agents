@@ -24,7 +24,6 @@
 .workflow-legend { display: flex; gap: .7rem; flex-wrap: wrap; color: var(--flow-muted); }
 .workflow-legend span::before { content: ""; display: inline-block; width: 1em; margin-right: .3em;
     vertical-align: middle; border-top: 2px solid #3d8a6a; }
-.workflow-legend .possible::before { border-top: 2px dashed #89949b; }
 .workflow-legend .dependency::before { border-top: 2px dotted #4b79a0; }
 .workflow-legend .rework::before { border-top-color: #a16423; }
 .workflow-toolbar output { min-width: 3.4em; text-align: center; font-variant-numeric: tabular-nums; }
@@ -74,11 +73,9 @@
     box-shadow: 0 2px 6px color-mix(in srgb, currentColor 9%, transparent);
 }
 .workflow-canvas .workflow-node { border-left: 3px solid var(--node-accent, var(--flow-border)); }
-.workflow-node[data-state="pending"] { border-style: dashed; }
 .workflow-edges { position: absolute; inset: 0; pointer-events: none; }
 .workflow-edges path { fill: none; stroke: var(--edge-color); stroke-width: 2; stroke-linejoin: round; }
 .workflow-edges .taken { --edge-color: #3d8a6a; }
-.workflow-edges .possible { --edge-color: #89949b; stroke-dasharray: 6 4; }
 .workflow-edges .dependency { --edge-color: #4b79a0; stroke-dasharray: 2 4; }
 .workflow-edges .rework { --edge-color: #a16423; }
 .workflow-edges text { fill: var(--edge-color); font-size: 11px; paint-order: stroke;
@@ -101,15 +98,31 @@
 .workflow-node:is([data-state="waiting"], [data-state="warning"]) { --node-accent: #b17c2b; }
 .workflow-node[data-state="failed"] { --node-accent: #bd5354; }
 .workflow-inspector {
-    padding: .65rem .8rem;
-    max-height: 10rem;
+    padding: .8rem 1rem 1rem;
+    max-height: min(42%, 19rem);
     overflow: auto;
+    overscroll-behavior: contain;
     font-size: .81rem;
     background: var(--flow-surface);
     border-top: 1px solid var(--flow-border);
     flex: 0 1 auto;
 }
-.workflow-inspector p { margin: .35rem 0 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.workflow-inspector header { display: flex; align-items: flex-start; justify-content: space-between; gap: .65rem; }
+.workflow-inspector header small { display: block; color: var(--flow-muted); margin-bottom: .12rem; }
+.workflow-inspector h3 { padding: 0; margin: 0; font: 650 1rem/1.4 system-ui, sans-serif; overflow-wrap: anywhere; }
+.workflow-inspector h4 { padding: 0; margin: .65rem 0 .24rem; font: 650 .83rem/1.4 system-ui, sans-serif; }
+.workflow-inspector header button { flex-shrink: 0; line-height: 1; font-size: 1rem; padding: .4rem .5rem; }
+.workflow-inspector dl { display: flex; flex-wrap: wrap; gap: .5rem; margin: .65rem 0 .3rem; }
+.workflow-inspector dl > div { border: 1px solid var(--flow-border); border-radius: .42rem; padding: .3rem .55rem; }
+.workflow-inspector dt { color: var(--flow-muted); font-size: .74rem; }
+.workflow-inspector dd { margin: 0; font-variant-numeric: tabular-nums; }
+.workflow-inspector dd[data-state="running"] { color: #397fa6; }
+.workflow-inspector dd[data-state="completed"] { color: #3d8a6a; }
+.workflow-inspector dd[data-state="failed"] { color: #bd5354; }
+.workflow-inspector p { margin: .2rem 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.workflow-inspector ul { list-style: none; padding: 0; margin: 0; }
+.workflow-inspector li { border-top: 1px solid var(--flow-border); padding: .28rem 0; overflow-wrap: anywhere; }
+.workflow-inspector li span { color: var(--flow-muted); margin-left: .45rem; }
 .workflow-inspector[hidden] { display: none; }
 </style>
 <section class="workflow-canvas" aria-label="项目工作流画布">
@@ -120,7 +133,7 @@
         <button type="button" data-action="fit">适应视图</button>
         <button type="button" data-action="start">回到起点</button>
         <div class="workflow-legend">
-            <span>本次路线</span><span class="possible">条件／待执行</span>
+            <span>本次路线</span>
             <span class="dependency">文件依赖（逐个生成）</span><span class="rework">本次返工</span>
         </div>
     </div>
@@ -128,7 +141,7 @@
          aria-label="拖动移动画布，滚轮缩放，方向键移动">
         <div class="workflow-world"></div>
     </div>
-    <div class="workflow-inspector" hidden></div>
+    <section class="workflow-inspector" aria-label="节点详情" hidden></section>
 </section>
 <script>
 (() => {
@@ -141,7 +154,7 @@
     const panel = canvas.closest("main");
     const body = canvas.closest(".st-key-build-panel-body");
     const labels = {
-        completed: "已完成", visited: "已进入", pending: "待执行", running: "运行中",
+        completed: "已完成", visited: "已进入", running: "运行中",
         waiting: "等待你确认", warning: "待复核", failed: "失败", stopped: "已中断", skipped: "未运行"
     };
 
@@ -187,26 +200,113 @@
         paint();
     }
 
+    function elapsed(step) {
+        return step.running_since == null
+            ? step.duration : Math.max(0, Date.now() / 1000 - step.running_since);
+    }
+
+    function durationLabel(seconds) {
+        if (seconds == null) return "—";
+        if (seconds < 60) return seconds.toFixed(1) + " 秒";
+        const whole = Math.floor(seconds);
+        const hours = Math.floor(whole / 3600);
+        return (hours ? hours + " 小时 " : "") + Math.floor(whole / 60) % 60 + " 分 " + whole % 60 + " 秒";
+    }
+
+    const timeFormat = new Intl.DateTimeFormat("zh-CN", {hour: "2-digit", minute: "2-digit", second: "2-digit"});
+    const timeLabel = value => value == null ? "—" : timeFormat.format(new Date(value * 1000));
+
     function describe(step) {
         const parts = [labels[step.state]];
-        if (step.duration != null) parts.push(step.duration.toFixed(1) + " 秒");
-        if (step.time != null) parts.push(new Date(step.time * 1000).toLocaleTimeString("zh-CN"));
+        const duration = elapsed(step);
+        if (duration != null) parts.push(durationLabel(duration));
+        if (step.time != null) parts.push(timeLabel(step.time));
         return parts.join(" · ");
+    }
+
+    function element(tag, value) {
+        const node = document.createElement(tag);
+        node.textContent = value;
+        return node;
     }
 
     function showSelection() {
         const selected = buttons.get(camera.selected);
         inspector.hidden = !selected;
-        canvas.querySelectorAll(".workflow-node").forEach(button => {
+        buttons.forEach(button => {
             button.setAttribute("aria-pressed", String(button === selected));
         });
         if (!selected) return;
         const step = nodeData.get(camera.selected);
-        const title = document.createElement("strong");
-        const detail = document.createElement("p");
-        title.textContent = step.title;
-        detail.textContent = describe(step) + (step.detail ? "\n" + step.detail : "");
-        inspector.replaceChildren(title, detail);
+        const keepScroll = inspector.dataset.node === step.id;
+        const scroll = keepScroll ? inspector.scrollTop : 0;
+        inspector.dataset.node = step.id;
+        const header = document.createElement("header");
+        const title = document.createElement("div");
+        title.append(element("small", step.group), element("h3", step.title));
+        const close = element("button", "×");
+        close.type = "button";
+        close.dataset.action = "clear";
+        close.setAttribute("aria-label", "关闭节点详情");
+        header.append(title, close);
+        const facts = document.createElement("dl");
+        for (const [label, value] of [
+            ["状态", labels[step.state]], ["开始时间", timeLabel(step.time)],
+            ["耗时", durationLabel(elapsed(step))]
+        ]) {
+            const fact = document.createElement("div");
+            const valueNode = element("dd", value);
+            if (label === "状态") valueNode.dataset.state = step.state;
+            if (label === "耗时") valueNode.dataset.duration = "";
+            fact.append(element("dt", label), valueNode);
+            facts.append(fact);
+        }
+        inspector.replaceChildren(header, facts);
+        if (step.purpose) inspector.append(element("h4", "文件用途"), element("p", step.purpose));
+        if (step.detail) inspector.append(element("h4", "工作记录"), element("p", step.detail));
+        if (step.dialogue?.length) {
+            const list = document.createElement("ul");
+            for (const entry of step.dialogue) {
+                const row = document.createElement("li");
+                row.append(element("strong", entry.kind === "user" ? "用户回复" : "智能体提问"),
+                           element("p", entry.content));
+                list.append(row);
+            }
+            inspector.append(element("h4", "需求沟通"), list);
+        }
+        if (step.calls?.length) {
+            const list = document.createElement("ul");
+            for (const call of step.calls) {
+                const row = document.createElement("li");
+                const description = [call.state, call.duration == null ? null : durationLabel(call.duration)]
+                    .filter(Boolean).join(" · ");
+                row.append(element("strong", call.role), element("span", description));
+                if (call.detail) row.append(element("p", call.detail));
+                list.append(row);
+            }
+            inspector.append(element("h4", "模型请求"), list);
+        }
+        const dependencies = graph.edges
+            .filter(edge => edge.kind === "dependency" && edge.target === step.id)
+            .map(edge => nodeData.get(edge.source).title);
+        if (dependencies.length) {
+            inspector.append(element("h4", "文件依赖"), element("p", dependencies.join("、")));
+        }
+        inspector.scrollTop = scroll;
+    }
+
+    function updateClocks() {
+        for (const step of steps) {
+            if (step.running_since == null) continue;
+            const status = buttons.get(step.id).lastElementChild;
+            const description = describe(step);
+            if (status.textContent !== description) status.textContent = description;
+            if (camera.selected === step.id && !inspector.hidden) {
+                const duration = inspector.querySelector("[data-duration]");
+                const value = durationLabel(elapsed(step));
+                if (duration && duration.textContent !== value) duration.textContent = value;
+            }
+        }
     }
 
     const cardWidth = 180;
@@ -395,6 +495,8 @@
     updates.observe(panel, {
         childList: true, subtree: true, attributes: true, attributeFilter: ["data-workflow-snapshot"],
     });
+    const clock = setInterval(updateClocks, 250);
+    listeners.signal.addEventListener("abort", () => clearInterval(clock), {once: true});
     updateGraph();
 
     canvas.addEventListener("click", event => {
@@ -408,12 +510,25 @@
             zoom(action === "in" ? 1.2 : 1 / 1.2, viewport.clientWidth / 2, viewport.clientHeight / 2);
         }
         const selected = event.target.closest(".workflow-node")?.dataset.node;
-        if (selected !== undefined) {
+        if (viewport.contains(event.target)) {
             if (event.detail && panel.workflowDrag?.camera === camera && panel.workflowDrag.moved) {
                 return;
             }
-            camera.selected = camera.selected === selected ? null : selected;
-            showSelection();
+            selectNode(camera.selected === selected ? null : selected ?? null);
+        }
+        if (action === "clear") selectNode(null);
+    }, options);
+
+    function selectNode(id) {
+        if (camera.selected === id) return;
+        camera.selected = id;
+        showSelection();
+    }
+
+    canvas.addEventListener("keydown", event => {
+        if (camera && event.key === "Escape" && camera.selected != null) {
+            selectNode(null);
+            viewport.focus({preventScroll: true});
         }
     }, options);
 

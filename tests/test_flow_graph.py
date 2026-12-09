@@ -17,7 +17,9 @@ def test_flow_graph_links_report_to_its_build_and_preserves_failure(tmp_path):
     store.finish(source, "waiting_input")
     graph = workflow_graph(store, store.run(source), board, config)
     assert graph["groups"][0]["nodes"][2]["state"] == "waiting"
-    assert graph["groups"][0]["nodes"][-1]["state"] == "pending"
+    assert [item["title"] for item in graph["groups"][0]["nodes"]] == [
+        "提交软件想法", "规划技术设计", "澄清关键问题",
+    ]
 
     store.begin(source)
     for stage in ("technical_report", "report_scope", "report_review", "technical_report"):
@@ -51,8 +53,7 @@ def test_flow_graph_links_report_to_its_build_and_preserves_failure(tmp_path):
     assert [item["state"] for item in construction["nodes"] if item["title"] == "app.py"] == [
         "failed"
     ]
-    assert any(item["phase"] == "project_verify" and item["state"] == "pending"
-               for item in construction["nodes"] if "phase" in item)
+    assert all(item.get("phase") != "project_verify" for item in construction["nodes"])
 
     store.delete(source)
     orphan = workflow_graph(store, store.run(build), build_board, config)
@@ -106,8 +107,15 @@ def test_build_edges_distinguish_serial_files_dependencies_and_rework(tmp_path):
         ],
     }))
     store.set_stage(run, "project_file")
+    store.activity(run, "开始生成", kind="file", state="running", subject="db.py")
+    partial = workflow_graph(store, store.run(run), board, config)
+    files = [step for step in partial["groups"][1]["nodes"] if "file" in step]
+    assert [step["file"] for step in files] == ["db.py"]
+    assert files[0]["running_since"] == files[0]["time"]
+    assert files[0]["purpose"] == "数据库"
+    assert not named_edges(partial, "dependency")
     for file in ("db.py", "README.md", "app.py"):
-        store.activity(run, "生成完成", kind="file", state="completed", subject=file)
+        store.activity(run, "生成完成", elapsed=1, kind="file", state="completed", subject=file)
     store.set_stage(run, "project_review")
     store.set_stage(run, "project_verify")
     store.activity(run, "验收未通过", kind="acceptance", state="failed", subject="首次验收")
@@ -118,11 +126,13 @@ def test_build_edges_distinguish_serial_files_dependencies_and_rework(tmp_path):
     store.activity(run, "验收通过", kind="acceptance", state="passed", subject="修复后复验")
     store.set_stage(run, "project_build")
     graph = workflow_graph(store, store.run(run), board, config)
+    db = next(step for step in graph["groups"][1]["nodes"] if step.get("file") == "db.py")
+    assert db["id"] == files[0]["id"]
+    assert db["duration"] == 1 and "running_since" not in db
     assert named_edges(graph, "dependency") == {("db.py", "app.py", None)}
     assert {("db.py", "README.md", None), ("README.md", "app.py", None),
             ("首次验收", "定位运行失败并规划修复", "验收失败")} <= named_edges(graph, "taken")
-    assert ("确认实现方向", "停止构建", "用户选择停止") in named_edges(graph, "possible")
-    assert ("修订文件并复审", "运行项目验收", None) in named_edges(graph, "possible")
+    assert not named_edges(graph, "possible")
 
 
 def test_report_summary_is_hidden_until_the_real_aggregation_stage(tmp_path):
@@ -130,6 +140,8 @@ def test_report_summary_is_hidden_until_the_real_aggregation_stage(tmp_path):
     config = RunConfig(technical_mode=True)
     board = Blackboard(idea="校园报修")
     run = store.create(board, config)
+    graph = workflow_graph(store, store.run(run), board, config)
+    assert [step["title"] for step in graph["groups"][0]["nodes"]] == ["提交软件想法"]
     store.begin(run)
 
     def report_states():
@@ -147,7 +159,10 @@ def test_report_summary_is_hidden_until_the_real_aggregation_stage(tmp_path):
         assert "项目方案已生成" not in states
 
     store.set_stage(run, "technical_report")
-    assert report_states()["汇总技术报告"] == "running"
+    graph = workflow_graph(store, store.run(run), board, config)
+    summary = next(step for step in graph["groups"][0]["nodes"] if step["title"] == "汇总技术报告")
+    assert summary["state"] == "running"
+    assert summary["running_since"] == summary["time"]
     assert "项目方案已生成" not in report_states()
 
     board.technical_report = TechnicalReport(model="测试", sections={"范围": "报修和查询"})
