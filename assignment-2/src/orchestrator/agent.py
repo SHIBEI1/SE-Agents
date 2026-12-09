@@ -71,13 +71,21 @@ def request_json(prompt: str, *, capture: bool = False):
     except json.JSONDecodeError as exc:
         raise ModelRequestError("模型返回不是有效 JSON", raw=raw) from exc
     try:
-        content = data["choices"][0]["message"]["content"]
+        choice = data["choices"][0]
+        content = choice["message"]["content"]
     except (KeyError, IndexError, TypeError) as exc:
         raise ModelRequestError("模型响应结构不符合预期", raw=raw) from exc
+    if choice.get("finish_reason") == "length":
+        raise ModelRequestError("模型输出被截断，请重试该步骤", raw=content)
+    if not isinstance(content, str) or not content.strip():
+        raise ModelRequestError("模型返回了空内容，请重试该步骤", raw=raw)
+    cleaned = content.strip().lstrip("\ufeff").strip()
+    if cleaned.startswith(("```json\n", "```\n")) and cleaned.endswith("\n```"):
+        cleaned = cleaned.split("\n", 1)[1].rsplit("\n", 1)[0]
     try:
-        parsed = json.loads(content)
+        parsed = json.loads(cleaned)
     except json.JSONDecodeError as exc:
-        raise ModelRequestError("模型返回内容不是有效 JSON", raw=content) from exc
+        raise ModelRequestError(f"模型 JSON 格式错误（第 {exc.lineno} 行，第 {exc.colno} 列）", raw=content) from exc
     if capture:
         return parsed, content
     return parsed
@@ -98,3 +106,4 @@ def decompose(specification: str) -> dict:
     plan["specification"] = specification
     validate_plan(plan)
     return plan
+

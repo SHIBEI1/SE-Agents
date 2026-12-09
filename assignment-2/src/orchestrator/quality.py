@@ -49,7 +49,7 @@ def review_plan(plan, facts):
     return review
 
 
-def quality_decompose(specification, max_revisions=3, threshold=90):
+def quality_decompose(specification, max_revisions=3, threshold=90, *, previous=None):
     if not 0 <= max_revisions <= 3 or not 0 <= threshold <= 100:
         raise PlanError("修订次数须为 0–3，评分阈值须为 0–100")
     from typing import TypedDict
@@ -60,6 +60,9 @@ def quality_decompose(specification, max_revisions=3, threshold=90):
         identity: tuple
         history: list
         status: str
+
+    prior = previous["history"] if previous is not None else []
+    last_round = max_revisions + max(0, len(prior) - 1)
 
     def decompose_node(state):
         plan = decompose(specification)
@@ -82,17 +85,18 @@ def quality_decompose(specification, max_revisions=3, threshold=90):
         if (review["score"] >= threshold and not facts["missing_implementation"]
                 and not facts["missing_verification"]):
             status = "awaiting_confirmation"
-        elif round_index >= max_revisions:
+        elif round_index >= last_round:
             status = "needs_manual"
         else:
             status = "revise"
         return {"history": history, "status": status}
 
     def revision_node(state):
+        prior_plan = {key: value for key, value in state["plan"].items() if key != "specification"}
         plan = request_json(
             "Revise the plan using these findings and coverage gaps. Return the complete "
             "plan object. Keep plan_id, spec_id and requirement_ids unchanged. "
-            + json.dumps(state["history"][-1], ensure_ascii=False)
+            + json.dumps({"plan": prior_plan, "findings": state["history"][-1]["review"]["findings"]}, ensure_ascii=False)
         )
         validate_plan(plan)
         plan["specification"] = specification
@@ -102,11 +106,24 @@ def quality_decompose(specification, max_revisions=3, threshold=90):
     graph.add_node("decompose", decompose_node)
     graph.add_node("review", review_node)
     graph.add_node("revise", revision_node)
-    graph.add_edge(START, "decompose")
+    seed = {}
+    if previous is None:
+        graph.add_edge(START, "decompose")
+    else:
+        plan = previous["plan"]
+        validate_plan(plan)
+        if not prior or prior[-1]["plan"] != plan or max_revisions == 0:
+            raise PlanError("续审需要有效的上一轮计划和至少一次修订")
+        seed = {"plan": plan, "history": prior,
+                "identity": (plan.get("plan_id"), plan.get("spec_id"),
+                             set(re.findall(r"\bR-\d+\b", specification)) or set(plan["requirement_ids"]))}
+        graph.add_edge(START, "revise")
     graph.add_edge("decompose", "review")
     graph.add_conditional_edges("review", lambda state: state["status"], {
         "revise": "revise", "awaiting_confirmation": END, "needs_manual": END,
     })
     graph.add_edge("revise", "review")
-    result = graph.compile().invoke({})
+    result = graph.compile().invoke(seed)
     return {key: result[key] for key in ("status", "history", "plan")}
+
+
