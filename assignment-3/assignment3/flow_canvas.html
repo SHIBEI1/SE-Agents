@@ -6,6 +6,9 @@
     border: 1px solid var(--flow-border);
     border-radius: .85rem;
     overflow: hidden;
+    display: flex;
+    flex-direction: column;
+    height: 100%;
 }
 .workflow-toolbar {
     background: var(--flow-surface);
@@ -16,7 +19,14 @@
     padding: .6rem;
     border-bottom: 1px solid var(--flow-border);
     font-size: .82rem;
+    flex: 0 0 auto;
 }
+.workflow-legend { display: flex; gap: .7rem; flex-wrap: wrap; color: var(--flow-muted); }
+.workflow-legend span::before { content: ""; display: inline-block; width: 1em; margin-right: .3em;
+    vertical-align: middle; border-top: 2px solid #3d8a6a; }
+.workflow-legend .possible::before { border-top: 2px dashed #89949b; }
+.workflow-legend .dependency::before { border-top: 2px dotted #4b79a0; }
+.workflow-legend .rework::before { border-top-color: #a16423; }
 .workflow-toolbar output { min-width: 3.4em; text-align: center; font-variant-numeric: tabular-nums; }
 .workflow-canvas button {
     background: var(--flow-surface);
@@ -28,7 +38,8 @@
 }
 .workflow-viewport {
     position: relative;
-    height: max(300px, 57dvh);
+    flex: 1 1 0;
+    min-height: 180px;
     overflow: hidden;
     background-color: color-mix(in srgb, var(--flow-surface) 96%, #79969d);
     background-image: radial-gradient(var(--flow-border) .8px, transparent .8px);
@@ -40,45 +51,47 @@
 .workflow-world {
     position: absolute;
     inset: 0 auto auto 0;
-    width: 256px;
     transform-origin: top left;
 }
-.workflow-group { position: relative; padding-bottom: 20px; }
+.workflow-group { position: absolute; inset: 0; pointer-events: none; }
 .workflow-group h3 {
     font: 600 .8rem/1.3 system-ui, sans-serif;
     color: var(--flow-muted);
-    margin: 0 0 10px;
+    position: absolute;
+    margin: 0;
     padding: 0;
 }
 .workflow-node {
     display: block;
-    position: relative;
-    width: 100%;
-    min-height: 68px;
-    margin-bottom: 24px;
+    position: absolute;
+    width: 180px;
+    height: 76px;
+    pointer-events: auto;
     padding: 10px 12px;
     text-align: left;
     box-shadow: 0 2px 6px color-mix(in srgb, currentColor 9%, transparent);
 }
 .workflow-canvas .workflow-node { border-left: 3px solid var(--node-accent, var(--flow-border)); }
-.workflow-node::after {
-    content: "";
-    pointer-events: none;
-    position: absolute;
-    left: calc(50% - 1px);
-    top: 100%;
-    width: 10px;
-    height: 23px;
-    background: var(--node-accent, var(--flow-muted));
-    clip-path: polygon(40% 0, 60% 0, 60% 68%, 100% 68%, 50% 100%, 0 68%, 40% 68%);
-}
-.workflow-group:last-child .workflow-node:last-child::after { display: none; }
+.workflow-node[data-state="pending"] { border-style: dashed; }
+.workflow-edges { position: absolute; inset: 0; pointer-events: none; }
+.workflow-edges path { fill: none; stroke: var(--edge-color); stroke-width: 2; stroke-linejoin: round; }
+.workflow-edges .taken { --edge-color: #3d8a6a; }
+.workflow-edges .possible { --edge-color: #89949b; stroke-dasharray: 6 4; }
+.workflow-edges .dependency { --edge-color: #4b79a0; stroke-dasharray: 2 4; }
+.workflow-edges .rework { --edge-color: #a16423; }
+.workflow-edges text { fill: var(--edge-color); font-size: 11px; paint-order: stroke;
+    stroke: var(--flow-surface); stroke-width: 3px; }
+.workflow-edges polygon { fill: var(--edge-color); }
 .workflow-node[aria-pressed="true"] { outline: 2px solid #457e9f; outline-offset: 1px; }
 .workflow-node strong {
     display: block;
     font-size: .9rem;
     line-height: 1.3;
     overflow-wrap: anywhere;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
 }
 .workflow-node span { display: block; color: var(--flow-muted); font-size: .75rem; margin-top: .25rem; }
 .workflow-node[data-state="completed"] { --node-accent: #3d8a6a; }
@@ -92,8 +105,10 @@
     font-size: .81rem;
     background: var(--flow-surface);
     border-top: 1px solid var(--flow-border);
+    flex: 0 1 auto;
 }
 .workflow-inspector p { margin: .35rem 0 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.workflow-inspector[hidden] { display: none; }
 </style>
 <section class="workflow-canvas" aria-label="项目工作流画布" data-flow="__FLOW_DATA__">
     <div class="workflow-toolbar">
@@ -102,6 +117,10 @@
         <button type="button" data-action="in" aria-label="放大">+</button>
         <button type="button" data-action="fit">适应视图</button>
         <button type="button" data-action="start">回到起点</button>
+        <div class="workflow-legend">
+            <span>本次路线</span><span class="possible">条件／待执行</span>
+            <span class="dependency">文件依赖（逐个生成）</span><span class="rework">本次返工</span>
+        </div>
     </div>
     <div class="workflow-viewport" tabindex="0"
          aria-label="拖动空白处移动，滚轮缩放，方向键移动">
@@ -143,6 +162,7 @@
     }
 
     function zoom(factor, x, y) {
+        camera.fit = false;
         const scale = Math.max(Math.min(.12, fitScale()), Math.min(3, camera.zoom * factor));
         const ratio = scale / camera.zoom;
         camera.x = x - (x - camera.x) * ratio;
@@ -152,13 +172,16 @@
     }
 
     function fitScale() {
-        return Math.min(1, (viewport.clientWidth - 32) / world.offsetWidth,
-                        (viewport.clientHeight - 32) / world.offsetHeight);
+        return Math.max(.01, Math.min(1, (viewport.clientWidth - 32) / world.offsetWidth,
+                        (viewport.clientHeight - 32) / world.offsetHeight));
     }
 
-    function reset(fit) {
-        camera.zoom = fit ? fitScale() : 1;
-        camera.x = (viewport.clientWidth - world.offsetWidth * camera.zoom) / 2;
+    function reset(fit, initial = false) {
+        camera.zoom = fit ? fitScale() : initial
+            ? Math.min(1, (viewport.clientWidth - 32) / world.offsetWidth) : 1;
+        const first = positions.get(steps[0]?.id);
+        camera.x = fit || initial ? (viewport.clientWidth - world.offsetWidth * camera.zoom) / 2
+                       : (viewport.clientWidth - cardWidth) / 2 - (first?.x || 0);
         camera.y = fit ? 16 : 30;
         paint();
     }
@@ -171,13 +194,13 @@
     }
 
     function showSelection() {
-        const selected = canvas.querySelector(`.workflow-node[data-node="${camera.selected}"]`);
+        const selected = buttons.get(camera.selected);
         inspector.hidden = !selected;
         canvas.querySelectorAll(".workflow-node").forEach(button => {
             button.setAttribute("aria-pressed", String(button === selected));
         });
         if (!selected) return;
-        const step = steps[Number(camera.selected)];
+        const step = nodeData.get(camera.selected);
         const title = document.createElement("strong");
         const detail = document.createElement("p");
         title.textContent = step.title;
@@ -185,20 +208,33 @@
         inspector.replaceChildren(title, detail);
     }
 
-    let index = 0;
+    const cardWidth = 180;
+    const cardHeight = 76;
+    const columnGap = 58;
+    const rowGap = 60;
+    const positions = new Map();
+    const buttons = new Map();
+    const nodeData = new Map(steps.map(step => [step.id, step]));
+    const groupViews = [];
+    const svgNS = "http://www.w3.org/2000/svg";
+    const edges = document.createElementNS(svgNS, "svg");
+    edges.classList.add("workflow-edges");
     world.replaceChildren();
+    world.append(edges);
     for (const group of graph.groups) {
         const section = document.createElement("div");
         section.className = "workflow-group";
         const heading = document.createElement("h3");
         heading.textContent = group.title;
         section.append(heading);
+        groupViews.push({group, heading});
         for (const step of group.nodes) {
             const button = document.createElement("button");
             button.type = "button";
             button.className = "workflow-node";
             button.dataset.state = step.state;
-            button.dataset.node = index++;
+            button.dataset.node = step.id;
+            buttons.set(step.id, button);
             const title = document.createElement("strong");
             const status = document.createElement("span");
             title.textContent = step.title;
@@ -208,13 +244,136 @@
         }
         world.append(section);
     }
+
+    function drawEdge(edge, index, outside) {
+        const a = positions.get(edge.source);
+        const b = positions.get(edge.target);
+        if (!a || !b) return;
+        const line = document.createElementNS(svgNS, "g");
+        line.classList.add(edge.kind);
+        if (edge.kind === "taken" && ["验收失败", "返工", "复验"].includes(edge.label)) {
+            line.classList.add("rework");
+        }
+        const path = document.createElementNS(svgNS, "path");
+        const arrow = document.createElementNS(svgNS, "polygon");
+        const ax = a.x + cardWidth / 2, bx = b.x + cardWidth / 2;
+        const ay = a.y + cardHeight / 2, by = b.y + cardHeight / 2;
+        const offset = edge.kind === "dependency" ? 12 + index % 4 * 5 : 0;
+        let points;
+        if (a.y === b.y && Math.abs(a.x - b.x) === cardWidth + columnGap && !offset) {
+            const direction = Math.sign(b.x - a.x);
+            points = [[ax + direction * cardWidth / 2, ay], [bx - direction * cardWidth / 2, by]];
+        } else if (a.y === b.y) {
+            const lane = a.y + cardHeight + (offset || 16);
+            points = [[ax, a.y + cardHeight], [ax, lane], [bx, lane], [bx, b.y + cardHeight]];
+        } else if (Math.abs(a.y - b.y) <= cardHeight + rowGap + 36 && !offset) {
+            const direction = Math.sign(b.y - a.y);
+            const mid = (ay + by) / 2;
+            points = [[ax, ay + direction * cardHeight / 2], [ax, mid],
+                      [bx, mid], [bx, by - direction * cardHeight / 2]];
+        } else {
+            const lane = outside + 14 + index % 5 * 5;
+            const from = a.y + cardHeight + 10 + offset;
+            const to = b.y - 10 - offset;
+            points = [[ax, a.y + cardHeight], [ax, from], [lane, from],
+                      [lane, to], [bx, to], [bx, b.y]];
+        }
+        path.setAttribute("d", points.map(([x, y], i) => (i ? "L" : "M") + x + "," + y).join(" "));
+        const [x, y] = points.at(-1);
+        const [px, py] = points.at(-2);
+        const dx = Math.sign(x - px), dy = Math.sign(y - py);
+        arrow.setAttribute("points", `${x},${y} ${x - 7 * dx + 4 * dy},${y - 7 * dy - 4 * dx} `
+            + `${x - 7 * dx - 4 * dy},${y - 7 * dy + 4 * dx}`);
+        line.append(path, arrow);
+        if (edge.label) {
+            const text = document.createElementNS(svgNS, "text");
+            const [lx, ly] = points[Math.floor((points.length - 1) / 2)];
+            text.setAttribute("x", lx + 5);
+            text.setAttribute("y", ly - 5);
+            text.textContent = edge.label;
+            line.append(text);
+        }
+        edges.append(line);
+    }
+
+    function layout() {
+        positions.clear();
+        const columns = viewport.clientWidth >= 540 ? 3 : 2;
+        const pitchX = cardWidth + columnGap;
+        const pitchY = cardHeight + rowGap;
+        let y = 20;
+        let right = 0;
+        function place(step, x, top) {
+            positions.set(step.id, {x, y: top});
+            Object.assign(buttons.get(step.id).style, {left: x + "px", top: top + "px"});
+            right = Math.max(right, x + cardWidth);
+        }
+        for (const {group, heading} of groupViews) {
+            Object.assign(heading.style, {left: "28px", top: y + "px"});
+            y += 36;
+            const main = group.nodes.filter(step => !step.branch_of);
+            const alternatives = group.nodes.filter(step => step.branch_of);
+            let direction = 1;
+            for (let i = 0; i < main.length;) {
+                const row = [];
+                if (main[i].parallel) {
+                    const type = main[i].parallel;
+                    while (main[i]?.parallel === type) row.push(main[i++]);
+                } else {
+                    while (row.length < columns && main[i] && !main[i].parallel) {
+                        row.push(main[i++]);
+                    }
+                }
+                const branches = alternatives.filter(step => row.some(item => item.id === step.branch_of));
+                const ordered = direction === 1 ? row : [...row].reverse();
+                const firstColumn = direction === -1 ? Math.max(0, columns - row.length) : 0;
+                ordered.forEach((step, slot) => place(step, 28 + (firstColumn + slot) * pitchX, y));
+                const spareColumns = Array.from({length: columns}, (_, slot) => slot)
+                    .filter(slot => slot < firstColumn || slot >= firstColumn + row.length);
+                branches.slice(0, spareColumns.length)
+                    .forEach((step, index) => place(step, 28 + spareColumns[index] * pitchX, y));
+                if (branches.length > spareColumns.length) {
+                    y += pitchY;
+                    branches.slice(spareColumns.length)
+                        .forEach((step, slot) => place(step, 28 + slot * pitchX, y));
+                }
+                direction *= -1;
+                y += pitchY;
+            }
+            y += 10;
+        }
+        const width = right + 52;
+        const height = y + 12;
+        Object.assign(world.style, {width: width + "px", height: height + "px"});
+        edges.setAttribute("width", width);
+        edges.setAttribute("height", height);
+        edges.replaceChildren();
+        graph.edges.forEach((edge, index) => drawEdge(edge, index, right));
+    }
+    layout();
     showSelection();
-    if (camera.x == null) reset(false);
+    if (camera.x == null && viewport.clientWidth > 32) reset(false, true);
     else paint();
+    const resize = new ResizeObserver(() => {
+        if (!canvas.isConnected) {
+            resize.disconnect();
+            listeners.abort();
+            return;
+        }
+        if (!viewport.clientWidth || !viewport.clientHeight) return;
+        layout();
+        if (camera.x == null && viewport.clientWidth > 32) reset(false, true);
+        else if (camera.fit) reset(true);
+    });
+    resize.observe(viewport);
+    listeners.signal.addEventListener("abort", () => resize.disconnect(), {once: true});
 
     canvas.addEventListener("click", event => {
         const action = event.target.closest("button")?.dataset.action;
-        if (action === "fit" || action === "start") reset(action === "fit");
+        if (action === "fit" || action === "start") {
+            camera.fit = action === "fit";
+            reset(camera.fit);
+        }
         if (action === "in" || action === "out") {
             zoom(action === "in" ? 1.2 : 1 / 1.2, viewport.clientWidth / 2, viewport.clientHeight / 2);
         }
@@ -253,6 +412,7 @@
             }
             camera.x = move.clientX - startX;
             camera.y = move.clientY - startY;
+            camera.fit = false;
             paint();
         }, dragOptions);
         for (const type of ["pointerup", "pointercancel"]) {
@@ -268,6 +428,7 @@
         if (!Object.hasOwn(offsets, event.key)) return;
         event.preventDefault();
         const [x, y] = offsets[event.key];
+        camera.fit = false;
         camera.x += x;
         camera.y += y;
         paint();

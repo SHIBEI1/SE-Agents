@@ -84,6 +84,15 @@ main.stMain {
     box-sizing: border-box; height: 100%; min-height: 0;
     overflow: auto; overscroll-behavior: contain; padding: 1.25rem;
 }
+.st-key-build-panel-body:has(.workflow-canvas) {padding: .45rem .5rem .5rem;}
+.st-key-build-panel-body :is([data-testid="stLayoutWrapper"], [data-testid="stVerticalBlock"],
+                            [data-testid="stTabs"], [data-testid="stElementContainer"],
+                            [data-testid="stHtml"], [role="tabpanel"],
+                            div:has(> [role="tablist"])):has(.workflow-canvas) {
+    display: flex; flex-direction: column; flex: 1; min-height: 0;
+}
+.st-key-build-panel-body [role="tabpanel"][hidden] {display: none;}
+.st-key-build-panel-body [role="tablist"] {flex: 0 0 auto;}
 .build-panel-resize {display: none;}
 @media (min-width: 980px) {
     main.stMain {
