@@ -80,7 +80,6 @@ def render_build_monitor(store, run, board, *, live: bool = False):
     if run["cancel"] and run["status"] == "running":
         status = STATES["cancel_requested"]
 
-    st.subheader("项目构建进度")
     stage = STAGES.get(run["stage"], "准备构建") if run["stage"] != "frame" else "准备构建"
     st.caption(f"{status} · {stage} · 累计运行 {elapsed:.1f} 秒")
     st.caption(f"来源报告「{build.source_name}」· 第 {build.source_revision} 版")

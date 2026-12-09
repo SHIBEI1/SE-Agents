@@ -61,16 +61,44 @@ st.html("""
 .st-key-build-panel-toggle {
     position: fixed; top: .65rem; right: 1rem; width: max-content; z-index: 999991;
 }
+main.stMain {
+    --build-panel-width: 100%;
+}
 .st-key-build-panel {
     box-sizing: border-box;
-    position: fixed; inset: 3.5rem 0 0 auto; width: min(100vw, 28rem); z-index: 1010;
-    overflow-y: auto; overscroll-behavior: contain; padding: 1.15rem 1.25rem 2rem;
+    position: fixed; inset: 0 0 0 auto; width: var(--build-panel-width); z-index: 1010;
+    display: flex; flex-direction: column; gap: 0;
     border-left: 1px solid rgba(128,128,128,.25);
     background: var(--st-background-color, var(--background-color, Canvas));
-    box-shadow: -8px 0 28px rgba(30,40,55,.08);
 }
-@media (min-width: 1180px) {
-    [data-testid="stMain"]:has(.st-key-build-panel) {padding-right: 28rem;}
+.build-panel-header {
+    display: flex; align-items: center; height: 3.5rem; padding: 0 10rem 0 1.25rem;
+    border-bottom: 1px solid rgba(128,128,128,.18);
+    font-weight: 600;
+}
+.st-key-build-panel > [data-testid="stLayoutWrapper"]:has(> .st-key-build-panel-body) {
+    flex: 1; min-height: 0;
+}
+.st-key-build-panel-body {
+    box-sizing: border-box; height: 100%; min-height: 0;
+    overflow: auto; overscroll-behavior: contain; padding: 1.25rem;
+}
+.build-panel-resize {display: none;}
+@media (min-width: 980px) {
+    main.stMain {
+        --build-panel-width: clamp(18rem, var(--build-panel-preferred, 40vw),
+            var(--build-panel-maximum, calc(100vw - 40rem)));
+    }
+    main.stMain:has(.st-key-build-panel) {padding-right: var(--build-panel-width);}
+    .build-panel-resize {
+        display: block; position: fixed; inset: 0 calc(var(--build-panel-width) - 5px) 0 auto;
+        width: 10px; z-index: 999991; cursor: ew-resize; touch-action: none;
+    }
+    .build-panel-resize:is(:hover, :focus-visible, [data-dragging]) {
+        background: linear-gradient(90deg, transparent 4px, var(--st-primary-color, #547899) 4px,
+            var(--st-primary-color, #547899) 6px, transparent 6px);
+    }
+    html:has(.build-panel-resize[data-dragging]) {user-select: none; cursor: ew-resize;}
 }
 @media (max-width: 680px) {
     [data-testid="stMainBlockContainer"] {padding: 3rem 1rem 4rem;}
@@ -139,13 +167,14 @@ def build_panel(run: dict | None = None, board=None, *, live: bool = False) -> N
     if not opened:
         return
     with st.container(key="build-panel"):
-        if board is None or not board.project_build:
-            st.subheader("项目构建进度")
-            st.caption("打开一个项目构建任务，或确认技术报告后开始构建。")
-        elif live:
-            live_build_panel(run["id"])
-        else:
-            render_build_monitor(service.store, run, board)
+        st.html(Path(__file__).with_name("build_panel_resize.html"), unsafe_allow_javascript=True)
+        with st.container(key="build-panel-body"):
+            if board is None or not board.project_build:
+                st.caption("打开一个项目构建任务，或确认技术报告后开始构建。")
+            elif live:
+                live_build_panel(run["id"])
+            else:
+                render_build_monitor(service.store, run, board)
 
 
 def schedule(run_id: str, chat: tuple[str, str] | None = None) -> None:

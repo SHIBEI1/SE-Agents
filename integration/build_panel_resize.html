@@ -1,0 +1,98 @@
+<div class="build-panel-header" role="heading" aria-level="2">项目构建进度</div>
+<div class="build-panel-resize" role="separator" aria-label="调整构建进度面板宽度"
+     aria-orientation="vertical" tabindex="0"></div>
+<script>
+(() => {
+    const grip = document.querySelector(".build-panel-resize");
+    const main = grip?.closest("main");
+    if (!main || grip.dataset.bound) return;
+    grip.dataset.bound = "true";
+
+    const key = "se-agents.build-panel-width";
+    const panel = grip.closest(".st-key-build-panel");
+    const rem = parseFloat(getComputedStyle(document.documentElement).fontSize);
+    const minWidth = 18 * rem;
+    let preferred = main.dataset.buildPanelWidth;
+    try {
+        preferred ??= localStorage.getItem(key);
+    } catch {
+        // Keep the width in the current page when browser storage is unavailable.
+    }
+    let maxWidth;
+    let drag;
+
+    function applyWidth() {
+        maxWidth = Math.max(minWidth, main.clientWidth - 22 * rem);
+        main.style.setProperty("--build-panel-maximum", maxWidth + "px");
+        const width = Math.round(Math.max(minWidth, Math.min(maxWidth, Number(preferred) || innerWidth * .4)));
+        main.style.setProperty("--build-panel-preferred", width + "px");
+        grip.setAttribute("aria-valuemin", Math.round(minWidth));
+        grip.setAttribute("aria-valuemax", Math.round(maxWidth));
+        grip.setAttribute("aria-valuenow", width);
+    }
+
+    function saveWidth() {
+        if (preferred == null) return;
+        main.dataset.buildPanelWidth = preferred;
+        try {
+            localStorage.setItem(key, preferred);
+        } catch {
+            // The width remains available on this page.
+        }
+    }
+
+    grip.addEventListener("pointerdown", event => {
+        if (event.button !== 0 || drag) return;
+        const pointer = event.pointerId;
+        const startX = event.clientX;
+        const startWidth = panel.getBoundingClientRect().width;
+        drag = new AbortController();
+        const options = {capture: true, signal: drag.signal};
+        grip.dataset.dragging = "";
+        event.preventDefault();
+
+        function finish() {
+            drag.abort();
+            drag = undefined;
+            delete grip.dataset.dragging;
+            saveWidth();
+        }
+
+        window.addEventListener("pointermove", move => {
+            if (move.pointerId !== pointer) return;
+            if (!move.buttons) {
+                finish();
+                return;
+            }
+            preferred = Math.max(minWidth, Math.min(maxWidth, startWidth + startX - move.clientX));
+            applyWidth();
+        }, options);
+        for (const type of ["pointerup", "pointercancel"]) {
+            window.addEventListener(type, end => {
+                if (end.pointerId === pointer) finish();
+            }, options);
+        }
+        window.addEventListener("blur", finish, options);
+    });
+    grip.addEventListener("keydown", event => {
+        const width = panel.getBoundingClientRect().width;
+        const widths = {ArrowLeft: width + 24, ArrowRight: width - 24, Home: minWidth, End: maxWidth};
+        if (!Object.hasOwn(widths, event.key)) return;
+        event.preventDefault();
+        preferred = Math.max(minWidth, Math.min(maxWidth, widths[event.key]));
+        applyWidth();
+        saveWidth();
+    });
+
+    const resize = new ResizeObserver(applyWidth);
+    resize.observe(main, {box: "border-box"});
+    const lifetime = new MutationObserver(() => {
+        if (grip.isConnected) return;
+        drag?.abort();
+        resize.disconnect();
+        lifetime.disconnect();
+    });
+    lifetime.observe(main, {childList: true, subtree: true});
+    applyWidth();
+})();
+</script>
