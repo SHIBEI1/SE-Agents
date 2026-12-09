@@ -1,0 +1,37 @@
+{
+  "plan_id": "PLAN-TODO-FIXTURE",
+  "spec_id": "DS-TODO-001",
+  "specification": "待办事项网页测试规格",
+  "requirement_ids": [
+    "R-001",
+    "R-002",
+    "R-003",
+    "R-004",
+    "R-005",
+    "R-006",
+    "R-007"
+  ],
+  "tasks": [
+    {
+      "id": "T-001",
+      "name": "待办事项页面",
+      "type": "code",
+      "requirements": [
+        "R-001",
+        "R-002",
+        "R-003",
+        "R-004",
+        "R-005",
+        "R-006",
+        "R-007"
+      ],
+      "depends_on": [],
+      "outputs": [
+        "index.html"
+      ],
+      "acceptance": [
+        "页面可以打开。"
+      ]
+    }
+  ]
+}

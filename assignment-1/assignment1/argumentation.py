@@ -12,7 +12,7 @@ from integration.schemas import (
     Role,
 )
 
-SUCCESSFULLY_CLOSED = {"resolved", "rejected", "waived"}
+SUCCESSFULLY_CLOSED = {"resolved", "rejected", "waived", "adjudicated", "deferred"}
 
 TRANSITIONS = {
     "open": {"proposed", "awaiting_evidence", "escalated"},
@@ -22,6 +22,8 @@ TRANSITIONS = {
     "retained": {"proposed", "awaiting_review", "escalated"},
     "escalated": {"waived", "awaiting_review"},
     "resolved": {"awaiting_review"},
+    "adjudicated": {"awaiting_review"},
+    "deferred": {"awaiting_review"},
     "rejected": {"awaiting_review"},
     "waived": {"awaiting_review"},
 }
@@ -67,7 +69,14 @@ def move_objection(
     board: Blackboard, issue: Objection, option: Option, status, actor, rationale: str, *,
     reviewer=None, evidence_ids: tuple[str, ...] = (), reconsidering: bool = False,
 ) -> None:
-    if status not in TRANSITIONS.get(issue.status, ()):
+    internal = (
+        actor == "program" and board.deliberation.delegated_decisions
+        and ((status == "adjudicated" and issue.decision_owner == "decision_owner"
+              and issue.blocking_level == "P1")
+             or (status == "deferred" and issue.blocking_level in {"P2", "P3"}))
+        and issue.status not in SUCCESSFULLY_CLOSED
+    )
+    if not internal and status not in TRANSITIONS.get(issue.status, ()):
         raise ValueError(f"{issue.id} 不允许从 {issue.status} 转为 {status}。")
     current = next((item for item in board.options if item.id == option.id), None)
     if current is None or current.version != option.version or option.id != issue.option_id or (
@@ -84,7 +93,8 @@ def move_objection(
             issue.severity == "major" and actor == "pm"
         ):
             raise ValueError("关闭异议需要原异议方或指定的独立评审。")
-        if issue.kind in {"value", "requirement"} and issue.severity == "major":
+        if (not board.deliberation.delegated_decisions
+                and issue.kind in {"value", "requirement"} and issue.severity == "major"):
             raise ValueError("重大目标或价值取舍需要实际的人工决定。")
         if issue.kind == "factual":
             assumption = next((a for a in option.assumptions if a.id == issue.assumption_id), None)
@@ -95,7 +105,7 @@ def move_objection(
                 or any(evidence[ref].judgment != "supported" for ref in evidence_ids)
             ):
                 raise ValueError("关闭事实异议需要当前假设或异议上已登记的支持性证据。")
-    if status == "waived" and actor not in {"human", "demo"}:
+    if status == "waived" and (actor not in {"human", "demo"} or issue.blocking_level == "P0"):
         raise ValueError("接受剩余风险需要人工裁决。")
     issue.transitions.append(ObjectionTransition(
         from_status=issue.status, to_status=status, rationale=rationale, actor=actor,

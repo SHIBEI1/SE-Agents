@@ -144,6 +144,12 @@ def render_engineering(service, run_id, board, dispatch_task, *, live=False, req
                 file_name="design-spec.md", mime="text/markdown", key=f"design-spec-{run_id}",
                 on_click="ignore",
             )
+            if confirmed:
+                st.download_button(
+                    "下载已确认设计规格 JSON", spec.model_dump_json(indent=2),
+                    file_name="design-spec.json", mime="application/json",
+                    key=f"design-spec-json-{run_id}", on_click="ignore",
+                )
         with st.expander("设计规格", expanded=engineering.plan is None):
             spec_view(spec)
     if board.technical_report:

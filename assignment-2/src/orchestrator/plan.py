@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import defaultdict, deque
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 import yaml
@@ -56,6 +56,30 @@ def validate_plan(plan: dict[str, Any]) -> None:
             raise PlanError(f"{task_id} 的任务类型不支持：{task['type']}")
         if not task["acceptance"]:
             raise PlanError(f"{task_id} 必须声明验收条件")
+        if not task["outputs"]:
+            raise PlanError(f"{task_id} 必须声明预期产物")
+        for output in task["outputs"]:
+            if not isinstance(output, str) or not output.strip():
+                raise PlanError(f"{task_id} 的产物路径必须是非空字符串")
+            path = PurePosixPath(output)
+            if (
+                path.is_absolute()
+                or ".." in path.parts
+                or "\\" in output
+                or ":" in output
+                or output.startswith("~")
+            ):
+                raise PlanError(f"{task_id} 的产物路径不安全：{output}")
+
+    used_outputs: dict[str, str] = {}
+    for task in tasks:
+        task_id = task["id"]
+        for output in task["outputs"]:
+            if output in used_outputs:
+                raise PlanError(
+                    f"产物 {output} 同时属于 {used_outputs[output]} 和 {task_id}，每个产物只能有一个负责人"
+                )
+            used_outputs[output] = task_id
 
     used: set[str] = set()
     for task in tasks:

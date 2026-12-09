@@ -84,6 +84,13 @@ def main() -> None:
     start.add_argument("file", type=Path)
     start.add_argument("--workflow", choices=["full", "planning", "legacy"], default="full")
     start.add_argument("--max-parallel", type=int, choices=range(1, 5), default=2)
+    start.add_argument(
+        "--no-escalate-on-stall", action="store_true", help=argparse.SUPPRESS,
+    )
+    start.add_argument(
+        "--no-autonomous-intake", action="store_true",
+        help="保留前置人工澄清：范围歧义会先打断用户，而不是采用默认假设留待末端确认。",
+    )
     for name in ("show", "cancel"):
         commands.add_parser(name).add_argument("run_id")
     resume = commands.add_parser("resume", help="继续已中断的任务或从限额停机恢复")
@@ -99,14 +106,22 @@ def main() -> None:
     export = commands.add_parser("export")
     export.add_argument("run_id")
     export.add_argument("--format", choices=["markdown", "json"], default="markdown")
+    handoff = commands.add_parser("inspect-handoff", help="检查作业二交接目录是否可进入作业三验收")
+    handoff.add_argument("directory", type=Path)
     args = parser.parse_args()
-    service = Service(args.data_dir)
     try:
+        if args.command == "inspect-handoff":
+            from assignment3.handoff import inspect_handoff
+
+            print(json.dumps(inspect_handoff(args.directory), ensure_ascii=False, indent=2))
+            return
+        service = Service(args.data_dir)
         if args.command == "start":
             config = configured_model().model_copy(update={
                 "workflow_mode": args.workflow, "max_parallel_tasks": args.max_parallel,
                 "chat_mode": args.workflow == "full", "max_calls": 100, "max_tokens": 800_000,
                 "max_output_tokens": 8192,
+                "autonomous_intake": args.workflow == "full" and not args.no_autonomous_intake,
             })
             run_id = service.create(read_idea(args.file), config)
             service.execute(run_id)

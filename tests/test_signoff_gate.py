@@ -31,7 +31,7 @@ def test_proposal_confirmation_separates_refusal_from_verifiable_conditions(tmp_
 
     monkeypatch.setattr("integration.models.mock_reply", provider)
     service = Service(tmp_path)
-    run, row = start(service)
+    run, row = start(service, **({"decision_policy": False} if scenario == "unmet_nonfact" else {}))
     assert row["status"] == "waiting_input"
     request = service.request(run)
     assert request["kind"] == "proposal_confirm"
@@ -51,3 +51,31 @@ def test_proposal_confirmation_separates_refusal_from_verifiable_conditions(tmp_
             answer(service, run, approve=True)
         answer(service, run, approve=True, risk_ack=True)
         assert any(item["task"].startswith("requirements_spec:") for item in service.store.call_log(run))
+
+
+def test_long_signoff_reasons_reach_blocked_proposal_confirmation(tmp_path, monkeypatch):
+    reasons = {"pm": "尚未解决。" * 480, "devil": "仍需复核。" * 300}
+
+    def provider(phase, role, payload):
+        if phase == "signoff" and role in reasons:
+            return {"verdict": "reject", "reason": reasons[role], "condition_ids": []}
+        return mock_reply(phase, role, payload)
+
+    monkeypatch.setattr("integration.models.mock_reply", provider)
+    service = Service(tmp_path)
+    run, row = start(service, autonomous_intake=True)
+
+    assert row["status"] == "waiting_input"
+    request = service.request(run)
+    assert request["kind"] == "proposal_confirm"
+    assert request["payload"]["approval_blocked"]
+
+    board = service.store.board(run)
+    assert board.deliberation.convergence.status == "STAGNATED"
+    blockers = request["payload"]["approval_blocking_reasons"]
+    assert blockers == board.proposal_review_issues
+    assert all(any(item.endswith(reason) for item in blockers) for reason in reasons.values())
+
+    with pytest.raises(ValueError, match="签署"):
+        answer(service, run, approve=True, risk_ack=True)
+    assert service.request(run)["id"] == request["id"]

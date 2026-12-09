@@ -208,7 +208,8 @@ def test_full_flow_reaches_requirements_design_and_plan(tmp_path, engineering_re
     assert kinds == ["proposal_confirm", "requirements_confirm", "design_confirm", "plan_confirm"]
     board = service.store.board(run)
     assert board.scores and board.objections and board.proposal
-    assert any(item.kind == "resolve" and item.actor == "agent" for item in board.decisions)
+    assert any(item.status == "deferred" and item.blocking_level == "P2" for item in board.objections)
+    assert board.engineering.requirements.decision_context.option_id == board.proposal.option_id
     assert any(item.kind == "select" and item.actor == "orchestrator" for item in board.decisions)
     assert board.engineering.requirements_approval
     assert board.technical_report and board.engineering.plan_approval
@@ -607,7 +608,7 @@ def test_web_shows_single_recommendation_for_final_decision(
     assert not app.exception
     assert [heading.value for heading in app.subheader].count("推荐建设方案") == 1
     labels = {button.label for button in app.button}
-    assert {"采纳方案并整理需求", "退回重新论证"} <= labels
+    assert {"确认产品方向", "调整方向或补充需求"} <= labels
     assert not app.chat_input
 
 

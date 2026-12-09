@@ -54,6 +54,14 @@ class RunConfig(Record):
     technical_mode: bool = False
     workflow_mode: Literal["legacy", "full", "planning"] = "legacy"
     internal_deliberation: bool = False
+    # 自主需求入口：用户只给一句话，多智能体自主补全范围；前置的范围澄清不打断用户，
+    # 而是采用合理默认并记录为待确认项，在末端的唯一一次确认里集中展示。
+    # 默认关闭以保留既有“前置人工澄清”语义；完整流程入口显式开启。
+    autonomous_intake: bool = False
+    decision_policy: bool = Field(default=False, exclude_if=lambda value: not value)
+    validation_reserve_calls: int = Field(default=4, ge=0, le=16)
+    validation_reserve_fraction: float = Field(default=0.15, ge=0, le=0.5)
+    min_design_score: float = Field(default=2.0, ge=1, le=5)
     max_parallel_tasks: int = Field(default=2, ge=1, le=4)
     model: ShortText = "deepseek-flash"
     base_url: str | None = None
@@ -66,6 +74,9 @@ class RunConfig(Record):
     max_negotiation_rounds: int = Field(default=3, ge=1, le=6)
     max_stalled_rounds: int = Field(default=2, ge=1, le=6)
     min_consensus: float = Field(default=0.75, gt=0, le=1)
+    # 协商停滞时把未解决的技术类重大异议升级为人工裁决出口（避免弱模型下无解裸停）。
+    # 默认关闭以保留“诚实停滞为 partial”的既有语义；真实模型演示可显式开启。
+    escalate_on_stall: bool = False
     deliberation_mode: Literal["complete", "negotiation", "baseline"] = "complete"
     evaluation_only: bool = False
     recommendation_trial: bool = Field(default=False, exclude_if=lambda value: not value)
@@ -116,10 +127,15 @@ class ProblemObservation(Record):
     origin: Literal["user", "inference", "hypothesis"]
     source_ids: list[str] = Field(min_length=1, max_length=8)
     quote: str | None = None
+    inference_reason: Text | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class ProblemEntry(ProblemObservation):
     id: str
+
+    @property
+    def adjustable(self) -> bool:
+        return self.origin != "user"
 
 
 class ProblemFrame(Record):
@@ -276,11 +292,14 @@ class ObjectionSeed(Record):
     severity: Literal["major", "minor"]
     reason: Text
     action: Text
+    basis_ids: list[str] = Field(default_factory=list, max_length=8, exclude_if=lambda value: not value)
+    hard_block_quote: Text | None = Field(default=None, exclude_if=lambda value: value is None)
+    preference_only: bool = Field(default=False, exclude_if=lambda value: not value)
 
 
 ObjectionStatus = Literal[
     "open", "proposed", "awaiting_evidence", "awaiting_review", "resolved", "retained",
-    "rejected", "waived", "escalated", "needs_evidence", "needs_human",
+    "rejected", "waived", "escalated", "needs_evidence", "needs_human", "adjudicated", "deferred",
 ]
 
 
@@ -304,6 +323,14 @@ class Objection(ObjectionSeed):
     target_ids: list[str] = Field(default_factory=list)
     contributors: list[Role] = Field(default_factory=list, exclude_if=lambda value: not value)
     transitions: list[ObjectionTransition] = Field(default_factory=list)
+    blocking_level: Literal["P0", "P1", "P2", "P3"] | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
+    decision_owner: Literal["agent", "decision_owner", "user"] | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
+    reversible: bool = Field(default=True, exclude_if=lambda value: value)
+    requires_user_input: bool = Field(default=False, exclude_if=lambda value: not value)
 
 
 class Critique(Record):
@@ -393,9 +420,22 @@ class TradeoffDecisions(Record):
 
 
 class Signoff(Record):
-    verdict: Literal["approve", "conditional", "reject"]
+    verdict: Literal["approve", "accept_with_reservation", "conditional", "dissent", "block", "reject"]
     reason: Text
     condition_ids: list[str] = Field(default_factory=list)
+    basis_ids: list[str] = Field(default_factory=list, max_length=8, exclude_if=lambda value: not value)
+    design_quote: Text | None = Field(default=None, exclude_if=lambda value: value is None)
+    repair: Text | None = Field(default=None, exclude_if=lambda value: value is None)
+
+
+class ReviewBinding(Record):
+    role: Role
+    option_id: str
+    option_version: int
+    snapshot: str
+    dependencies: str
+    review_digest: str
+    reused_from: str | None = None
 
 
 class DraftRevision(Record):
@@ -408,7 +448,7 @@ class Decision(Record):
     kind: Literal[
         "frame", "shortlist", "resolve", "select", "stop", "design_clarify",
         "project_clarify", "project_review_clarify",
-        "proposal_confirm", "requirements_confirm", "design_confirm", "plan_confirm",
+        "proposal_confirm", "requirements_confirm", "design_confirm", "plan_confirm", "adjudicate",
     ]
     value: dict
     reason: Text
@@ -461,6 +501,7 @@ class DesignDecision(Record):
     consequences: list[str] = Field(default_factory=list)
     remaining_risks: list[str] = Field(default_factory=list)
     status: Literal["proposed", "approved", "superseded"] = "proposed"
+    affected_roles: list[Role] = Field(default_factory=list, exclude_if=lambda value: not value)
     approved_by: str | None = None
     version: int = Field(default=1, ge=1)
 
@@ -478,7 +519,7 @@ class RequirementTrace(Record):
 
 
 ConvergenceStatus = Literal[
-    "CONTINUE", "CONVERGED", "CONDITIONAL", "HUMAN_REQUIRED", "STAGNATED",
+    "CONTINUE", "CONVERGED", "ADJUDICATED", "CONDITIONAL", "HUMAN_REQUIRED", "STAGNATED",
     "BUDGET_EXHAUSTED", "INFEASIBLE",
 ]
 
@@ -506,6 +547,14 @@ class CandidateDeliberation(Record):
 
 class Deliberation(Record):
     generation: int = Field(default=1, ge=1)
+    delegated_decisions: bool = Field(default=False, exclude_if=lambda value: not value)
+    frozen_option: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    frozen_version: int | None = Field(default=None, exclude_if=lambda value: value is None)
+    hard_review_attempts: dict[str, int] = Field(default_factory=dict, exclude_if=lambda value: not value)
+    review_bindings: dict[Role, ReviewBinding] = Field(default_factory=dict, exclude_if=lambda value: not value)
+    review_reuse: list[ReviewBinding] = Field(default_factory=list, exclude_if=lambda value: not value)
+    review_source: dict[Role, ReviewBinding] = Field(default_factory=dict, exclude_if=lambda value: not value)
+    prior_signoffs: dict[Role, Signoff] = Field(default_factory=dict, exclude_if=lambda value: not value)
     option_history: list[Option] = Field(default_factory=list)
     events: list[DiscussionEvent] = Field(default_factory=list)
     design_decisions: list[DesignDecision] = Field(default_factory=list)
@@ -541,12 +590,15 @@ class Deliberation(Record):
     score_changes: list[ScoreChange] = Field(default_factory=list)
     problem_history: list[ProblemFrame] = Field(default_factory=list)
     objection_history: list[Objection] = Field(default_factory=list)
+    # 自主需求入口采用默认假设/默认接受风险时登记在这里，供末端唯一一次确认集中展示。
+    deferred_confirmations: list[dict] = Field(default_factory=list, exclude_if=lambda value: not value)
 
 
 class Proposal(Record):
     option_id: str
     sections: dict[str, str]
     dependency_hash: str
+    option_version: int | None = Field(default=None, exclude_if=lambda value: value is None)
     revision: int = 0
 
 

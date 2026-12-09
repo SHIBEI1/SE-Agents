@@ -83,6 +83,7 @@ def exploration_context(board: Blackboard) -> dict:
     return {
         "problem": problem,
         "problem_items": exploration.problem_items(board),
+        "core_goal_ids": [item.id for item in exploration.core_goals(board)],
         "dimensions": [item.model_dump() for item in board.deliberation.exploration_dimensions],
         "basis_for_remaining_choices": board.deliberation.problem_ambiguity,
         **({"confirmed_scope": clarification.value["reply"]} if clarification else {}),

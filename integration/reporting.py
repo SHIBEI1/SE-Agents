@@ -82,6 +82,20 @@ def export_design_spec(
     for title, items in (("约束", spec.constraints), ("待验证假设", spec.assumptions)):
         if items:
             sections.extend([f"## {title}", "\n".join(f"- {item}" for item in items)])
+    if context := spec.decision_context:
+        status = "待验证，通过后方可实施" if context.execution_status == "conditional" else "可进入后续设计"
+        sections.extend([
+            "## 决策与实施状态",
+            f"{context.option_id}@v{context.option_version} · {status}",
+            "相关决策 " + "、".join(context.decision_ids),
+        ])
+        for title, values in (
+            ("用户明确要求", context.user_requirements), ("自主推断的需求", context.inferred_requirements),
+            ("硬约束", context.hard_constraints), ("接受的风险与保留意见", context.accepted_risks),
+            ("实施前待验证条件", context.verification_conditions),
+        ):
+            if values:
+                sections.extend([f"### {title}", table(["编号", "内容"], list(values.items()))])
     if deliberation and deliberation.trace:
         sections.extend(["## 需求来源", table(["需求编号", "来源", "依据"], [
             (item.requirement_id, "、".join(item.source_ids), item.rationale)

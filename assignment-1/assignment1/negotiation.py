@@ -5,6 +5,7 @@ from typing import Literal
 
 from pydantic import Field
 
+from assignment1 import decision_policy
 from assignment1.argumentation import contributors, move_objection, option_ref, record_event
 from assignment1.options import core, inherit_assumptions, next_id
 from integration.schemas import (
@@ -99,9 +100,15 @@ def pending(
             continue
         if issue.status not in {"open", "retained"}:
             continue
-        if issue.severity == "major" and issue.kind in REVIEWABLE_KINDS:
+        if decision_policy.enabled(board) and issue.kind != "factual" and issue.blocking_level in {"P0", "P1"}:
+            if (issue.blocking_level == "P1" and not issue.hard_block_quote and issue.status == "retained"
+                    and any(row.option_version == issue.option_version and row.to_status == "retained"
+                            for row in issue.transitions)):
+                continue
             by_option[issue.option_id].append(issue)
-        elif include_minor and minor is None and (
+        elif not decision_policy.enabled(board) and issue.severity == "major" and issue.kind in REVIEWABLE_KINDS:
+            by_option[issue.option_id].append(issue)
+        elif not decision_policy.enabled(board) and include_minor and minor is None and (
             issue.severity == "minor" and issue.kind in {"tradeoff", "value"} and issue.status == "open"
         ):
             minor = issue
@@ -120,12 +127,18 @@ def route_new_objections(board: Blackboard) -> None:
     for issue in board.objections:
         if issue.status != "open":
             continue
+        option = options[issue.option_id]
+        if decision_policy.enabled(board):
+            decision_policy.triage(board, option, issue)
+            if issue.blocking_level in {"P2", "P3"} and issue.kind != "factual":
+                move_objection(board, issue, option, "deferred", "program", "登记于后续优化事项。")
+                continue
         if issue.kind == "factual":
             move_objection(
                 board, issue, options[issue.option_id], "awaiting_evidence", "program",
                 "需要登记可核查的事实证据。",
             )
-        if issue.severity == "major" and issue.kind in {"value", "requirement"}:
+        if not decision_policy.enabled(board) and issue.severity == "major" and issue.kind in {"value", "requirement"}:
             move_objection(
                 board, issue, options[issue.option_id], "escalated", "program",
                 "该取舍影响用户目标或需求，需要人工裁决。",
@@ -288,6 +301,7 @@ def apply_revision(
     removed_issues = [
         issue for issue in board.objections if issue.option_id == new.id
         and issue.assumption_id and issue.assumption_id not in retained_assumptions
+        and issue.blocking_level != "P0"
     ]
     ledger.objection_history.extend(removed_issues)
     for issue in removed_issues:
@@ -328,9 +342,8 @@ def apply_revision(
         if decision.selected_option == new.id and decision.option_version == old.version:
             decision.status = "superseded"
     if board.proposal and board.proposal.option_id == new.id:
+        decision_policy.archive_reviews(board)
         board.proposal = None
-        board.signoffs.clear()
-        board.review_snapshot_hash = None
 
 
 def validate_review(board: Blackboard, issues: list[Objection], result: RevisionReview) -> None:
@@ -388,9 +401,13 @@ def update_objections(
                 action, rationale = "awaiting_evidence", "缺少与当前假设对应的支持性证据。"
             elif assumption and action in {"resolved", "rejected"}:
                 assumption.status = "supported"
-        if issue.kind in {"value", "requirement"} and issue.severity == "major":
+        if (not decision_policy.enabled(board)
+                and issue.kind in {"value", "requirement"} and issue.severity == "major"):
             action, rationale = "escalated", "新版本仍需由用户裁决此取舍。"
-        if action in {"resolved", "rejected"} and issue.severity == "major" and issue.kind in REVIEWABLE_KINDS:
+        if action in {"resolved", "rejected"} and issue.severity == "major" and (
+            issue.kind in REVIEWABLE_KINDS or issue.blocking_level == "P0"
+            or (decision_policy.enabled(board) and issue.kind != "factual")
+        ):
             if not (set(item.evidence_ids) & supported or grounded_revision(board, option, issue, item.revision_quote)):
                 action, rationale = "retained", "缺少与此异议直接关联的新版改动或支持性证据。"
         move_objection(

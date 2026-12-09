@@ -27,7 +27,11 @@ uv run --locked se-agents start examples/campus-study.md --workflow full
 
 ## 负责范围
 
-想法 → 框定 → 四角色独立发散 → 聚类 → 跨角色批判 → 分歧处理 → 评分 → 选方向 → 起草 Proposal → 签署 → 需求规格。
+想法 → 自主补全需求 → 四角色独立发散 → 约束筛查与候选比较 → 定向协商 → 冻结推荐版本 → 内部裁决 → 签署前预检 → 四角色可执行性审查 → 确认产品方向 → 需求规格。
+
+普通产品和技术取舍由系统处理。用户明确要求、推断和待验证假设有各自的来源记录。正式审查允许保留意见，硬性缺陷须修复或经独立复核排除。条件性规格保留待验证事项，并暂停进入实施设计。
+
+实现、兼容性说明与对照实验见[任务一收敛机制改造报告](../docs/assignment1-convergence.md)。
 
 ## 代码
 
@@ -36,6 +40,7 @@ uv run --locked se-agents start examples/campus-study.md --workflow full
 
 ## 依赖
 
+- `assignment1/decision_policy.py`、`assignment1/convergence.py`：异议分级、授权、内部裁决、预检和版本审查。
 - 依赖 `integration/` 中的共享模块（`schemas.py` 数据结构、`models.py` 模型调用、`presentation.py` 展示、`human.py` 人工校验）。
 - 由 `integration/workflow.py` 的 LangGraph 节点（`frame`、`diverge_*`、`cluster`、`critique`、`resolve`、`score`、`select`、`draft`、`signoff`）编排调用。
 

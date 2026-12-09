@@ -45,6 +45,19 @@ class DesignInterface(PlanningRecord):
     contract: Line
 
 
+class SpecificationDecisionContext(PlanningRecord):
+    option_id: str
+    option_version: int
+    execution_status: Literal["ready", "conditional"]
+    user_requirements: dict[str, str]
+    inferred_requirements: dict[str, str]
+    inference_reasons: dict[str, str]
+    hard_constraints: dict[str, str]
+    decision_ids: list[str]
+    accepted_risks: dict[str, str]
+    verification_conditions: dict[str, str]
+
+
 class DesignSpecification(PlanningRecord):
     title: Line
     overview: Line
@@ -53,6 +66,9 @@ class DesignSpecification(PlanningRecord):
     interfaces: list[DesignInterface] = Field(default_factory=list, max_length=48)
     constraints: list[Line] = Field(default_factory=list, max_length=16)
     assumptions: list[Line] = Field(default_factory=list, max_length=16)
+    decision_context: SpecificationDecisionContext | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
 
 
 class DevelopmentTask(PlanningRecord):
