@@ -1,0 +1,32 @@
+{
+  "title": "四则运算",
+  "overview": "在网页输入两个数值，执行加、减、乘、除并查看结果。",
+  "requirements": [
+    {
+      "id": "R-001",
+      "priority": "Must",
+      "description": "输入两个数值并选择加、减、乘、除。",
+      "acceptance": "输入 8 和 2，四种结果依次为 10、6、16、4。"
+    },
+    {
+      "id": "R-002",
+      "priority": "Must",
+      "description": "提示除数为零与无效输入。",
+      "acceptance": "除以零或留空时显示错误，修正输入后可继续计算。"
+    }
+  ],
+  "modules": [
+    {
+      "id": "MOD-01",
+      "name": "计算器",
+      "responsibility": "输入、计算与错误反馈。",
+      "requirement_ids": [
+        "R-001",
+        "R-002"
+      ]
+    }
+  ],
+  "constraints": [
+    "使用原生 HTML、CSS 和 JavaScript。"
+  ]
+}

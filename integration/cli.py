@@ -106,9 +106,16 @@ def main() -> None:
     export = commands.add_parser("export")
     export.add_argument("run_id")
     export.add_argument("--format", choices=["markdown", "json"], default="markdown")
+    handoff = commands.add_parser("inspect-handoff", help="检查作业二交接目录是否可进入作业三验收")
+    handoff.add_argument("directory", type=Path)
     args = parser.parse_args()
-    service = Service(args.data_dir)
     try:
+        if args.command == "inspect-handoff":
+            from assignment3.handoff import inspect_handoff
+
+            print(json.dumps(inspect_handoff(args.directory), ensure_ascii=False, indent=2))
+            return
+        service = Service(args.data_dir)
         if args.command == "start":
             config = configured_model().model_copy(update={
                 "workflow_mode": args.workflow, "max_parallel_tasks": args.max_parallel,

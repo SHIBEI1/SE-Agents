@@ -1,28 +1,31 @@
 """Browser entry point for importing and reviewing a product specification."""
-from datetime import datetime, timezone
 import hashlib
 import json
 import os
 import sqlite3
 from contextlib import closing
+from datetime import datetime, timezone
 from pathlib import Path
 
 import streamlit as st
-from pydantic import ValidationError
 
-from integration.planning import DesignSpecification
 from orchestrator.agent import ModelRequestError
+from orchestrator.contracts import ContractError, parse_design_spec
 from orchestrator.plan import PlanError, validate_plan
 from orchestrator.quality import metrics, quality_decompose
-
 
 st.set_page_config(page_title="作业二 · 任务编排", layout="wide")
 st.title("作业二 · 从产品规格到任务计划")
 st.caption("分解 Agent → 审核 Agent ↔ 修订 Agent → 人工批准 → 执行 Agent 与任务验收")
+sample = Path(os.environ.get("HOMEWORK2_SAMPLE_SPEC") or
+              Path(__file__).resolve().parents[2] / "specs" / "arithmetic-design.json")
 source = st.radio("输入来源", ["四则运算示例", "上传自己的 JSON"], horizontal=True)
 if source == "四则运算示例":
-    sample = Path(os.environ["HOMEWORK2_SAMPLE_SPEC"])
-    raw = sample.read_bytes()
+    try:
+        raw = sample.read_bytes()
+    except OSError as exc:
+        st.error(f"无法读取示例规格：{exc}")
+        st.stop()
     st.download_button("下载示例规格 JSON", raw, sample.name, mime="application/json")
 else:
     uploaded = st.file_uploader("上传产品规格 JSON", type=["json"])
@@ -31,40 +34,40 @@ else:
     raw = uploaded.getvalue()
 
 try:
-    spec = DesignSpecification.model_validate_json(raw)
-except ValidationError as exc:
-    st.error("规格格式有误，请参照示例 JSON。")
-    st.json([{"字段": ".".join(map(str, error["loc"])), "原因": error["msg"]}
-             for error in exc.errors(include_input=False)])
+    spec = parse_design_spec(raw)
+except ContractError as exc:
+    st.error(str(exc))
     st.stop()
 
-st.subheader(spec.title)
-st.write(spec.overview)
-st.dataframe([{"编号": r.id, "优先级": r.priority,
-               "需求": r.description, "验收条件": r.acceptance}
-              for r in spec.requirements], hide_index=True)
+st.subheader(spec["spec"]["title"])
+if overview := spec.get("extensions", {}).get("overview"):
+    st.write(overview)
+st.dataframe([{"编号": r["id"], "优先级": r["priority"],
+               "需求": r["description"], "验收条件": r["acceptance"]}
+              for r in spec["requirements"]], hide_index=True)
 with st.expander("查看完整规格"):
-    st.json(spec.model_dump())
+    st.json(spec)
 
-signature = hashlib.sha256(raw).hexdigest()
+signature = spec["spec"]["content_hash"]
+specification = json.dumps(spec, ensure_ascii=False, indent=2)
 rounds = st.slider("最多自动修订次数", 0, 3, 1)
-st.caption("点击后将规格发送给 DeepSeek。每轮会显示审核结果，可能需要等待数分钟。")
-if st.button("交给 DeepSeek 分解并审核", type="primary"):
+st.caption("点击后将规格发送给已配置的模型。每轮会显示审核结果，可能需要等待数分钟。")
+if st.button("生成并审核任务计划", type="primary"):
     st.session_state.pop("review_result", None)
     with st.spinner("LangGraph 正在调度分解与审核…"):
         try:
-            result = quality_decompose(spec.model_dump_json(indent=2), max_revisions=rounds)
+            result = quality_decompose(specification, max_revisions=rounds)
             st.session_state["review_result"] = (signature, result)
-        except (ModelRequestError, PlanError, OSError) as exc:
+        except (ContractError, ModelRequestError, PlanError, OSError) as exc:
             st.error(str(exc))
 
-archive = Path(os.environ["HOMEWORK2_SAMPLE_SPEC"]).with_name("arithmetic-review-bundle.json")
+archive = sample.with_name("arithmetic-review-bundle.json")
 if source == "四则运算示例" and archive.is_file():
     if st.button("载入已有的 86→88 分审核记录"):
         try:
             bundle = json.loads(archive.read_text(encoding="utf-8-sig"))
             validate_plan(bundle["plan"])
-            original = DesignSpecification.model_validate_json(bundle["plan"]["specification"])
+            original = parse_design_spec(bundle["plan"]["specification"])
             if original != spec:
                 raise PlanError("审核记录对应的规格与当前规格不一致")
             st.session_state["review_result"] = (signature, bundle)
@@ -79,11 +82,11 @@ if saved and saved[0] == signature:
             with st.spinner("正在修订候选计划并重新评分…"):
                 try:
                     revised = quality_decompose(
-                        spec.model_dump_json(indent=2), max_revisions=1, previous=result
+                        specification, max_revisions=1, previous=result
                     )
                     st.session_state["review_result"] = (signature, revised)
                     st.rerun()
-                except (ModelRequestError, PlanError, OSError) as exc:
+                except (ContractError, ModelRequestError, PlanError, OSError) as exc:
                     st.error(str(exc))
     st.subheader("任务计划")
     st.dataframe([
@@ -102,16 +105,17 @@ if saved and saved[0] == signature:
     coverage = metrics(plan)
     missing = sorted(set(coverage["missing_implementation"]) |
                      set(coverage["missing_verification"]))
-    valid = set(plan["requirement_ids"]) == {r.id for r in spec.requirements} and not missing
+    valid = set(plan["requirement_ids"]) == {r["id"] for r in spec["requirements"]} and not missing
     if not valid:
         st.error("需求编号或实现、验证覆盖不符合规格。请退回修订。")
     elif result["status"] == "needs_manual":
         st.warning("模型评分未达阈值。请核对审核意见，填写理由后决定是否批准。")
 
     decision_key = "decision-" + hashlib.sha256(json.dumps(result, sort_keys=True).encode()).hexdigest()
-    db_path = archive.with_name("plan-approvals.sqlite3")
+    db_path = Path(os.environ.get("SE_AGENTS_DATA_DIR", "data")) / "homework2-plan-approvals.sqlite3"
 
     def approval_record(value=None):
+        db_path.parent.mkdir(parents=True, exist_ok=True)
         with closing(sqlite3.connect(db_path)) as db, db:
             db.execute("CREATE TABLE IF NOT EXISTS approvals (id TEXT PRIMARY KEY, payload TEXT NOT NULL)")
             if value is not None:

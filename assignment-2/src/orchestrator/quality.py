@@ -3,6 +3,7 @@ import json
 import re
 
 from .agent import decompose, request_json
+from .contracts import parse_design_spec
 from .plan import PlanError, validate_plan
 
 DIMENSIONS = {"coverage", "granularity", "description", "acceptance", "duplication"}
@@ -53,6 +54,7 @@ def quality_decompose(specification, max_revisions=3, threshold=90, *, previous=
     if not 0 <= max_revisions <= 3 or not 0 <= threshold <= 100:
         raise PlanError("修订次数须为 0–3，评分阈值须为 0–100")
     from typing import TypedDict
+
     from langgraph.graph import END, START, StateGraph
 
     class ReviewState(TypedDict, total=False):
@@ -61,15 +63,18 @@ def quality_decompose(specification, max_revisions=3, threshold=90, *, previous=
         history: list
         status: str
 
+    if specification.lstrip("\ufeff \t\r\n").startswith("{"):
+        expected = {row["id"] for row in parse_design_spec(specification)["requirements"]}
+    else:
+        expected = set(re.findall(r"\bR-\d+\b", specification))
     prior = previous["history"] if previous is not None else []
     last_round = max_revisions + max(0, len(prior) - 1)
 
     def decompose_node(state):
         plan = decompose(specification)
-        explicit = set(re.findall(r"\bR-\d+\b", specification))
         return {"plan": plan, "history": [],
                 "identity": (plan.get("plan_id"), plan.get("spec_id"),
-                             explicit or set(plan["requirement_ids"]))}
+                             expected or set(plan["requirement_ids"]))}
 
     def review_node(state):
         plan = state["plan"]
@@ -116,7 +121,7 @@ def quality_decompose(specification, max_revisions=3, threshold=90, *, previous=
             raise PlanError("续审需要有效的上一轮计划和至少一次修订")
         seed = {"plan": plan, "history": prior,
                 "identity": (plan.get("plan_id"), plan.get("spec_id"),
-                             set(re.findall(r"\bR-\d+\b", specification)) or set(plan["requirement_ids"]))}
+                             expected or set(plan["requirement_ids"]))}
         graph.add_edge(START, "revise")
     graph.add_edge("decompose", "review")
     graph.add_conditional_edges("review", lambda state: state["status"], {

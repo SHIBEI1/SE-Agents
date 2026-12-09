@@ -2,10 +2,11 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
-import pytest
-
+import orchestrator.agent as agent
 import orchestrator.agent_executor as agent_executor
+import pytest
 from orchestrator.agent import ModelRequestError
 from orchestrator.engine import Orchestrator, TaskStatus
 from orchestrator.plan import PlanError, load_plan
@@ -13,8 +14,39 @@ from orchestrator.plan import PlanError, load_plan
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def test_model_adapter_uses_workspace_compatible_endpoint(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("MODEL_API_KEY", "test-credential")
+    monkeypatch.setenv("MODEL_BASE_URL", "https://example.invalid/v1")
+    monkeypatch.setenv("MODEL_NAME", "test-model")
+    options = {}
+
+    def complete(**kwargs):
+        options.update(kwargs)
+        return SimpleNamespace(choices=[
+            SimpleNamespace(finish_reason="stop", message=SimpleNamespace(content='{"ok":true}'))
+        ])
+
+    class Client:
+        def __init__(self, **kwargs):
+            options.update(kwargs)
+            self.chat = SimpleNamespace(completions=SimpleNamespace(create=complete))
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            return None
+
+    monkeypatch.setattr(agent, "OpenAI", Client)
+    assert agent.request_json("test") == {"ok": True}
+    assert options["base_url"] == "https://example.invalid/v1"
+    assert options["model"] == "test-model"
+    assert options["response_format"] == {"type": "json_object"}
+
+
 def todo_engine(tmp_path: Path) -> tuple[Orchestrator, dict]:
-    plan = load_plan(ROOT / "data" / "todo-plan.json")
+    plan = load_plan(Path(__file__).with_name("fixtures") / "todo-plan.json")
     return Orchestrator(plan, tmp_path / "todo.sqlite3"), plan
 
 

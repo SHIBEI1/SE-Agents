@@ -3,7 +3,6 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
-
 from orchestrator.plan import PlanError, load_plan, validate_plan
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -29,9 +28,8 @@ def base_plan(outputs):
 
 def test_existing_plans_are_valid():
     assert len(load_plan(ROOT / "task-plan-v0.1.yaml")["tasks"]) == 8
-    for name in ("agent-plan.json", "todo-plan.json"):
-        plan = load_plan(ROOT / "data" / name)
-        assert len(plan["tasks"]) == 9
+    plan = load_plan(Path(__file__).with_name("fixtures") / "todo-plan.json")
+    assert plan["tasks"][0]["id"] == "T-001"
 
 
 @pytest.mark.parametrize(

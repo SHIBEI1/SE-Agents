@@ -18,11 +18,13 @@ from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+from integration.planning import DesignSpecification, validate_spec
+
 from .engine import Orchestrator, TaskStatus
-from .plan import PlanError
 
 CONTRACT_VERSION = "0.1"
-REQUIREMENT_ID = re.compile(r"^R-[0-9]{3}$")
+REFERENCE_ID = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,39}$")
+REQUIREMENT_ID = re.compile(r"^R-[0-9]{3}$")  # Legacy Markdown conventions.
 MODULE_ID = re.compile(r"^MOD-[0-9]{2,3}$")
 INTERFACE_ID = re.compile(r"^IF-[0-9]{3}$")
 PRIORITIES = {"Must", "Should", "Could"}
@@ -90,11 +92,11 @@ def validate_design_spec(data: Any) -> dict[str, Any]:
     for index, item in enumerate(requirements):
         _require(isinstance(item, dict), f"requirements[{index}] 必须是对象")
         req_id = item.get("id")
-        _require(isinstance(req_id, str) and REQUIREMENT_ID.fullmatch(req_id), f"需求编号格式错误：{req_id!r}")
+        _require(isinstance(req_id, str) and REFERENCE_ID.fullmatch(req_id), f"需求编号格式错误：{req_id!r}")
         _require(req_id not in seen, f"需求编号重复：{req_id}")
         seen.add(req_id)
         priority = item.get("priority")
-        _require(priority in PRIORITIES, f"{req_id} 的 priority 必须是 Must/Should/Could")
+        _require(isinstance(priority, str) and priority in PRIORITIES, f"{req_id} 的 priority 必须是 Must/Should/Could")
         for field in ("description", "acceptance"):
             _require(
                 isinstance(item.get(field), str) and item[field].strip(),
@@ -103,7 +105,7 @@ def validate_design_spec(data: Any) -> dict[str, Any]:
         normalized_requirements.append(dict(item))
 
     constraints = data.get("constraints")
-    _require(isinstance(constraints, list) and constraints, "constraints 必须是非空数组")
+    _require(isinstance(constraints, list), "constraints 必须是数组")
     _require(
         all(isinstance(item, str) and item.strip() for item in constraints),
         "constraints 的每一项都必须是非空字符串",
@@ -113,24 +115,30 @@ def validate_design_spec(data: Any) -> dict[str, Any]:
     module_ids = set()
     for module in modules:
         _require(isinstance(module, dict), "modules 的每一项必须是对象")
-        _require(isinstance(module.get("id"), str) and MODULE_ID.fullmatch(module["id"]), "模块编号必须为 MOD-xx")
+        _require(isinstance(module.get("id"), str) and REFERENCE_ID.fullmatch(module["id"]), "模块编号格式错误")
         _require(module["id"] not in module_ids, f"模块编号重复：{module['id']}")
         module_ids.add(module["id"])
         _require(isinstance(module.get("requirement_ids"), list) and module["requirement_ids"], f"{module['id']} 缺少需求引用")
         _require(
-            all(req in seen for req in module["requirement_ids"]),
+            all(isinstance(req, str) and req in seen for req in module["requirement_ids"]),
             f"{module['id']} 引用了不存在的需求",
         )
     interfaces = data.get("interfaces", [])
     _require(isinstance(interfaces, list), "interfaces 必须是数组")
+    interface_ids = set()
     for interface in interfaces:
         _require(isinstance(interface, dict), "interfaces 的每一项必须是对象")
         _require(
-            isinstance(interface.get("id"), str) and INTERFACE_ID.fullmatch(interface["id"]),
-            "接口编号必须为 IF-xxx",
+            isinstance(interface.get("id"), str) and REFERENCE_ID.fullmatch(interface["id"]),
+            "接口编号格式错误",
         )
-        for endpoint in ("provider", "consumer"):
-            _require(interface.get(endpoint) in module_ids, f"{interface['id']} 的 {endpoint} 不是有效模块")
+        _require(interface["id"] not in interface_ids, f"接口编号重复：{interface['id']}")
+        interface_ids.add(interface["id"])
+        consumer, provider = interface.get("consumer"), interface.get("provider")
+        _require(isinstance(consumer, str) and consumer in module_ids, f"{interface['id']} 的 consumer 不是有效模块")
+        _require("provider" in interface and (provider is None or isinstance(provider, str)
+                                             and provider in module_ids),
+                 f"{interface['id']} 的 provider 不是有效模块或外部端点")
         _require(isinstance(interface.get("contract"), str) and interface["contract"].strip(), f"{interface['id']} 缺少契约描述")
 
     normalized = dict(data)
@@ -138,11 +146,45 @@ def validate_design_spec(data: Any) -> dict[str, Any]:
     normalized.setdefault("constraints", constraints)
     normalized.setdefault("modules", modules)
     normalized.setdefault("interfaces", interfaces)
-    normalized["spec"] = dict(spec)
+    normalized["spec"] = {key: value for key, value in spec.items() if key != "content_hash"}
     normalized["spec"]["content_hash"] = content_hash(
         {key: value for key, value in normalized.items() if key != "schema_version"}
     )
     return normalized
+
+
+def parse_design_spec(data: str | bytes) -> dict[str, Any]:
+    try:
+        if isinstance(data, bytes):
+            data = data.decode("utf-8-sig")
+        value = json.loads(data.lstrip("\ufeff"))
+        if isinstance(value, dict) and "schema_version" in value:
+            return validate_design_spec(value)
+        native = DesignSpecification.model_validate(value)
+        validate_spec(native)
+    except (UnicodeError, ValueError) as exc:
+        raise ContractError(f"设计规格无效：{exc}") from exc
+    fields = native.model_dump(mode="json")
+    identity = content_hash(fields).split(":")[1][:16]
+    project_id = f"project-{identity}"
+    extensions = {"overview": native.overview}
+    if native.decision_context:
+        extensions["decision_context"] = fields["decision_context"]
+    return validate_design_spec({
+        "schema_version": CONTRACT_VERSION,
+        "project": {"project_id": project_id, "project_name": native.title},
+        "spec": {"spec_id": f"DS-{identity}", "spec_version": 1, "title": native.title},
+        "requirements": fields["requirements"],
+        "modules": fields["modules"],
+        "interfaces": [
+            {"id": item.id, "name": item.name, "consumer": item.source_module,
+             "provider": item.target_module, "contract": item.contract}
+            for item in native.interfaces
+        ],
+        "constraints": fields["constraints"],
+        "assumptions": fields["assumptions"],
+        "extensions": extensions,
+    })
 
 
 def _priority(text: str) -> str:
@@ -255,11 +297,7 @@ def load_design_spec(path: str | Path, *, project_id: str | None = None, project
     if not source.is_file():
         raise ContractError(f"找不到设计规格文件：{source}")
     if source.suffix.lower() == ".json":
-        try:
-            data = json.loads(source.read_text(encoding="utf-8-sig"))
-        except json.JSONDecodeError as exc:
-            raise ContractError(f"设计规格不是有效 JSON：{exc}") from exc
-        return validate_design_spec(data)
+        return parse_design_spec(source.read_bytes())
     markdown = source.read_text(encoding="utf-8-sig")
     stem = re.sub(r"[^A-Za-z0-9._-]+", "-", source.stem).strip("-") or "project"
     return design_spec_from_markdown(
@@ -325,6 +363,8 @@ def build_handoff(
 ) -> Path:
     """Write manifest/spec/plan/execution and copy available artifacts."""
     spec = validate_design_spec(spec)
+    _require(set(plan["requirement_ids"]) == {row["id"] for row in spec["requirements"]},
+             "计划需求编号与交接规格不一致")
     out = Path(output_dir)
     artifacts_dir = out / "artifacts"
     reports_dir = out / "reports"
@@ -340,6 +380,7 @@ def build_handoff(
     execution_tasks: dict[str, Any] = {}
     for task in plan["tasks"]:
         task_id = task["id"]
+        _require(bool(REFERENCE_ID.fullmatch(task_id)), "交接包任务编号不符合规格")
         record = records[task_id]
         artefacts = []
         evidence_source = Path(record.result) if record.result else None
@@ -353,25 +394,27 @@ def build_handoff(
             target.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(evidence_source, target / "evidence.json")
             for relative in evidence.get("files", []):
-                source = evidence_source.parent / relative
-                if source.is_file():
-                    destination = target / relative
-                    destination.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copyfile(source, destination)
-                    digest = evidence.get("sha256", {}).get(relative)
-                    artefacts.append(
-                        {
-                            "path": (Path("artifacts") / task_id / f"attempt-{attempt}" / relative).as_posix(),
-                            "sha256": digest or hashlib.sha256(destination.read_bytes()).hexdigest(),
-                            "kind": "code" if relative.endswith((".py", ".js", ".html", ".css")) else "doc",
-                        }
-                    )
+                _require(relative in task["outputs"], f"{task_id} 包含未列入计划的产物")
+                source = verified_artifact_path(evidence_source.parent, relative)
+                contents = source.read_bytes()
+                digest = hashlib.sha256(contents).hexdigest()
+                recorded = evidence.get("sha256", {}).get(relative)
+                _require(record.status != TaskStatus.DONE or recorded == digest,
+                         f"{task_id} 的已验收产物校验失败：{relative}")
+                destination = target / relative
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                destination.write_bytes(contents)
+                artefacts.append({
+                    "path": destination.relative_to(out).as_posix(),
+                    "sha256": digest,
+                    "kind": "code" if relative.endswith((".py", ".js", ".html", ".css")) else "doc",
+                })
         reviewer, accepted_at = _accepted_record(events, task_id)
         execution_tasks[task_id] = {
             "status": record.status.value,
             "attempts": record.attempts,
             "artefacts": artefacts,
-            "evidence": (Path("artifacts") / task_id / f"attempt-{record.attempts}" / "evidence.json").as_posix()
+            "evidence": (target / "evidence.json").relative_to(out).as_posix()
             if artefacts
             else None,
             "accepted_by": reviewer,
@@ -458,11 +501,17 @@ def validate_handoff_manifest(data: Any) -> None:
     _require(data["files"].get("plan") == "plan.json", "manifest files.plan 必须指向 plan.json")
     _require(data["files"].get("execution") == "execution.json", "manifest files.execution 必须指向 execution.json")
     _require(data["handoff"].get("target") == "homework3", "manifest target 必须是 homework3")
+    _require(type(data["handoff"].get("ready")) is bool, "manifest handoff.ready 必须为布尔值")
 
 
 def verified_artifact_path(root: Path, manifest_path: str) -> Path:
     """Resolve an artifact path from the package without escaping the package."""
-    path = (root / PurePosixPath(manifest_path)).resolve()
-    if not path.is_relative_to(root.resolve()) or not path.is_file():
+    _require(isinstance(manifest_path, str) and bool(manifest_path.strip())
+             and "\\" not in manifest_path and ":" not in manifest_path,
+             f"交接包中的产物路径无效：{manifest_path}")
+    relative = PurePosixPath(manifest_path)
+    path = (root / relative).resolve()
+    if (relative.is_absolute() or ".." in relative.parts
+            or not path.is_relative_to(root.resolve()) or not path.is_file()):
         raise ContractError(f"交接包中的产物路径无效：{manifest_path}")
     return path
