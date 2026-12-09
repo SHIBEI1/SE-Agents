@@ -262,6 +262,7 @@ def stages(store, run, *, build=False):
             calls_by_stage.setdefault(call["task"].partition(":")[0], []).append(call)
     result = []
     active_stage = None
+    preparing_report = False
     for index, event in enumerate(events):
         kind = event["kind"]
         phase = event["stage"]
@@ -271,7 +272,11 @@ def stages(store, run, *, build=False):
                 # Skip the preliminary report marker when chapter generation immediately follows.
                 next_event = events[index + 1] if index + 1 < len(events) else {}
                 next_stage = next_event.get("stage") or STAGE_BY_LABEL.get(next_event.get("detail"))
-                if phase == "technical_report" and (next_stage or "").startswith("report_"):
+                preparing_report = phase == "technical_report" and (
+                    (next_stage or "").startswith("report_")
+                    or (state == "running" and current == phase and active_stage != "report_review")
+                )
+                if preparing_report:
                     active_stage = phase
                     continue
                 if not build or phase.startswith("project_"):
@@ -319,7 +324,8 @@ def stages(store, run, *, build=False):
                 step["state"] = state
             break
     else:
-        if state in {"running", "waiting", "failed", "stopped"} and current in STAGES:
+        if (state in {"running", "waiting", "failed", "stopped"} and current in STAGES
+                and not preparing_report):
             if not build or current.startswith("project_"):
                 result.append((current, phase_node(current, state, detail=run["error"] or "")))
     return result
@@ -376,7 +382,8 @@ def workflow_graph(store, run, board, config):
         if config.technical_mode and config.workflow_mode == "legacy":
             visited = {phase for phase, _ in report_stages}
             last = max((i for i, phase in enumerate(REPORT_STEPS) if phase in visited), default=-1)
-            report.extend(phase_node(phase) for phase in REPORT_STEPS[last + 1:])
+            report.extend(phase_node(phase) for phase in REPORT_STEPS[last + 1:]
+                          if phase != "technical_report")
     report = expand_divergence(store, report_run, report)
 
     if build or (board.technical_report and config.workflow_mode == "legacy"):
@@ -429,8 +436,11 @@ def workflow_graph(store, run, board, config):
     }
 
 
-def render_workflow_graph(store, run, board, config):
+def render_workflow_canvas():
+    st.html(Path(__file__).with_name("flow_canvas.html"), unsafe_allow_javascript=True)
+
+
+def render_workflow_data(store, run, board, config):
     graph = workflow_graph(store, run, board, config)
-    template = Path(__file__).with_name("flow_canvas.html").read_text(encoding="utf-8")
     data = escape(json.dumps(graph, ensure_ascii=False), quote=True)
-    st.html(template.replace("__FLOW_DATA__", data), unsafe_allow_javascript=True)
+    st.html(f'<span data-workflow-snapshot="{data}" hidden></span>')

@@ -112,7 +112,7 @@
 .workflow-inspector p { margin: .35rem 0 0; white-space: pre-wrap; overflow-wrap: anywhere; }
 .workflow-inspector[hidden] { display: none; }
 </style>
-<section class="workflow-canvas" aria-label="项目工作流画布" data-flow="__FLOW_DATA__">
+<section class="workflow-canvas" aria-label="项目工作流画布">
     <div class="workflow-toolbar">
         <button type="button" data-action="out" aria-label="缩小">−</button>
         <output aria-label="当前缩放">100%</output>
@@ -132,14 +132,14 @@
 </section>
 <script>
 (() => {
-    const canvas = document.querySelector(".workflow-canvas");
-    if (!canvas) return;
-    const graph = JSON.parse(canvas.dataset.flow);
+    const canvas = document.querySelector(".st-key-build-panel-body .workflow-canvas");
+    if (!canvas || canvas.workflowView) return;
     const viewport = canvas.querySelector(".workflow-viewport");
     const world = canvas.querySelector(".workflow-world");
     const output = canvas.querySelector("output");
     const inspector = canvas.querySelector(".workflow-inspector");
     const panel = canvas.closest("main");
+    const body = canvas.closest(".st-key-build-panel-body");
     const labels = {
         completed: "已完成", visited: "已进入", pending: "待执行", running: "运行中",
         waiting: "等待你确认", warning: "待复核", failed: "失败", stopped: "已中断", skipped: "未运行"
@@ -147,17 +147,13 @@
 
     // Store the camera on the page so Streamlit's live refresh cannot reset the view.
     const cameras = panel.workflowCameras ??= new Map();
-    if (!cameras.has(graph.id)) cameras.set(graph.id, {x: null, y: 30, zoom: 1, selected: null});
-    const camera = cameras.get(graph.id);
-    canvas.workflowListeners?.abort();
+    let graph;
+    let camera;
+    let snapshot;
+    let steps = [];
     const listeners = new AbortController();
-    canvas.workflowListeners = listeners;
     const options = {signal: listeners.signal};
-    const steps = graph.groups.flatMap(group => group.nodes);
-    canvas.workflowView = {camera, viewport, paint};
-    if (panel.workflowDrag?.camera === camera && panel.workflowDrag.active && panel.workflowDrag.moved) {
-        viewport.dataset.dragging = "";
-    }
+    canvas.workflowView = {get camera() { return camera; }, viewport, paint};
 
     function paint() {
         world.style.transform = `translate(${camera.x}px, ${camera.y}px) scale(${camera.zoom})`;
@@ -219,35 +215,60 @@
     const rowGap = 60;
     const positions = new Map();
     const buttons = new Map();
-    const nodeData = new Map(steps.map(step => [step.id, step]));
+    const nodeData = new Map();
     const groupViews = [];
     const svgNS = "http://www.w3.org/2000/svg";
     const edges = document.createElementNS(svgNS, "svg");
     edges.classList.add("workflow-edges");
-    world.replaceChildren();
-    world.append(edges);
-    for (const group of graph.groups) {
-        const section = document.createElement("div");
-        section.className = "workflow-group";
-        const heading = document.createElement("h3");
-        heading.textContent = group.title;
-        section.append(heading);
-        groupViews.push({group, heading});
-        for (const step of group.nodes) {
-            const button = document.createElement("button");
-            button.type = "button";
-            button.className = "workflow-node";
-            button.dataset.state = step.state;
-            button.dataset.node = step.id;
-            buttons.set(step.id, button);
-            const title = document.createElement("strong");
-            const status = document.createElement("span");
-            title.textContent = step.title;
-            status.textContent = describe(step);
-            button.append(title, status);
-            section.append(button);
+    function updateGraph() {
+        const data = body.querySelector("[data-workflow-snapshot]")?.dataset.workflowSnapshot;
+        if (!data || data === snapshot) return;
+        snapshot = data;
+        graph = JSON.parse(data);
+        if (!cameras.has(graph.id)) {
+            cameras.set(graph.id, {x: null, y: 30, zoom: 1, selected: null});
         }
-        world.append(section);
+        camera = cameras.get(graph.id);
+        viewport.toggleAttribute("data-dragging", Boolean(
+            panel.workflowDrag?.camera === camera && panel.workflowDrag.active && panel.workflowDrag.moved
+        ));
+        steps = graph.groups.flatMap(group => group.nodes);
+        const focused = document.activeElement?.dataset.node;
+        const sections = document.createDocumentFragment();
+        nodeData.clear();
+        buttons.clear();
+        groupViews.length = 0;
+        for (const group of graph.groups) {
+            const section = document.createElement("div");
+            section.className = "workflow-group";
+            const heading = document.createElement("h3");
+            heading.textContent = group.title;
+            section.append(heading);
+            groupViews.push({group, heading});
+            for (const step of group.nodes) {
+                const button = document.createElement("button");
+                button.type = "button";
+                button.className = "workflow-node";
+                button.dataset.state = step.state;
+                button.dataset.node = step.id;
+                buttons.set(step.id, button);
+                nodeData.set(step.id, step);
+                const title = document.createElement("strong");
+                const status = document.createElement("span");
+                title.textContent = step.title;
+                status.textContent = describe(step);
+                button.append(title, status);
+                section.append(button);
+            }
+            sections.append(section);
+        }
+        world.replaceChildren(edges, sections);
+        layout();
+        showSelection();
+        buttons.get(focused)?.focus({preventScroll: true});
+        if (viewport.clientWidth > 32 && camera.x == null) reset(false, true);
+        else if (viewport.clientWidth > 32 && camera.fit) reset(true);
+        else if (camera.x != null) paint();
     }
 
     function drawEdge(edge, index, outside) {
@@ -355,25 +376,29 @@
         edges.replaceChildren();
         graph.edges.forEach((edge, index) => drawEdge(edge, index, right));
     }
-    layout();
-    showSelection();
-    if (camera.x == null && viewport.clientWidth > 32) reset(false, true);
-    else paint();
     const resize = new ResizeObserver(() => {
-        if (!canvas.isConnected) {
-            resize.disconnect();
-            listeners.abort();
-            return;
-        }
-        if (!viewport.clientWidth || !viewport.clientHeight) return;
+        if (!graph || !viewport.clientWidth || !viewport.clientHeight) return;
         layout();
         if (camera.x == null && viewport.clientWidth > 32) reset(false, true);
         else if (camera.fit) reset(true);
     });
     resize.observe(viewport);
-    listeners.signal.addEventListener("abort", () => resize.disconnect(), {once: true});
+    const updates = new MutationObserver(() => {
+        if (!canvas.isConnected) {
+            updates.disconnect();
+            resize.disconnect();
+            listeners.abort();
+            return;
+        }
+        updateGraph();
+    });
+    updates.observe(panel, {
+        childList: true, subtree: true, attributes: true, attributeFilter: ["data-workflow-snapshot"],
+    });
+    updateGraph();
 
     canvas.addEventListener("click", event => {
+        if (!camera) return;
         const action = event.target.closest("button")?.dataset.action;
         if (action === "fit" || action === "start") {
             camera.fit = action === "fit";
@@ -393,20 +418,22 @@
     }, options);
 
     viewport.addEventListener("wheel", event => {
+        if (!camera) return;
         event.preventDefault();
         const bounds = viewport.getBoundingClientRect();
         zoom(Math.exp(-event.deltaY * .002), event.clientX - bounds.left, event.clientY - bounds.top);
     }, {...options, passive: false});
 
     viewport.addEventListener("pointerdown", event => {
-        if (event.button !== 0 || !event.isPrimary || panel.workflowDrag?.active) return;
-        // The Streamlit fragment can replace the canvas while the pointer is held down.
-        const drag = {camera, active: true, moved: false};
+        if (!camera || event.button !== 0 || !event.isPrimary || panel.workflowDrag?.active) return;
+        // Keep the gesture tied to its original task across view updates.
+        const dragCamera = camera;
+        const drag = {camera: dragCamera, active: true, moved: false};
         panel.workflowDrag = drag;
         const pointer = event.pointerId;
         const {clientX: startX, clientY: startY} = event;
-        const originX = camera.x;
-        const originY = camera.y;
+        const originX = dragCamera.x;
+        const originY = dragCamera.y;
         const gesture = new AbortController();
         const dragOptions = {capture: true, signal: gesture.signal};
         const currentView = () => panel.querySelector(".workflow-canvas")?.workflowView;
@@ -414,12 +441,12 @@
             gesture.abort();
             drag.active = false;
             const view = currentView();
-            if (view?.camera === camera) delete view.viewport.dataset.dragging;
+            if (view?.camera === dragCamera) delete view.viewport.dataset.dragging;
         };
         window.addEventListener("pointermove", move => {
             if (move.pointerId !== pointer) return;
             const view = currentView();
-            if (!move.buttons || view?.camera !== camera || !view.viewport.clientWidth) {
+            if (!move.buttons || view?.camera !== dragCamera || !view.viewport.clientWidth) {
                 finish();
                 return;
             }
@@ -428,9 +455,9 @@
             if (!drag.moved && Math.hypot(dx, dy) < 4) return;
             drag.moved = true;
             view.viewport.dataset.dragging = "";
-            camera.x = originX + dx;
-            camera.y = originY + dy;
-            camera.fit = false;
+            dragCamera.x = originX + dx;
+            dragCamera.y = originY + dy;
+            dragCamera.fit = false;
             view.paint();
         }, dragOptions);
         for (const type of ["pointerup", "pointercancel"]) {
@@ -443,7 +470,7 @@
         }, dragOptions);
     }, options);
     viewport.addEventListener("keydown", event => {
-        if (event.target !== viewport) return;
+        if (!camera || event.target !== viewport) return;
         const offsets = {ArrowLeft: [50, 0], ArrowRight: [-50, 0], ArrowUp: [0, 50], ArrowDown: [0, -50]};
         if (!Object.hasOwn(offsets, event.key)) return;
         event.preventDefault();

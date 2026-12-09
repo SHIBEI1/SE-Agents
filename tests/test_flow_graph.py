@@ -123,3 +123,35 @@ def test_build_edges_distinguish_serial_files_dependencies_and_rework(tmp_path):
             ("首次验收", "定位运行失败并规划修复", "验收失败")} <= named_edges(graph, "taken")
     assert ("确认实现方向", "停止构建", "用户选择停止") in named_edges(graph, "possible")
     assert ("修订文件并复审", "运行项目验收", None) in named_edges(graph, "possible")
+
+
+def test_report_summary_is_hidden_until_the_real_aggregation_stage(tmp_path):
+    store = Service(tmp_path).store
+    config = RunConfig(technical_mode=True)
+    board = Blackboard(idea="校园报修")
+    run = store.create(board, config)
+    store.begin(run)
+
+    def report_states():
+        graph = workflow_graph(store, store.run(run), board, config)
+        return {step["title"]: step["state"] for step in graph["groups"][0]["nodes"]}
+
+    store.set_stage(run, "design_clarify")
+    store.set_stage(run, "technical_report")
+    assert "汇总技术报告" not in report_states()
+    for stage in ("report_scope", "report_architecture", "report_delivery", "report_tests",
+                  "report_review"):
+        store.set_stage(run, stage)
+        states = report_states()
+        assert "汇总技术报告" not in states
+        assert "项目方案已生成" not in states
+
+    store.set_stage(run, "technical_report")
+    assert report_states()["汇总技术报告"] == "running"
+    assert "项目方案已生成" not in report_states()
+
+    board.technical_report = TechnicalReport(model="测试", sections={"范围": "报修和查询"})
+    store.publish(run, 0, "technical_report", board)
+    store.finish(run, "completed")
+    states = report_states()
+    assert states["汇总技术报告"] == states["项目方案已生成"] == "completed"
