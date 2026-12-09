@@ -50,15 +50,16 @@ uv run python -m orchestrator.dashboard --plan D:/demo/arithmetic-approved-plan.
 
 ### 命令行备用入口
 
-从 `assignment-2/` 运行。`scripts/run.ps1` 默认使用当前环境的 `python`，可通过 `HOMEWORK2_PYTHON` 指定解释器。
+从 `assignment-2/` 运行，并把 `src` 加入 `PYTHONPATH`：
 
 ```powershell
-.\scripts\run.ps1 validate
-.\scripts\run.ps1 quality-decompose D:/demo/arithmetic-product-spec.json --output D:/demo/review-bundle.json
-.\scripts\run.ps1 confirm-plan D:/demo/review-bundle.json --reviewer "审核人" --output D:/demo/confirmed.json
-.\scripts\run.ps1 --plan D:/demo/confirmed.json --db D:/demo/run.sqlite3 status
-.\scripts\run.ps1 --plan D:/demo/confirmed.json --db D:/demo/run.sqlite3 agent-run T-001
-.\scripts\run.ps1 --plan D:/demo/confirmed.json --db D:/demo/run.sqlite3 accept T-001 --reviewer "验收人" --evidence "实际核对的文件和结果"
+$env:PYTHONPATH = "$PWD\src"
+python -m orchestrator validate
+python -m orchestrator quality-decompose D:/demo/arithmetic-product-spec.json --output D:/demo/review-bundle.json
+python -m orchestrator confirm-plan D:/demo/review-bundle.json --reviewer "审核人" --output D:/demo/confirmed.json
+python -m orchestrator --plan D:/demo/confirmed.json --db D:/demo/run.sqlite3 status
+python -m orchestrator --plan D:/demo/confirmed.json --db D:/demo/run.sqlite3 agent-run T-001
+python -m orchestrator --plan D:/demo/confirmed.json --db D:/demo/run.sqlite3 accept T-001 --reviewer "验收人" --evidence "实际核对的文件和结果"
 ```
 
 命令行 `confirm-plan` 只接受已达到质量门槛的记录。网页允许对硬性检查通过但评分不足的计划登记人工决定。`start` 只更新调度状态，`agent-run` 才调用模型。`run` 与 `assemble` 是历史书店模板演示命令；当前组装功能仍绑定书店。
