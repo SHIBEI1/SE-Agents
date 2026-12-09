@@ -208,6 +208,7 @@ def generate_files(
     model.store.activity(
         model.run_id,
         f"已确定 {len(plan.files)} 个交付文件",
+        kind="plan", state="completed",
     )
     if plan.acceptance:
         surface = "网页" if plan.acceptance.surface == "web" else "API"
@@ -216,12 +217,19 @@ def generate_files(
         )
     entries = {entry.path: entry for entry in plan.files}
     file_map: dict[str, str] = {}
+    for entry in plan.files:
+        model.store.activity(
+            model.run_id, entry.purpose, kind="file_plan", state="queued", subject=entry.path,
+        )
 
     def generate(entry: PlannedFile, problems: list[str]) -> None:
         stage("project_file")
         started = time.monotonic()
         action = "修复" if problems else "生成"
-        model.store.activity(model.run_id, f"{action} {entry.path}")
+        kind = "file_repair" if problems else "file"
+        model.store.activity(
+            model.run_id, f"{action} {entry.path}", kind=kind, state="running", subject=entry.path,
+        )
         dependency_code = {path: file_map[path] for path in entry.dependencies}
         existing = file_map.get(entry.path)
         payload = {
@@ -254,7 +262,13 @@ def generate_files(
                     "返回完整 JSON 和完整文件。"
                 )
                 result = model.run("project_file", "tech", payload, SourceFile, check)
-        except ModelError as exc:
+        except (ModelError, BudgetLimit) as exc:
+            model.store.activity(
+                model.run_id, str(exc), time.monotonic() - started,
+                kind=kind, state="failed", subject=entry.path,
+            )
+            if isinstance(exc, BudgetLimit):
+                raise
             raise ModelError(f"{action} {entry.path} 失败。{exc}") from exc
         content = result.content
         if entry.path == "README.md" and plan.acceptance:
@@ -276,7 +290,10 @@ def generate_files(
         if other_size + len(content.encode("utf-8")) > PROJECT_LIMIT:
             raise ValueError("项目超过本轮构建的源码大小上限。")
         file_map[entry.path] = content
-        model.store.activity(model.run_id, f"已{action} {entry.path}", time.monotonic() - started)
+        model.store.activity(
+            model.run_id, f"已{action} {entry.path}", time.monotonic() - started,
+            kind=kind, state="completed", subject=entry.path,
+        )
 
     def validate_review(result: Review) -> None:
         if any(item.path not in file_map for item in result.findings):
@@ -288,7 +305,8 @@ def generate_files(
     def review(round_number: int) -> Review:
         stage("project_review")
         can_ask = round_number == 1 and decide is not None
-        return model.run(
+        started = time.monotonic()
+        result = model.run(
             "project_review",
             "devil",
             {
@@ -303,13 +321,18 @@ def generate_files(
             InitialReview if can_ask else Review,
             validate_review,
         )
+        model.store.activity(
+            model.run_id, f"源码审查发现 {len(result.findings)} 项问题", time.monotonic() - started,
+            kind="review", state="needs_review" if result.findings else "passed",
+            subject=f"第 {round_number} 轮",
+        )
+        return result
 
     for entry in plan.files:
         generate(entry, [])
     notes = []
     try:
         initial = review(1)
-        model.store.activity(model.run_id, f"源码审查发现 {len(initial.findings)} 项问题")
         by_path: dict[str, list[str]] = {}
         for issue in initial.findings:
             by_path.setdefault(issue.path, []).append(issue.issue)
@@ -330,8 +353,18 @@ def generate_files(
             notes = [f"{item.path}：{item.issue}" for item in review(2).findings]
     except (ModelError, BudgetLimit, ValueError) as exc:
         notes.insert(0, f"审查或修复未完成。{exc}")
+        model.store.activity(model.run_id, notes[0], kind="review", state="failed")
 
-    acceptance = verify_project(model, file_map, plan.acceptance, verify_locally)
+    def verify(label: str) -> ProjectAcceptance:
+        stage("project_verify")
+        outcome = verify_project(model, file_map, plan.acceptance, verify_locally)
+        model.store.activity(
+            model.run_id, outcome.summary, outcome.elapsed, kind="acceptance",
+            state=outcome.status, subject=label,
+        )
+        return outcome
+
+    acceptance = verify("首次验收")
     if acceptance.status == "failed":
         try:
             stage("project_runtime_repair")
@@ -355,11 +388,11 @@ def generate_files(
                 if entry.path in by_path:
                     generate(entry, by_path[entry.path])
             if by_path:
-                acceptance = verify_project(model, file_map, plan.acceptance, verify_locally)
+                acceptance = verify("修复后复验")
                 notes = [f"{item.path}：{item.issue}" for item in review(3).findings]
         except (ModelError, BudgetLimit, ValueError) as exc:
             notes.append(f"运行验收后的修复或复查未完成。{exc}")
-    model.store.activity(model.run_id, acceptance.summary, acceptance.elapsed)
+            model.store.activity(model.run_id, notes[-1], kind="review", state="failed")
     contract = json.dumps(
         {
             "contracts": plan.contracts,

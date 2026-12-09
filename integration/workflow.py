@@ -900,7 +900,8 @@ class Workshop:
         return self.commit(state, phase, board)
 
     def project_build(self, state: GraphState) -> GraphState:
-        board = self.load(state, "project_build")
+        self.store.check_cancel(state["run_id"])
+        board = self.store.board(state["run_id"], state["revision"])
         build = board.project_build
         if not build or not board.technical_report:
             raise ModelError("构建任务缺少已确认的技术报告。")
@@ -944,7 +945,11 @@ class Workshop:
                 result = write_project(
                     build, run_id, files, notes, report, contract=contract, acceptance=acceptance
                 )
-                self.store.activity(run_id, f"已写入 {len(result.files)} 个交付文件")
+            self.store.set_stage(run_id, "project_build")
+            self.store.activity(
+                run_id, f"已写入 {len(result.files)} 个交付文件",
+                kind="delivery", state="completed",
+            )
         except ProjectDecisionStopped as exc:
             return self.user_stop(state, "project_build", board, exc.answer)
         except (ValueError, OSError) as exc:

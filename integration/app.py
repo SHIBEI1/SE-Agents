@@ -11,6 +11,8 @@ import streamlit as st
 from assignment1 import deliberation as rules
 from assignment1.chat import question_text
 from assignment1.discussion_ui import render_discussion
+from assignment3.build_ui import render_build_monitor
+from assignment3.flow_graph import render_workflow_graph
 from dotenv import load_dotenv
 
 from integration.budgets import PHASE_LABELS
@@ -56,6 +58,49 @@ st.html("""
 [data-testid="stChatInput"] {border-radius: 18px; box-shadow: 0 2px 8px rgba(0,0,0,.06);}
 [data-testid="stExpander"] details {border-radius: 12px;}
 [data-testid="stTabs"] [role="tab"] {padding-inline: .9rem;}
+/* Keep the button above Streamlit's toolbar. */
+.st-key-build-panel-toggle {
+    position: fixed; top: .65rem; right: 1rem; width: max-content; z-index: 999991;
+}
+main.stMain {
+    --build-panel-width: 100%;
+}
+.st-key-build-panel {
+    box-sizing: border-box;
+    position: fixed; inset: 0 0 0 auto; width: var(--build-panel-width); z-index: 1010;
+    display: flex; flex-direction: column; gap: 0;
+    border-left: 1px solid rgba(128,128,128,.25);
+    background: var(--st-background-color, var(--background-color, Canvas));
+}
+.build-panel-header {
+    display: flex; align-items: center; height: 3.5rem; padding: 0 10rem 0 1.25rem;
+    border-bottom: 1px solid rgba(128,128,128,.18);
+    font-weight: 600;
+}
+.st-key-build-panel > [data-testid="stLayoutWrapper"]:has(> .st-key-build-panel-body) {
+    flex: 1; min-height: 0;
+}
+.st-key-build-panel-body {
+    box-sizing: border-box; height: 100%; min-height: 0;
+    overflow: auto; overscroll-behavior: contain; padding: 1.25rem;
+}
+.build-panel-resize {display: none;}
+@media (min-width: 980px) {
+    main.stMain {
+        --build-panel-width: clamp(18rem, var(--build-panel-preferred, 40vw),
+            var(--build-panel-maximum, calc(100vw - 40rem)));
+    }
+    main.stMain:has(.st-key-build-panel) {padding-right: var(--build-panel-width);}
+    .build-panel-resize {
+        display: block; position: fixed; inset: 0 calc(var(--build-panel-width) - 5px) 0 auto;
+        width: 10px; z-index: 999991; cursor: ew-resize; touch-action: none;
+    }
+    .build-panel-resize:is(:hover, :focus-visible, [data-dragging]) {
+        background: linear-gradient(90deg, transparent 4px, var(--st-primary-color, #547899) 4px,
+            var(--st-primary-color, #547899) 6px, transparent 6px);
+    }
+    html:has(.build-panel-resize[data-dragging]) {user-select: none; cursor: ew-resize;}
+}
 @media (max-width: 680px) {
     [data-testid="stMainBlockContainer"] {padding: 3rem 1rem 4rem;}
 }
@@ -70,6 +115,78 @@ def get_workspace(data_dir: str):
 
 
 service, pool = get_workspace(os.environ.get("SE_AGENTS_DATA_DIR", str(ROOT / "data")))
+
+WORKFLOW_CHOICES = {
+    "技术报告与项目构建": "legacy",
+    "完整流程：从想法到任务编排": "full",
+    "课堂作业二：设计规格到任务编排": "planning",
+}
+
+
+def remember_new_task_setting(key: str) -> None:
+    st.session_state[f"saved-{key}"] = st.session_state[key]
+
+
+def new_task_settings() -> tuple[str, str, int]:
+    with st.expander("更多设置"):
+        name = st.text_input("任务名称（选填）", max_chars=60)
+        workflow = st.selectbox(
+            "选择起点", list(WORKFLOW_CHOICES), key="workflow-choice",
+            index=list(WORKFLOW_CHOICES).index(
+                st.session_state.get("saved-workflow-choice", next(iter(WORKFLOW_CHOICES)))
+            ),
+            on_change=remember_new_task_setting, args=("workflow-choice",),
+        )
+        mode = WORKFLOW_CHOICES[workflow]
+        parallel = st.session_state.get("saved-max-parallel-tasks", 2)
+        if mode != "legacy":
+            parallel = st.number_input(
+                "最大并行任务数", min_value=1, max_value=4, value=parallel, step=1,
+                key="max-parallel-tasks",
+                on_change=remember_new_task_setting, args=("max-parallel-tasks",),
+            )
+    return name, mode, int(parallel)
+
+
+@st.fragment(run_every="1s")
+def live_build_panel(run_id: str) -> None:
+    run = service.store.run(run_id)
+    board = service.store.board(run_id, run["revision"])
+    render_panel_content(run, board, live=True)
+
+
+def render_panel_content(run, board, *, live: bool = False) -> None:
+    if board.project_build:
+        flow_tab, details_tab = st.tabs(["流程图", "构建记录"])
+        with flow_tab:
+            render_workflow_graph(service.store, run, board, service.config(run["id"]))
+        with details_tab:
+            render_build_monitor(service.store, run, board, live=live)
+    else:
+        render_workflow_graph(service.store, run, board, service.config(run["id"]))
+
+
+def build_panel(run: dict | None = None, board=None, *, live: bool = False) -> None:
+    opened = st.session_state.get("build-panel-open", False)
+    with st.container(key="build-panel-toggle"):
+        if st.button(
+            "收起构建进度" if opened else "构建进度",
+            icon=":material/right_panel_close:" if opened else ":material/right_panel_open:",
+            key="toggle-build-panel",
+        ):
+            st.session_state["build-panel-open"] = not opened
+            st.rerun()
+    if not opened:
+        return
+    with st.container(key="build-panel"):
+        st.html(Path(__file__).with_name("build_panel_resize.html"), unsafe_allow_javascript=True)
+        with st.container(key="build-panel-body"):
+            if board is None:
+                st.caption("发送软件想法或打开一条历史会话，即可查看流程图。")
+            elif live:
+                live_build_panel(run["id"])
+            else:
+                render_panel_content(run, board)
 
 
 def schedule(run_id: str, chat: tuple[str, str] | None = None) -> None:
@@ -150,9 +267,17 @@ def running(run_id: str) -> None:
     future = st.session_state.get("work")
     if (future is not None and future.done()) or (future is None and run["status"] != "running"):
         st.rerun()
-    activity_panel(run, live=True)
-    render_engineering(service, run_id, service.store.board(run_id), schedule_task, live=True)
-    if st.button("停止任务", key=f"cancel-{run_id}"):
+    board = service.store.board(run_id, run["revision"])
+    if board.project_build:
+        stage = STAGES.get(run["stage"], "准备构建") if run["stage"] != "frame" else "准备构建"
+        st.caption("正在停止构建" if run["cancel"] else stage)
+    else:
+        activity_panel(run, live=True)
+        render_engineering(service, run_id, board, schedule_task, live=True)
+    if st.button(
+        "停止构建" if board.project_build else "停止任务",
+        key=f"cancel-{run_id}", disabled=bool(run["cancel"]),
+    ):
         service.store.request_cancel(run_id)
         st.rerun()
 
@@ -216,13 +341,8 @@ def read_idea(idea, upload=None) -> str:
     return "\n\n".join(part for part in (idea.strip(), content.strip()) if part)
 
 
-def new_chat(name: str) -> None:
+def new_chat(name: str, mode: str, parallel: int) -> None:
     st.title("软件工程工作流")
-    choices = {"完整流程：从想法到任务编排": "full",
-               "课堂作业二：设计规格到任务编排": "planning",
-               "技术报告与项目构建": "legacy"}
-    mode = choices[st.selectbox("选择起点", list(choices), key="workflow-choice")]
-    parallel = st.number_input("最大并行任务数", min_value=1, max_value=4, value=2, step=1)
     if mode == "planning":
         st.write("上传已有设计规格，确认模块与需求后，由 PM Agent 拆分任务。可编辑依赖并重排甘特图。")
     elif mode == "full":
@@ -233,7 +353,7 @@ def new_chat(name: str) -> None:
     try:
         config = configured_model()
         config = config.model_copy(update={
-            "workflow_mode": mode, "max_parallel_tasks": int(parallel),
+            "workflow_mode": mode, "max_parallel_tasks": parallel,
             "chat_mode": mode == "full", "max_calls": 100,
             "max_tokens": 800_000, "max_output_tokens": 8192,
         })
@@ -402,8 +522,7 @@ with st.sidebar:
             st.session_state.next_task = task_id
             st.rerun()
     if selected is None:
-        with st.expander("更多设置"):
-            name = st.text_input("任务名称（选填）", max_chars=60)
+        name, mode, parallel = new_task_settings()
 
 if notice := st.session_state.pop("notice", None):
     st.success(notice)
@@ -414,13 +533,15 @@ if st.session_state.get("last_opened_task") != selected:
 if active:
     selected = st.session_state.active_task
 if selected is None:
-    new_chat(name)
+    build_panel()
+    new_chat(name, mode, parallel)
     st.stop()
 
 run_id = selected
 run = service.store.run(run_id)
 board = service.store.board(run_id, run["revision"])
 config = service.config(run_id)
+build_panel(run, board, live=active or run["status"] == "running")
 st.title(run["name"])
 status = "构建中" if board.project_build and run["status"] == "running" else STATUS[run["status"]]
 st.caption(f"{status} · {'历史模拟记录' if config.mode == 'mock' else config.model}")
@@ -586,7 +707,12 @@ if request:
     )
     if reply := st.chat_input(placeholder, key=f"reply-{run_id}", max_chars=2400):
         schedule(run_id, (request["id"], reply))
-    activity_panel(run)
+    if board.project_build:
+        if st.button("停止构建", key=f"cancel-waiting-build-{run_id}"):
+            service.store.request_cancel(run_id)
+            st.rerun()
+    else:
+        activity_panel(run)
     if board.options or board.deliberation:
         details(run_id, board, config, service.store.call_log(run_id))
     st.stop()
@@ -629,15 +755,14 @@ elif not plan_failed and (board.stop_reason or run["error"]):
 if (
     not plan_failed and config.mode != "mock"
     and run["status"] in {"queued", "interrupted", "failed"}
-    and st.button("继续任务")
+    and st.button("继续构建" if board.project_build else "继续任务")
 ):
     schedule(run_id)
 
 calls = service.store.call_log(run_id)
-activity_panel(run)
+if not board.project_build:
+    activity_panel(run)
 if build := board.project_build:
-    st.subheader("软件项目构建")
-    st.caption(f"按「{build.source_name}」的技术报告第 {build.source_revision} 版构建。")
     st.code(build.directory, language=None)
     if result := board.project_result:
         files_tab, checks_tab = st.tabs(["项目文件", "验收结果"])

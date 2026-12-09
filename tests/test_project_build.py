@@ -1,10 +1,12 @@
 import json
+import sqlite3
 import subprocess
 import sys
 from types import SimpleNamespace
 
 import pytest
 from assignment3.acceptance import RuntimeAcceptance, validate_runtime_plan, verify_project
+from assignment3.build_ui import summarize_build
 from assignment3.project import Plan, recover_project, validate_plan, write_project
 
 from integration import models
@@ -65,6 +67,12 @@ def test_python_acceptance_uses_current_interpreter(tmp_path, monkeypatch, test_
     if expected == "passed":
         assert "通过：账单" in result.output
         assert "按 README 启动：python3 -m app.server" in result.output
+        checks = [
+            (event["subject"], event["state"]) for event in service.store.activities(run)
+            if event["kind"] == "check"
+        ]
+        assert ("启动", "passed") in checks
+        assert ("账单", "passed") in checks
     else:
         assert "没有实际运行的测试用例" in result.output
 
@@ -278,6 +286,18 @@ def test_confirmed_report_builds_project(tmp_path, monkeypatch, existing_directo
     assert run["status"] == "partial"
     assert board.project_result.acceptance.status == "not_run"
     assert review_rounds == [1, 2]
+    events = Service(tmp_path / "workbench").store.activities(run_id)
+    phases, file_progress = summarize_build(run, events, board.project_result)
+    assert len(file_progress) == 3
+    assert {item["状态"] for item in file_progress} == {"已完成"}
+    assert phases[-2]["状态"] == "未运行"
+    assert phases[-1]["状态"] == "已写入"
+    assert any(event["kind"] == "file_repair" and event["subject"] == "app.py" for event in events)
+    assert any(event["kind"] == "delivery" for event in events)
+    if existing_directory:
+        assert sum(event["state"] == "waiting_input" for event in events) == 3
+    else:
+        assert any(event["kind"] == "file" and event["state"] == "failed" for event in events)
     if existing_directory:
         assert (target / "docs" / "旧笔记.md").read_text(encoding="utf-8") == "已有文件"
         assert [decision.kind for decision in board.decisions] == [
@@ -318,6 +338,22 @@ def test_plan_rejects_unsafe_or_reserved_paths(path):
     files.append({"path": path, "purpose": "额外文件", "dependencies": []})
     with pytest.raises(ValueError):
         validate_plan(Plan(contracts="共享约定", files=files))
+
+
+def test_old_activity_log_remains_readable(tmp_path):
+    database = tmp_path / "workshop.sqlite"
+    with sqlite3.connect(database) as db:
+        db.executescript("""
+            CREATE TABLE activities (
+                id INTEGER PRIMARY KEY, run_id TEXT NOT NULL, created REAL NOT NULL,
+                detail TEXT NOT NULL, elapsed REAL
+            );
+            INSERT INTO activities(run_id, created, detail) VALUES ('old', 1, '历史构建日志');
+        """)
+    store = Service(tmp_path).store
+    old, = store.activities("old")
+    assert old["detail"] == "历史构建日志"
+    assert old["kind"] is None
 
 
 @pytest.mark.parametrize("symlink", [False, True])

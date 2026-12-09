@@ -1,0 +1,276 @@
+<style>
+.workflow-canvas {
+    --flow-border: color-mix(in srgb, currentColor 18%, transparent);
+    --flow-surface: var(--st-background-color, Canvas);
+    --flow-muted: color-mix(in srgb, currentColor 65%, transparent);
+    border: 1px solid var(--flow-border);
+    border-radius: .85rem;
+    overflow: hidden;
+}
+.workflow-toolbar {
+    background: var(--flow-surface);
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: .35rem;
+    padding: .6rem;
+    border-bottom: 1px solid var(--flow-border);
+    font-size: .82rem;
+}
+.workflow-toolbar output { min-width: 3.4em; text-align: center; font-variant-numeric: tabular-nums; }
+.workflow-canvas button {
+    background: var(--flow-surface);
+    color: inherit;
+    border: 1px solid var(--flow-border);
+    border-radius: .45rem;
+    padding: .25rem .55rem;
+    cursor: pointer;
+}
+.workflow-viewport {
+    position: relative;
+    height: max(300px, 57dvh);
+    overflow: hidden;
+    background-color: color-mix(in srgb, var(--flow-surface) 96%, #79969d);
+    background-image: radial-gradient(var(--flow-border) .8px, transparent .8px);
+    background-size: 20px 20px;
+    touch-action: none;
+    cursor: grab;
+}
+.workflow-viewport[data-dragging] { cursor: grabbing; user-select: none; }
+.workflow-world {
+    position: absolute;
+    inset: 0 auto auto 0;
+    width: 256px;
+    transform-origin: top left;
+}
+.workflow-group { position: relative; padding-bottom: 20px; }
+.workflow-group h3 {
+    font: 600 .8rem/1.3 system-ui, sans-serif;
+    color: var(--flow-muted);
+    margin: 0 0 10px;
+    padding: 0;
+}
+.workflow-node {
+    display: block;
+    position: relative;
+    width: 100%;
+    min-height: 68px;
+    margin-bottom: 24px;
+    padding: 10px 12px;
+    text-align: left;
+    box-shadow: 0 2px 6px color-mix(in srgb, currentColor 9%, transparent);
+}
+.workflow-canvas .workflow-node { border-left: 3px solid var(--node-accent, var(--flow-border)); }
+.workflow-node::after {
+    content: "";
+    pointer-events: none;
+    position: absolute;
+    left: calc(50% - 1px);
+    top: 100%;
+    width: 10px;
+    height: 23px;
+    background: var(--node-accent, var(--flow-muted));
+    clip-path: polygon(40% 0, 60% 0, 60% 68%, 100% 68%, 50% 100%, 0 68%, 40% 68%);
+}
+.workflow-group:last-child .workflow-node:last-child::after { display: none; }
+.workflow-node[aria-pressed="true"] { outline: 2px solid #457e9f; outline-offset: 1px; }
+.workflow-node strong {
+    display: block;
+    font-size: .9rem;
+    line-height: 1.3;
+    overflow-wrap: anywhere;
+}
+.workflow-node span { display: block; color: var(--flow-muted); font-size: .75rem; margin-top: .25rem; }
+.workflow-node[data-state="completed"] { --node-accent: #3d8a6a; }
+.workflow-node[data-state="running"] { --node-accent: #397fa6; }
+.workflow-node:is([data-state="waiting"], [data-state="warning"]) { --node-accent: #b17c2b; }
+.workflow-node[data-state="failed"] { --node-accent: #bd5354; }
+.workflow-inspector {
+    padding: .65rem .8rem;
+    max-height: 10rem;
+    overflow: auto;
+    font-size: .81rem;
+    background: var(--flow-surface);
+    border-top: 1px solid var(--flow-border);
+}
+.workflow-inspector p { margin: .35rem 0 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+</style>
+<section class="workflow-canvas" aria-label="项目工作流画布" data-flow="__FLOW_DATA__">
+    <div class="workflow-toolbar">
+        <button type="button" data-action="out" aria-label="缩小">−</button>
+        <output aria-label="当前缩放">100%</output>
+        <button type="button" data-action="in" aria-label="放大">+</button>
+        <button type="button" data-action="fit">适应视图</button>
+        <button type="button" data-action="start">回到起点</button>
+    </div>
+    <div class="workflow-viewport" tabindex="0"
+         aria-label="拖动空白处移动，滚轮缩放，方向键移动">
+        <div class="workflow-world"></div>
+    </div>
+    <div class="workflow-inspector" hidden></div>
+</section>
+<script>
+(() => {
+    const canvas = document.querySelector(".workflow-canvas");
+    if (!canvas) return;
+    const graph = JSON.parse(canvas.dataset.flow);
+    const viewport = canvas.querySelector(".workflow-viewport");
+    const world = canvas.querySelector(".workflow-world");
+    const output = canvas.querySelector("output");
+    const inspector = canvas.querySelector(".workflow-inspector");
+    const panel = canvas.closest("main");
+    const labels = {
+        completed: "已完成", visited: "已进入", pending: "待执行", running: "运行中",
+        waiting: "等待你确认", warning: "待复核", failed: "失败", stopped: "已中断", skipped: "未运行"
+    };
+
+    // Store the camera on the page so Streamlit's live refresh cannot reset the view.
+    const cameras = panel.workflowCameras ??= new Map();
+    if (!cameras.has(graph.id)) cameras.set(graph.id, {x: null, y: 30, zoom: 1, selected: null});
+    const camera = cameras.get(graph.id);
+    let drag;
+    canvas.workflowListeners?.abort();
+    const listeners = new AbortController();
+    canvas.workflowListeners = listeners;
+    const options = {signal: listeners.signal};
+    const steps = graph.groups.flatMap(group => group.nodes);
+
+    function paint() {
+        world.style.transform = `translate(${camera.x}px, ${camera.y}px) scale(${camera.zoom})`;
+        viewport.style.backgroundPosition = `${camera.x}px ${camera.y}px`;
+        viewport.style.backgroundSize = `${20 * camera.zoom}px ${20 * camera.zoom}px`;
+        output.textContent = Math.round(100 * camera.zoom) + "%";
+    }
+
+    function zoom(factor, x, y) {
+        const scale = Math.max(Math.min(.12, fitScale()), Math.min(3, camera.zoom * factor));
+        const ratio = scale / camera.zoom;
+        camera.x = x - (x - camera.x) * ratio;
+        camera.y = y - (y - camera.y) * ratio;
+        camera.zoom = scale;
+        paint();
+    }
+
+    function fitScale() {
+        return Math.min(1, (viewport.clientWidth - 32) / world.offsetWidth,
+                        (viewport.clientHeight - 32) / world.offsetHeight);
+    }
+
+    function reset(fit) {
+        camera.zoom = fit ? fitScale() : 1;
+        camera.x = (viewport.clientWidth - world.offsetWidth * camera.zoom) / 2;
+        camera.y = fit ? 16 : 30;
+        paint();
+    }
+
+    function describe(step) {
+        const parts = [labels[step.state]];
+        if (step.duration != null) parts.push(step.duration.toFixed(1) + " 秒");
+        if (step.time != null) parts.push(new Date(step.time * 1000).toLocaleTimeString("zh-CN"));
+        return parts.join(" · ");
+    }
+
+    function showSelection() {
+        const selected = canvas.querySelector(`.workflow-node[data-node="${camera.selected}"]`);
+        inspector.hidden = !selected;
+        canvas.querySelectorAll(".workflow-node").forEach(button => {
+            button.setAttribute("aria-pressed", String(button === selected));
+        });
+        if (!selected) return;
+        const step = steps[Number(camera.selected)];
+        const title = document.createElement("strong");
+        const detail = document.createElement("p");
+        title.textContent = step.title;
+        detail.textContent = describe(step) + (step.detail ? "\n" + step.detail : "");
+        inspector.replaceChildren(title, detail);
+    }
+
+    let index = 0;
+    world.replaceChildren();
+    for (const group of graph.groups) {
+        const section = document.createElement("div");
+        section.className = "workflow-group";
+        const heading = document.createElement("h3");
+        heading.textContent = group.title;
+        section.append(heading);
+        for (const step of group.nodes) {
+            const button = document.createElement("button");
+            button.type = "button";
+            button.className = "workflow-node";
+            button.dataset.state = step.state;
+            button.dataset.node = index++;
+            const title = document.createElement("strong");
+            const status = document.createElement("span");
+            title.textContent = step.title;
+            status.textContent = describe(step);
+            button.append(title, status);
+            section.append(button);
+        }
+        world.append(section);
+    }
+    showSelection();
+    if (camera.x == null) reset(false);
+    else paint();
+
+    canvas.addEventListener("click", event => {
+        const action = event.target.closest("button")?.dataset.action;
+        if (action === "fit" || action === "start") reset(action === "fit");
+        if (action === "in" || action === "out") {
+            zoom(action === "in" ? 1.2 : 1 / 1.2, viewport.clientWidth / 2, viewport.clientHeight / 2);
+        }
+        const selected = event.target.closest(".workflow-node")?.dataset.node;
+        if (selected !== undefined) {
+            camera.selected = camera.selected === selected ? null : selected;
+            showSelection();
+        }
+    }, options);
+
+    viewport.addEventListener("wheel", event => {
+        event.preventDefault();
+        const bounds = viewport.getBoundingClientRect();
+        zoom(Math.exp(-event.deltaY * .002), event.clientX - bounds.left, event.clientY - bounds.top);
+    }, {...options, passive: false});
+
+    viewport.addEventListener("pointerdown", event => {
+        if (event.button !== 0 || event.target.closest("button") || drag) return;
+        const pointer = event.pointerId;
+        const startX = event.clientX - camera.x;
+        const startY = event.clientY - camera.y;
+        drag = new AbortController();
+        const dragOptions = {capture: true, signal: AbortSignal.any([drag.signal, listeners.signal])};
+        viewport.dataset.dragging = "";
+        event.preventDefault();
+        const finish = () => {
+            drag.abort();
+            drag = undefined;
+            delete viewport.dataset.dragging;
+        };
+        window.addEventListener("pointermove", move => {
+            if (move.pointerId !== pointer) return;
+            if (!canvas.isConnected || !move.buttons) {
+                finish();
+                return;
+            }
+            camera.x = move.clientX - startX;
+            camera.y = move.clientY - startY;
+            paint();
+        }, dragOptions);
+        for (const type of ["pointerup", "pointercancel"]) {
+            window.addEventListener(type, end => {
+                if (end.pointerId === pointer) finish();
+            }, dragOptions);
+        }
+        window.addEventListener("blur", finish, dragOptions);
+    }, options);
+    viewport.addEventListener("keydown", event => {
+        if (event.target !== viewport) return;
+        const offsets = {ArrowLeft: [50, 0], ArrowRight: [-50, 0], ArrowUp: [0, 50], ArrowDown: [0, -50]};
+        if (!Object.hasOwn(offsets, event.key)) return;
+        event.preventDefault();
+        const [x, y] = offsets[event.key];
+        camera.x += x;
+        camera.y += y;
+        paint();
+    }, options);
+})();
+</script>
