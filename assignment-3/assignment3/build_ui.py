@@ -1,0 +1,173 @@
+from __future__ import annotations
+
+import json
+import time
+from datetime import datetime
+
+import streamlit as st
+
+from integration.presentation import CALL_STATUS, STAGES, STATUS
+from integration.schemas import ROLE_NAMES
+
+PHASES = (
+    ("确认实现方向", ("project_probe", "project_clarify")),
+    ("规划文件", ("project_plan",)),
+    ("生成与修订源码", ("project_file", "project_runtime_repair")),
+    ("审查项目", ("project_review", "project_review_clarify")),
+    ("运行验收", ("project_verify",)),
+    ("写入项目", ("project_build",)),
+)
+STATES = {
+    **STATUS,
+    "started": "进入阶段",
+    "running": "进行中",
+    "completed": "已完成",
+    "passed": "通过",
+    "not_run": "未运行",
+    "needs_review": "有待处理项",
+    "cancel_requested": "正在停止",
+}
+
+
+def summarize_build(run, events, result):
+    files = {}
+    for event in events:
+        kind, path = event["kind"], event["subject"]
+        if kind == "file_plan":
+            files.setdefault(path, {"文件": path, "用途": event["detail"], "状态": "待生成"})
+        elif kind in {"file", "file_repair"}:
+            file = files.setdefault(path, {"文件": path, "用途": "", "状态": "待生成"})
+            file["状态"] = STATES[event["state"]]
+            file["最近操作"] = "修订" if kind == "file_repair" else "生成"
+            file["耗时（秒）"] = event["elapsed"]
+            if event["state"] == "running" and run["status"] not in {"queued", "running"}:
+                file["状态"] = "已中断"
+
+    phase_activity = {event["stage"] for event in events}
+    phases = []
+    for label, stages in PHASES:
+        state = "已执行" if phase_activity.intersection(stages) else "—"
+        if run["stage"] in stages:
+            state = STATES.get(run["status"], run["status"])
+        phases.append({"阶段": label, "状态": state})
+
+    if result:
+        phases[-1]["状态"] = "已写入"
+        if not files:
+            files = {
+                path: {"文件": path, "用途": "", "状态": "已写入"}
+                for path in sorted(result.files)
+            }
+    checks = [event["state"] for event in events if event["kind"] == "acceptance"]
+    if result and result.acceptance:
+        phases[-2]["状态"] = STATES[result.acceptance.status]
+    elif checks and not (run["stage"] == "project_verify" and run["status"] == "running"):
+        phases[-2]["状态"] = STATES[checks[-1]]
+    return phases, list(files.values())
+
+
+def render_build_monitor(store, run, board, *, live: bool = False):
+    build = board.project_build
+    run_id = run["id"]
+    result = board.project_result
+    events = store.activities(run_id)
+    calls = store.call_log(run_id)
+    phases, files = summarize_build(run, events, result)
+    elapsed = run["elapsed"]
+    if run["started"] is not None:
+        elapsed += max(0, time.time() - run["started"])
+    status = STATES[run["status"]]
+    if run["cancel"] and run["status"] == "running":
+        status = STATES["cancel_requested"]
+
+    st.subheader("项目构建进度")
+    stage = STAGES.get(run["stage"], "准备构建") if run["stage"] != "frame" else "准备构建"
+    st.caption(f"{status} · {stage} · 累计运行 {elapsed:.1f} 秒")
+    st.caption(f"来源报告「{build.source_name}」· 第 {build.source_revision} 版")
+    if files:
+        completed = sum(file["状态"] in {"已完成", "已写入"} for file in files)
+        st.progress(completed / len(files), text=f"当前文件处理 {completed} / {len(files)}")
+    st.table(phases)
+    if files:
+        with st.expander("文件进度"):
+            st.dataframe(files, hide_index=True, width="stretch")
+
+    with st.expander("构建时间线"):
+        if not events:
+            st.caption("当前还没有构建事件。")
+        visible = events[-20:] if live else events
+        if events and not live:
+            stage_options = dict.fromkeys(event["stage"] for event in events if event["stage"])
+            stage = st.selectbox(
+                "筛选阶段", [None, *stage_options],
+                format_func=lambda value: "全部阶段" if value is None else STAGES.get(value, value),
+                key=f"trace-stage-{run_id}",
+            )
+            if stage:
+                visible = [event for event in events if event["stage"] == stage]
+        for event in reversed(visible):
+            stamp = datetime.fromtimestamp(event["created"]).strftime("%H:%M:%S")
+            subject = f" · {event['subject']}" if event["subject"] else ""
+            duration = f" · {event['elapsed']:.1f} 秒" if event["elapsed"] is not None else ""
+            st.text(f"{stamp}{subject} · {event['detail']}{duration}")
+        if live and len(events) > 20:
+            st.caption("运行结束或暂停后可查看全部记录。")
+
+    if live:
+        if calls:
+            st.caption(f"模型请求 {len(calls)} 次")
+            last = calls[-1]
+            role = ROLE_NAMES.get(last["role"], last["role"])
+            outcome = CALL_STATUS.get(last["status"], last["status"])
+            st.text(f"最近一次请求 · {role} · {outcome}")
+        return
+
+    call_rows = [
+        {
+            "阶段": STAGES.get(row["task"].partition(":")[0], "模型请求"),
+            "角色": ROLE_NAMES.get(row["role"], row["role"]),
+            "结果": CALL_STATUS.get(row["status"], row["status"]),
+            "耗时（秒）": row["elapsed"],
+            "Token": row["tokens"],
+            "诊断": row["diagnostic"],
+        }
+        for row in calls
+    ]
+    with st.expander(f"模型请求记录（{len(calls)} 次）"):
+        if call_rows:
+            st.dataframe(call_rows, hide_index=True, width="stretch")
+        else:
+            st.caption("暂无模型请求。")
+
+    review = {
+        "version": 1,
+        "run_id": run_id,
+        "status": run["status"],
+        "stage": run["stage"],
+        "elapsed_seconds": round(elapsed, 3),
+        "source_run_id": build.source_run_id,
+        "source_revision": build.source_revision,
+        "report_hash": build.report_hash,
+        "local_acceptance_enabled": build.verify_locally,
+        "events": events,
+        "model_calls": [
+            {
+                "stage": row["task"].partition(":")[0], "role": row["role"],
+                "status": row["status"], "elapsed_seconds": row["elapsed"],
+                "tokens": row["tokens"], "diagnostic": row["diagnostic"],
+            }
+            for row in calls
+        ],
+        "clarifications": [
+            entry for entry in store.chat_messages(run_id)
+            if any(
+                stage in entry["request_id"].split(":")
+                for stage in ("project_clarify", "project_review_clarify")
+            )
+        ],
+        "delivery": result.model_dump() if result else None,
+    }
+    st.download_button(
+        "下载构建复盘记录", json.dumps(review, ensure_ascii=False, indent=2),
+        file_name=f"build-trace-{run_id}.json", mime="application/json", key=f"build-trace-{run_id}",
+    )

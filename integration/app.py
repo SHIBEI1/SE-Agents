@@ -11,6 +11,7 @@ import streamlit as st
 from assignment1 import deliberation as rules
 from assignment1.chat import question_text
 from assignment1.discussion_ui import render_discussion
+from assignment3.build_ui import render_build_monitor
 from dotenv import load_dotenv
 
 from integration.budgets import PHASE_LABELS
@@ -150,9 +151,16 @@ def running(run_id: str) -> None:
     future = st.session_state.get("work")
     if (future is not None and future.done()) or (future is None and run["status"] != "running"):
         st.rerun()
-    activity_panel(run, live=True)
-    render_engineering(service, run_id, service.store.board(run_id), schedule_task, live=True)
-    if st.button("停止任务", key=f"cancel-{run_id}"):
+    board = service.store.board(run_id, run["revision"])
+    if board.project_build:
+        render_build_monitor(service.store, run, board, live=True)
+    else:
+        activity_panel(run, live=True)
+        render_engineering(service, run_id, board, schedule_task, live=True)
+    if st.button(
+        "停止构建" if board.project_build else "停止任务",
+        key=f"cancel-{run_id}", disabled=bool(run["cancel"]),
+    ):
         service.store.request_cancel(run_id)
         st.rerun()
 
@@ -586,7 +594,13 @@ if request:
     )
     if reply := st.chat_input(placeholder, key=f"reply-{run_id}", max_chars=2400):
         schedule(run_id, (request["id"], reply))
-    activity_panel(run)
+    if board.project_build:
+        render_build_monitor(service.store, run, board)
+        if st.button("停止构建", key=f"cancel-waiting-build-{run_id}"):
+            service.store.request_cancel(run_id)
+            st.rerun()
+    else:
+        activity_panel(run)
     if board.options or board.deliberation:
         details(run_id, board, config, service.store.call_log(run_id))
     st.stop()
@@ -629,15 +643,15 @@ elif not plan_failed and (board.stop_reason or run["error"]):
 if (
     not plan_failed and config.mode != "mock"
     and run["status"] in {"queued", "interrupted", "failed"}
-    and st.button("继续任务")
+    and st.button("继续构建" if board.project_build else "继续任务")
 ):
     schedule(run_id)
 
 calls = service.store.call_log(run_id)
-activity_panel(run)
+if not board.project_build:
+    activity_panel(run)
 if build := board.project_build:
-    st.subheader("软件项目构建")
-    st.caption(f"按「{build.source_name}」的技术报告第 {build.source_revision} 版构建。")
+    render_build_monitor(service.store, run, board)
     st.code(build.directory, language=None)
     if result := board.project_result:
         files_tab, checks_tab = st.tabs(["项目文件", "验收结果"])

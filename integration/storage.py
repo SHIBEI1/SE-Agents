@@ -8,7 +8,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from integration.budgets import PHASE_LABELS, PHASE_TASKS, TASK_PHASE
-from integration.presentation import STAGES
+from integration.presentation import STAGES, STATUS
 from integration.schemas import Blackboard, BudgetPhase, DeliberationPause, RunConfig, canonical
 
 
@@ -64,7 +64,8 @@ class Store:
                 CREATE TABLE IF NOT EXISTS deleted_checkpoints (run_id TEXT PRIMARY KEY);
                 CREATE TABLE IF NOT EXISTS activities (
                     id INTEGER PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs(id),
-                    created REAL NOT NULL, detail TEXT NOT NULL, elapsed REAL
+                    created REAL NOT NULL, detail TEXT NOT NULL, elapsed REAL,
+                    stage TEXT, kind TEXT, state TEXT, subject TEXT
                 );
                 CREATE INDEX IF NOT EXISTS activities_run ON activities(run_id, id);
                 CREATE TABLE IF NOT EXISTS chat_messages (
@@ -82,6 +83,10 @@ class Store:
             call_columns = {row["name"] for row in db.execute("PRAGMA table_info(calls)")}
             if "diagnostic" not in call_columns:
                 db.execute("ALTER TABLE calls ADD COLUMN diagnostic TEXT")
+            activity_columns = {row["name"] for row in db.execute("PRAGMA table_info(activities)")}
+            for column in ("stage", "kind", "state", "subject"):
+                if column not in activity_columns:
+                    db.execute(f"ALTER TABLE activities ADD COLUMN {column} TEXT")
             unnamed = db.execute(
                 """SELECT runs.id, revisions.board FROM runs JOIN revisions
                    ON revisions.run_id=runs.id AND revisions.revision=0
@@ -272,15 +277,20 @@ class Store:
             ).rowcount
             if changed:
                 db.execute(
-                    "INSERT INTO activities(run_id, created, detail) VALUES(?, ?, ?)",
-                    (run_id, time.time(), STAGES.get(stage, stage)),
+                    """INSERT INTO activities(run_id, created, detail, stage, kind, state)
+                       VALUES(?, ?, ?, ?, 'stage', 'started')""",
+                    (run_id, time.time(), STAGES.get(stage, stage), stage),
                 )
 
-    def activity(self, run_id: str, detail: str, elapsed: float | None = None) -> None:
+    def activity(
+        self, run_id: str, detail: str, elapsed: float | None = None, *,
+        kind: str | None = None, state: str | None = None, subject: str | None = None,
+    ) -> None:
         with self.connect(write=True) as db:
             db.execute(
-                "INSERT INTO activities(run_id, created, detail, elapsed) VALUES(?, ?, ?, ?)",
-                (run_id, time.time(), detail, elapsed),
+                """INSERT INTO activities(run_id, created, detail, elapsed, stage, kind, state, subject)
+                   SELECT id, ?, ?, ?, stage, ?, ?, ? FROM runs WHERE id=?""",
+                (time.time(), detail, elapsed, kind, state, subject, run_id),
             )
 
     def activities(self, run_id: str) -> list[dict]:
@@ -288,29 +298,46 @@ class Store:
             return [
                 dict(row)
                 for row in db.execute(
-                    "SELECT created, detail, elapsed FROM activities WHERE run_id=? ORDER BY id",
+                    """SELECT created, detail, elapsed, stage, kind, state, subject
+                       FROM activities WHERE run_id=? ORDER BY id""",
                     (run_id,),
                 )
             ]
 
     def request_cancel(self, run_id: str) -> None:
         with self.connect(write=True) as db:
-            db.execute(
+            changed = db.execute(
                 """UPDATE runs SET cancel=1,
                    status=CASE WHEN status='running' THEN status ELSE 'cancelled' END
-                   WHERE id=? AND status IN ('queued', 'running', 'waiting_input', 'interrupted')""",
+                   WHERE id=? AND cancel=0 AND status IN ('queued', 'running', 'waiting_input', 'interrupted')""",
                 (run_id,),
-            )
+            ).rowcount
+            if changed:
+                self._build_status_event(db, run_id, "cancel_requested", "已请求停止项目构建")
+
+    @staticmethod
+    def _build_status_event(
+        db: sqlite3.Connection, run_id: str, status: str, detail: str,
+    ) -> None:
+        db.execute(
+            """INSERT INTO activities(run_id, created, detail, stage, kind, state)
+               SELECT runs.id, ?, ?, runs.stage, 'run', ?
+               FROM runs JOIN revisions ON revisions.run_id=runs.id AND revisions.revision=0
+               WHERE runs.id=? AND json_type(revisions.board, '$.project_build')='object'""",
+            (time.time(), detail, status, run_id),
+        )
 
     def begin(self, run_id: str) -> None:
         with self.connect(write=True) as db:
-            row = db.execute("SELECT cancel FROM runs WHERE id=?", (run_id,)).fetchone()
+            row = db.execute("SELECT cancel, status FROM runs WHERE id=?", (run_id,)).fetchone()
             if row["cancel"]:
                 raise Cancelled()
             db.execute(
                 "UPDATE runs SET status='running', started=?, error=NULL WHERE id=?",
                 (time.time(), run_id),
             )
+            detail = "开始项目构建" if row["status"] == "queued" else "继续项目构建"
+            self._build_status_event(db, run_id, "running", detail)
 
     def recover_abandoned(self) -> None:
         # The caller holds the exclusive worker lock.
@@ -319,6 +346,9 @@ class Store:
             for row in receipts:
                 self._apply_receipt(db, row["call_id"])
             db.execute("UPDATE calls SET status='unknown' WHERE status='pending'")
+            for row in db.execute("SELECT id, cancel FROM runs WHERE status='running'").fetchall():
+                status = "cancelled" if row["cancel"] else "interrupted"
+                self._build_status_event(db, row["id"], status, "上次构建运行已中断")
             db.execute(
                 """UPDATE runs SET status=CASE WHEN cancel=1 THEN 'cancelled' ELSE 'interrupted' END,
                    elapsed=elapsed+MAX(0, ?-COALESCE(started, ?)),
@@ -332,12 +362,21 @@ class Store:
 
     @staticmethod
     def _finish(db: sqlite3.Connection, run_id: str, status: str, error: str | None = None) -> None:
+        row = db.execute("SELECT status, cancel FROM runs WHERE id=?", (run_id,)).fetchone()
         now = time.time()
         db.execute(
             """UPDATE runs SET status=CASE WHEN cancel=1 THEN 'cancelled' ELSE ? END,
                elapsed=elapsed+MAX(0, ?-COALESCE(started, ?)), started=NULL, error=? WHERE id=?""",
             (status, now, now, error, run_id),
         )
+        actual_status = "cancelled" if row["cancel"] else status
+        if actual_status != row["status"]:
+            detail = STATUS.get(actual_status, actual_status)
+            if actual_status == "completed":
+                detail = "项目构建完成"
+            if error:
+                detail = f"{detail} · {error}"
+            Store._build_status_event(db, run_id, actual_status, detail)
 
     def check_cancel(self, run_id: str) -> None:
         if self.run(run_id)["cancel"]:

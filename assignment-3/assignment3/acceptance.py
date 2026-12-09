@@ -241,7 +241,10 @@ def verify_project(
             entry_command = plan.startup_args()
             entry_prefix = [sys.executable, "-X", "utf8"] if python else args
             tick = time.monotonic()
-            model.store.activity(model.run_id, "运行项目自动化测试")
+            model.store.activity(
+                model.run_id, "运行项目自动化测试", kind="check",
+                state="running", subject="自动化测试",
+            )
             with (
                 tempfile.TemporaryFile() as output,
                 launch(test_command, output) as proc,
@@ -262,10 +265,13 @@ def verify_project(
                     not python and not re.search(r"^# pass [1-9][0-9]*$", result, re.M)
                 ):
                     raise ValueError("项目测试未通过，或实际通过的测试数为零。")
-            model.store.activity(model.run_id, "项目自动化测试通过", time.monotonic() - tick)
+            model.store.activity(
+                model.run_id, "项目自动化测试通过", time.monotonic() - tick,
+                kind="check", state="passed", subject="自动化测试",
+            )
 
             startup = f"按 README 启动：{plan.startup_command()}"
-            model.store.activity(model.run_id, startup)
+            model.store.activity(model.run_id, startup, kind="check", state="running", subject="启动")
             logs.append(startup)
             with (
                 tempfile.TemporaryFile() as output,
@@ -284,6 +290,9 @@ def verify_project(
         summary = f"{'Python' if python else 'Node.js'} 项目测试和 {len(plan.checks)} 项 HTTP 验收均通过。"
     except (KeyError, OSError, ValueError) as exc:
         logs.append(str(exc))
+        model.store.activity(
+            model.run_id, str(exc), time.monotonic() - started, kind="check", state="failed",
+        )
     return ProjectAcceptance(
         status=status,
         summary=summary,
@@ -305,6 +314,10 @@ def check_http(model, plan, port, proc, logs, output):
                 break
         except OSError:
             time.sleep(0.2)
+    model.store.activity(
+        model.run_id, "服务已启动", time.monotonic() - start,
+        kind="check", state="passed", subject="启动",
+    )
 
     opener = build_opener(ProxyHandler({}), NoRedirect())
     saved = {}
@@ -375,7 +388,13 @@ def check_http(model, plan, port, proc, logs, output):
                             raise ValueError(f"响应字段 {key} 与预期不一致")
                     saved.update({name: field(data, key) for name, key in step.capture.items()})
         except (ValueError, KeyError, TypeError, IndexError, OSError) as exc:
-            model.store.activity(model.run_id, f"{step.label} · 失败", time.monotonic() - tick)
+            model.store.activity(
+                model.run_id, f"{step.label} · 失败", time.monotonic() - tick,
+                kind="check", state="failed", subject=step.label,
+            )
             raise ValueError(f"{step.label}：{exc}") from exc
-        model.store.activity(model.run_id, f"{step.label} · 通过", time.monotonic() - tick)
+        model.store.activity(
+            model.run_id, f"{step.label} · 通过", time.monotonic() - tick,
+            kind="check", state="passed", subject=step.label,
+        )
         logs.append(f"通过：{step.label}")
