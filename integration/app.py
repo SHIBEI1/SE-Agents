@@ -775,6 +775,12 @@ if config.mode != "mock" and (pause := service.resumable_pause(run, board, confi
         if pause.kind == "graph_steps":
             if st.button("从检查点继续", key=f"resume-graph-{run_id}"):
                 schedule_budget_resume(run_id, run["revision"])
+        elif config.auto_expand_budget is not False:
+            st.caption("请求次数、Token 和运行时间额度会自动调整。协商轮次和停滞检查仍然生效。")
+            if pause.kind in {"calls", "tokens", "seconds"} and st.button(
+                "从保存的进度继续", key=f"auto-resume-{run_id}",
+            ):
+                schedule(run_id)
         else:
             limit, maximum = service.resume_bounds(pause, config)
             if pause.kind == "tokens" and pause.phase:

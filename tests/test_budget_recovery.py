@@ -11,7 +11,7 @@ from test_engineering import approve, design, plan
 
 from integration.cli import describe
 from integration.models import ModelError, ModelRunner
-from integration.schemas import Frame, RunConfig
+from integration.schemas import DeliberationPause, Frame, RunConfig, StageBudget
 from integration.service import Service
 from integration.storage import BudgetLimit
 
@@ -115,6 +115,84 @@ def test_planning_resumes_from_same_checkpoint_after_raising_call_limit(tmp_path
     assert restarted.store.board(run, stopped["revision"]) == board
     assert restarted.store.call_log(run)[:len(calls)] == calls
     assert phases == ["engineering_design", "task_decompose", "plan_review"]
+
+
+def test_automatic_budget_resume_preserves_checkpoint_and_approval(tmp_path, monkeypatch):
+    phases = []
+
+    def provider(phase, role, payload):
+        phases.append(phase)
+        return {"engineering_design": design, "task_decompose": plan,
+                "plan_review": lambda: {"findings": []}}[phase]()
+
+    monkeypatch.setattr("integration.models.mock_reply", provider)
+    service = Service(tmp_path)
+    run = service.create("生成任务计划", RunConfig(
+        workflow_mode="planning", max_calls=1, auto_expand_budget=True,
+    ))
+    assert service.execute(run)["status"] == "waiting_input"
+    result = approve(service, run)
+    assert result["status"] == "waiting_input"
+    assert service.request(run)["kind"] == "plan_confirm"
+    assert service.config(run).max_calls == 9
+    assert phases == ["engineering_design", "task_decompose", "plan_review"]
+    assert service.store.board(run).engineering.plan_approval is None
+
+
+def test_automatic_phase_budget_resumes_calls_and_tokens(tmp_path):
+    from assignment1.benchmark import CASES
+
+    service = Service(tmp_path)
+    case = CASES["study"]
+    run = service.create(case.idea, RunConfig(
+        workflow_mode="full", max_calls=100, max_tokens=800_000, auto_expand_budget=True,
+        stage_budgets={"negotiation": StageBudget(max_calls=1, max_tokens=1)},
+    ), case.frame)
+    result = service.execute(run)
+    assert result["status"] == "waiting_input", result["error"]
+    assert service.request(run)["kind"] == "proposal_confirm"
+    config = service.config(run)
+    assert config.stage_budgets["negotiation"].max_tokens > 1
+    assert config.stage_budgets["negotiation"].max_calls > 1
+    assert service.store.call_log(run)
+
+
+@pytest.mark.parametrize("limit", [8, 200])
+def test_phase_automatic_growth_respects_task_limit(tmp_path, limit):
+    service = Service(tmp_path)
+    run = service.create("额度恢复", RunConfig(
+        max_calls=limit, stage_budgets={"negotiation": StageBudget(max_calls=limit)},
+    ))
+    service.store.finish(run, "partial")
+    row = service.store.run(run)
+    options = service.automatic_budget_options(
+        row, DeliberationPause(kind="calls", phase="negotiation"), service.config(run),
+    )
+    if limit == 200:
+        assert options == {}
+        assert service.config(run).max_calls == 200
+    else:
+        assert service.config(run).max_calls == 16
+        assert options == {"budget_revision": row["revision"], "resume_limit": 16}
+
+
+def test_automatic_budget_recovery_stops_when_no_requests_are_made(tmp_path, monkeypatch):
+    service = Service(tmp_path)
+    run = service.create("没有进展", RunConfig(auto_expand_budget=True))
+    board = service.store.board(run)
+    board.budget_pause = DeliberationPause(kind="calls")
+    board.outcome = "partial"
+    service.store.publish(run, 0, "budget", board, finish_partial=True)
+    calls = []
+
+    def stuck(*args, **kwargs):
+        calls.append(kwargs)
+        return service.store.run(run)
+
+    monkeypatch.setattr(service, "_execute_once", stuck)
+    assert service.execute(run)["status"] == "partial"
+    assert len(calls) == 4
+    assert "停止重试以避免空转" in service.store.activities(run)[-1]["detail"]
 
 
 def test_sqlite_history_from_recommendation_trial_remains_readable(tmp_path):

@@ -358,7 +358,61 @@ class Service:
         label = {"tokens": "Token", "calls": "请求次数", "seconds": "运行秒数", "rounds": "协商轮次"}[pause.kind]
         return RunConfig.model_validate(data), f"{scope}{label}上限由 {old_limit:,} 调整为 {new_limit:,}，已用量保留。"
 
-    def execute(
+    def execute(self, run_id: str, answer: dict | None = None, **options) -> dict:
+        config = self.config(run_id)
+        automatic = config.auto_expand_budget
+        if automatic is None:
+            automatic = config.mode != "mock"
+        unchanged = 0
+        previous_calls = len(self.store.call_log(run_id))
+        # Historical budget pauses can be resumed through the same entry point.
+        row = self.store.run(run_id)
+        pause = self.resumable_pause(row, self.store.board(run_id), config)
+        if automatic and pause and not answer and not options and pause.kind in {"calls", "tokens", "seconds"}:
+            options = self.automatic_budget_options(row, pause, config)
+            if not options:
+                return row
+        while True:
+            row = self._execute_once(run_id, answer, **options)
+            if not automatic:
+                return row
+            config = self.config(run_id)
+            pause = self.resumable_pause(row, self.store.board(run_id), config)
+            if not pause or pause.kind not in {"calls", "tokens", "seconds"}:
+                return row
+            calls = len(self.store.call_log(run_id))
+            unchanged = unchanged + 1 if calls == previous_calls else 0
+            previous_calls = calls
+            if unchanged >= 4:
+                self.store.activity(run_id, "自动恢复未产生新的模型请求，停止重试以避免空转。")
+                return row
+            options = self.automatic_budget_options(row, pause, config)
+            if not options:
+                return row
+            answer = None
+
+    def automatic_budget_options(self, row: dict, pause: DeliberationPause, config: RunConfig) -> dict:
+        old, maximum = self.resume_bounds(pause, config)
+        if maximum is not None and old >= maximum:
+            if pause.phase:
+                task_pause = DeliberationPause(kind=pause.kind)
+                task_old, task_maximum = self.resume_bounds(task_pause, config)
+                if task_maximum is None or task_old < task_maximum:
+                    target = task_old + max(8, task_old // 2)
+                    if task_maximum is not None:
+                        target = min(target, task_maximum)
+                    updated, note = self.extend_budget(task_pause, config, target)
+                    with self.worker_lock():
+                        self.store.update_budget(row["id"], row["revision"], updated, "自动恢复：" + note)
+                    return self.automatic_budget_options(row, pause, updated)
+            if maximum is not None and old >= maximum:
+                self.store.activity(row["id"], "已达到配置允许的请求总数上限，自动恢复停止。")
+                return {}
+        increment = {"calls": max(8, old // 2), "tokens": max(50_000, old // 2), "seconds": 900}[pause.kind]
+        target = min(old + increment, maximum) if maximum is not None else old + increment
+        return {"budget_revision": row["revision"], "resume_limit": target}
+
+    def _execute_once(
         self,
         run_id: str,
         answer: dict | None = None,
