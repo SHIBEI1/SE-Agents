@@ -809,7 +809,7 @@ elif (config.mode != "mock" and (can_reopen_conditional := getattr(service, "can
                 st.write(zh(f"{ref} · {condition}"))
         if st.button("补充条件或调整方案", key=f"reopen-conditional-{run_id}", type="primary"):
             schedule(run_id)
-elif config.mode != "mock" and service.can_reopen_problem(run, board):
+elif service.can_reopen_problem(run, board):
     with thread:
         st.info("任务已保留当前进度。确认首版范围后可以从这里继续。")
         if st.button("补充首版范围并继续", key=f"reopen-problem-{run_id}", type="primary"):

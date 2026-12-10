@@ -952,9 +952,6 @@ class Workshop:
             }
         board.outcome = board.stop_reason = None
         if ledger.problem_round >= self.model.config.max_problem_rounds:
-            if decision_policy.enabled(board) and (question.get("conflicts") or question.get("user_decision")):
-                board.outcome, board.stop_reason = "partial", "首版方向仍有事项需要用户明确。"
-                return self.commit(state, "problem_gate", board, halt=True, revise=False)
             exploration.apply_confirmed_scope(board, record)
             ledger.convergence = result("CONTINUE", "首版范围已确认，开始探索候选。")
             strategies.register_independent(board)

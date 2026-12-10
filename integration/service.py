@@ -244,7 +244,7 @@ class Service:
         return bool(
             ledger and ledger.problem_question and ledger.convergence
             and ledger.convergence.status == "HUMAN_REQUIRED"
-            and board.stop_reason == ledger.problem_question["question"]
+            and not (board.decisions and board.decisions[-1].kind == "stop")
         )
 
     @staticmethod

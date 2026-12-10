@@ -392,7 +392,7 @@ def test_clear_scope_reply_prevents_repeated_questions_without_source_conflict(t
     assert service.store.board(identifier).deliberation.problem_ambiguity
 
 
-@pytest.mark.parametrize("legacy_stop", [False, True])
+@pytest.mark.parametrize("legacy_stop", [False, True, "generic_reason"])
 def test_problem_confirmation_survives_round_limit_and_applies_default(tmp_path, monkeypatch, legacy_stop):
     service = Service(tmp_path)
     config = RunConfig(workflow_mode="full", max_problem_rounds=1, max_calls=80, max_tokens=480_000)
@@ -402,6 +402,8 @@ def test_problem_confirmation_survives_round_limit_and_applies_default(tmp_path,
             board = workshop.load(state, "problem_gate")
             ledger = board.deliberation
             board.outcome, board.stop_reason = "partial", ledger.problem_question["question"]
+            if legacy_stop == "generic_reason":
+                board.stop_reason = "首版方向仍有事项需要用户明确。"
             ledger.convergence = convergence_result(
                 "HUMAN_REQUIRED", board.stop_reason, pending=[ledger.problem.problem_id],
             )
@@ -431,6 +433,38 @@ def test_problem_confirmation_survives_round_limit_and_applies_default(tmp_path,
                and goal.inference_reason for goal in board.deliberation.problem.goals)
     assert not board.stop_reason and board.deliberation.problem_round == 1
     assert [row for row in service.store.call_log(identifier) if row["task"].startswith("problem_")] == before_problem
+
+
+def test_explicit_product_choice_at_round_limit_advances_without_hidden_pause(tmp_path, monkeypatch):
+    def provider(phase, role, payload):
+        reply = mock_reply(phase, role, payload)
+        if phase == "problem_definition":
+            reply["question"] = {
+                "question": "是否需要关闭页面后保留数据？",
+                "impact": "决定数据存储方式。", "default": "跨会话保留",
+                "options": ["跨会话保留", "仅当前页面"],
+            }
+            reply["user_decision"] = {
+                "category": "product_direction", "reason": "存储行为影响首版使用方式。",
+                "source_id": "USER-IDEA", "quote": "工具",
+            }
+        return reply
+
+    monkeypatch.setattr("integration.models.mock_reply", provider)
+    service = Service(tmp_path)
+    run = service.create("工具", RunConfig(workflow_mode="full", max_problem_rounds=1))
+    assert service.execute(run)["status"] == "waiting_input"
+    request = service.request(run)
+    assert request["payload"]["questions"][0]["requires_user_input"]
+    after = service.execute(run, {
+        "request_id": request["id"], "value": {"reply": "跨会话保留"}, "reason": "明确数据保留要求",
+    })
+    assert after["status"] == "waiting_input", after["error"]
+    assert service.request(run)["kind"] == "proposal_confirm"
+    board = service.store.board(run)
+    assert board.deliberation.problem_question is None
+    assert any(goal.text == "跨会话保留" and goal.origin == "user"
+               for goal in board.deliberation.problem.goals)
 
 
 def test_convergence_state_is_visible_while_awaiting_human_decision(tmp_path, monkeypatch):
