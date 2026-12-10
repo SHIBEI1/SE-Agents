@@ -168,6 +168,9 @@ if __name__ == '__main__':
     result = verify_project(ModelRunner(service.store, run, config), files, plan, enabled=True)
     assert result.status == "passed", result.output
     assert "通过：检查保存结果" in result.output
+    plan.checks[1].capture["note"] = "$.notes[-1]"
+    with pytest.raises(ValueError, match="JSON 字段点路径"):
+        validate_runtime_plan(plan, set(files))
 
 
 @pytest.mark.parametrize("entry", ["./src/server.js", "node src/server.js", r"src\server.js"])

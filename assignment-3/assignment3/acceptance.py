@@ -111,8 +111,15 @@ def validate_runtime_plan(plan: RuntimeAcceptance, paths: set[str]) -> None:
     ):
         raise ValueError("验收请求必须使用以 / 开头的本机应用路径。")
     for step in plan.checks:
-        if any("document.querySelector" in field for field in step.capture.values()):
-            raise ValueError(f"{step.label} 的 capture 只能从 JSON 响应读取字段路径，HTML 请用 html 断言。")
+        paths_to_check = [*step.fields, *step.capture.values()]
+        if any(
+            any(token in field for token in ("[", "]", "(", ")")) or field.startswith("$")
+            for field in paths_to_check
+        ):
+            raise ValueError(
+                f"{step.label} 的 fields/capture 只能使用 JSON 字段点路径（例如 items.0.name），"
+                "网页内容请用 html 断言。"
+            )
         if plan.surface == "web" and isinstance(step.body, str) and re.match(r"^[\w.-]+=", step.body):
             raise ValueError(f"{step.label} 的 HTML 表单需在 form 填写参数对象，body 仅用于 JSON。")
     submitted = False
@@ -415,6 +422,9 @@ def check_http(model, plan, port, proc, logs, output):
                 ):
                     raise ValueError("HTML 页面缺少预期内容")
                 if step.fields or step.capture:
+                    content_type = response.headers.get_content_type()
+                    if content_type == "text/html":
+                        raise ValueError("此路由返回 HTML。fields 和 capture 需要 JSON 响应，请核对验收契约。")
                     data = json.loads(raw)
                     for key, expected in step.fields.items():
                         if field(data, key) != fill(expected):
