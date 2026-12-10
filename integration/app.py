@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
 import time
@@ -33,7 +34,7 @@ from integration.presentation import (
     zh,
 )
 from integration.reporting import export_json, export_markdown, technical_body
-from integration.schemas import DIMENSIONS, ROLE_NAMES
+from integration.schemas import DIMENSIONS, ROLE_NAMES, DesignReference
 from integration.service import Busy, Service
 from integration.task_execution import execute_task
 from integration.workflow import saved_critiques
@@ -131,43 +132,27 @@ def get_workspace(data_dir: str):
 
 service, pool = get_workspace(os.environ.get("SE_AGENTS_DATA_DIR", str(ROOT / "data")))
 
-WORKFLOW_CHOICES = {
-    "技术报告与项目构建": "legacy",
-    "完整流程：从想法到任务编排": "full",
-    "课堂作业二：设计规格到任务编排": "planning",
-}
-
-
 def remember_new_task_setting(key: str) -> None:
     st.session_state[f"saved-{key}"] = st.session_state[key]
 
 
-def new_task_settings() -> tuple[str, str, int, bool]:
+def new_task_settings() -> tuple[str, int, bool]:
     with st.expander("更多设置"):
         name = st.text_input("任务名称（选填）", max_chars=60)
-        workflow = st.selectbox(
-            "选择起点", list(WORKFLOW_CHOICES), key="workflow-choice",
-            index=list(WORKFLOW_CHOICES).index(
-                st.session_state.get("saved-workflow-choice", next(iter(WORKFLOW_CHOICES)))
-            ),
-            on_change=remember_new_task_setting, args=("workflow-choice",),
+        parallel = st.number_input(
+            "最大并行任务数", min_value=1, max_value=4,
+            value=st.session_state.get("saved-max-parallel-tasks", 2), step=1,
+            key="max-parallel-tasks",
+            on_change=remember_new_task_setting, args=("max-parallel-tasks",),
         )
-        mode = WORKFLOW_CHOICES[workflow]
-        parallel = st.session_state.get("saved-max-parallel-tasks", 2)
-        if mode != "legacy":
-            parallel = st.number_input(
-                "最大并行任务数", min_value=1, max_value=4, value=parallel, step=1,
-                key="max-parallel-tasks",
-                on_change=remember_new_task_setting, args=("max-parallel-tasks",),
-            )
-        autonomous_intake = mode == "full" and st.checkbox(
+        autonomous_intake = st.checkbox(
             "自主补全首版范围",
             value=st.session_state.get("saved-autonomous-intake", True),
             key="autonomous-intake",
             on_change=remember_new_task_setting, args=("autonomous-intake",),
             help="开启后，系统补全可合理推断的范围，汇总供你确认。需要你决定产品方向时会单独询问。",
         )
-    return name, mode, int(parallel), autonomous_intake
+    return name, int(parallel), autonomous_intake
 
 
 @st.fragment(run_every="1s")
@@ -375,32 +360,39 @@ def message(kind: str, text: str) -> None:
         st.markdown(text)
 
 
-def read_idea(idea, upload=None) -> str:
+def read_design_reference(upload) -> DesignReference | None:
     if upload is None:
-        return idea
+        return None
     if upload.size > 1_048_576:
         raise ValueError("文件超过 1 兆字节。")
+    name = upload.name
+    extension = Path(name).suffix.lower()
     try:
-        content = upload.getvalue().decode("utf-8-sig")
+        content = upload.getvalue().decode("utf-8-sig").strip()
     except UnicodeError as exc:
-        raise ValueError("无法读取文件，请将内容粘贴到输入框。") from exc
-    return "\n\n".join(part for part in (idea.strip(), content.strip()) if part)
+        raise ValueError("无法读取设计规格，请将文件保存为 UTF-8 后重试。") from exc
+    if not 1 <= len(content) <= 60_000:
+        raise ValueError("设计规格须包含 1 到 60,000 个字符。")
+    if extension == ".json":
+        try:
+            spec = json.loads(content)
+        except (ValueError, RecursionError) as exc:
+            raise ValueError("无法读取 JSON 设计规格，请检查文件格式。") from exc
+        if not isinstance(spec, dict) or not spec:
+            raise ValueError("JSON 设计规格须包含一个非空对象。")
+    return DesignReference(name=name, text=content)
 
 
-def new_chat(name: str, mode: str, parallel: int, autonomous_intake: bool) -> None:
+def new_chat(name: str, parallel: int, autonomous_intake: bool) -> None:
     st.title("软件工程工作流")
-    if mode == "planning":
-        st.write("上传已有设计规格，确认模块与需求后，由 PM Agent 拆分任务。可编辑依赖并重排甘特图。")
-    elif mode == "full":
-        st.write("Agent 独立构思、比较并复核候选，汇总一个推荐方案供你确认。")
-    else:
-        st.write("输入想法生成技术报告，经确认后可构建项目。")
+    st.write("用户想法 → 项目方案 → 技术编排 → 项目构建")
+    st.caption("点击输入框左侧的「＋」可附上已有设计规格，支持 Markdown、TXT 和 JSON。")
     config = None
     try:
         config = configured_model()
         config = config.model_copy(update={
-            "workflow_mode": mode, "max_parallel_tasks": parallel,
-            "chat_mode": mode == "full", "max_calls": 100,
+            "workflow_mode": "full", "max_parallel_tasks": parallel,
+            "chat_mode": True, "max_calls": 100,
             "max_tokens": 800_000, "max_output_tokens": 8192,
             "autonomous_intake": bool(autonomous_intake),
         })
@@ -408,28 +400,17 @@ def new_chat(name: str, mode: str, parallel: int, autonomous_intake: bool) -> No
         st.warning(str(exc))
     if config:
         st.caption(f"当前模型为 {config.model}。发送后将调用模型。")
-    if mode == "planning":
-        with st.form("import-design-spec"):
-            upload = st.file_uploader("选择设计规格文件", type=["md", "txt"], max_upload_size=1)
-            idea = st.text_area("或粘贴设计规格", max_chars=60_000, height=150)
-            submitted = st.form_submit_button("导入设计规格", type="primary", disabled=config is None)
-        if not submitted:
-            return
-    else:
-        submission = st.chat_input(
-            "输入软件想法，按回车发送", key="new_idea", max_chars=10000,
-            accept_file=True, file_type=["txt", "md"], max_upload_size=1,
-            disabled=config is None,
-        )
-        if not submission:
-            return
-        if isinstance(submission, str):
-            idea, upload = submission, None
-        else:
-            idea = submission.text or ""
-            upload = submission.files[0] if submission.files else None
+    submission = st.chat_input(
+        "输入软件想法，可附上设计规格", key="new_idea", max_chars=10000,
+        accept_file=True, file_type=["txt", "md", "json"], max_upload_size=1,
+        disabled=config is None,
+    )
+    if not submission or config is None:
+        return
+    idea = submission.text or ""
+    upload = submission.files[0] if submission.files else None
     try:
-        schedule(service.create(read_idea(idea, upload), config, name=name))
+        schedule(service.create(idea, config, name=name, design_reference=read_design_reference(upload)))
     except ValueError as exc:
         st.error(zh(str(exc)))
 
@@ -569,7 +550,7 @@ with st.sidebar:
             st.session_state.next_task = task_id
             st.rerun()
     if selected is None:
-        name, mode, parallel, autonomous_intake = new_task_settings()
+        name, parallel, autonomous_intake = new_task_settings()
 
 if notice := st.session_state.pop("notice", None):
     st.success(notice)
@@ -581,7 +562,7 @@ if active:
     selected = st.session_state.active_task
 if selected is None:
     build_panel()
-    new_chat(name, mode, parallel, autonomous_intake)
+    new_chat(name, parallel, autonomous_intake)
     st.stop()
 
 run_id = selected
@@ -598,6 +579,10 @@ transcript = service.store.chat_messages(run_id)
 thread = st.container(border=False, key=f"thread-{run_id}")
 with thread:
     message("user", board.idea)
+    if board.design_reference:
+        with st.expander("原始设计规格附件"):
+            st.text(board.design_reference.name)
+            st.code(board.design_reference.text, wrap_lines=True)
     if board.decisions and (not transcript or board.project_build):
         with st.expander("此前的决定"):
             for decision in board.decisions:

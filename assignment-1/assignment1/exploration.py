@@ -73,6 +73,8 @@ PREFIX = {
 
 def source_texts(board: Blackboard) -> dict[str, str]:
     sources = {"USER-IDEA": board.idea}
+    if board.design_reference:
+        sources["USER-DESIGN-SPEC"] = board.design_reference.text
     if board.frame:
         for field, ref in (("audience", "USER-AUDIENCE"), ("goal", "USER-GOAL"),
                            ("constraints", "USER-SCOPE")):

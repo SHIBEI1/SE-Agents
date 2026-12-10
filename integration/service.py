@@ -26,6 +26,7 @@ from integration.schemas import (
     BudgetPhase,
     Deliberation,
     DeliberationPause,
+    DesignReference,
     Frame,
     FrameNotes,
     ProjectBuild,
@@ -88,8 +89,14 @@ class Service:
         *,
         name: str = "",
         frame_hints: FrameNotes | None = None,
+        design_reference: DesignReference | None = None,
     ) -> str:
         idea = idea.strip()
+        if design_reference:
+            if config.workflow_mode != "full":
+                raise ValueError("请使用完整流程导入设计规格附件。")
+            if not idea:
+                idea = f"根据《{design_reference.name}》设计项目"
         limit = 60_000 if config.workflow_mode == "planning" else 10_000
         if not 1 <= len(idea) <= limit:
             raise ValueError(f"输入须为 1 到 {limit:,} 个字符。")
@@ -116,6 +123,7 @@ class Service:
         return self.store.create(
             Blackboard(
                 idea=idea, frame=frame, frame_hints=frame_hints, engineering=engineering,
+                design_reference=design_reference,
                 deliberation=Deliberation(delegated_decisions=config.decision_policy) if config.workflow_mode == "full"
                 and config.deliberation_mode != "baseline" else None,
             ),

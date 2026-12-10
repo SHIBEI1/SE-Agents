@@ -135,6 +135,7 @@ def validate_delivery(part: Delivery, requirements: list[Requirement]) -> None:
 def context(board: Blackboard) -> dict:
     result = {
         "用户原始想法": board.idea,
+        **board.design_reference_context(),
         "用户提供的补充背景": (
             board.frame_hints.model_dump(exclude_none=True) if board.frame_hints else {}
         ),

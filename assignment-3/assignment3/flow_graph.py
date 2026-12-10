@@ -15,6 +15,7 @@ REPORT_STEPS = (
     "design_probe", "design_clarify", "report_scope", "report_architecture",
     "report_delivery", "report_tests", "report_review", "technical_report",
 )
+PLANNING_STEPS = {"task_decompose", "plan_review", "plan_confirm", "orchestrate"}
 STAGE_BY_LABEL = {label: key for key, label in STAGES.items()}
 EXECUTION_STATES = {
     "queued": "pending", "running": "running", "waiting_input": "waiting",
@@ -155,7 +156,7 @@ def graph_edges(groups, *, build_plan=None):
                 elif pair in REWORK_ROUTES:
                     edges[-1]["label"] = "返工"
         previous = last
-        if section == 1 and build_plan:
+        if group["title"] == "项目构建" and build_plan:
             files = {step["file"]: step for step in steps if step.get("file") and not step.get("repair")}
             for entry in build_plan.files:
                 for dependency in entry.dependencies:
@@ -316,8 +317,13 @@ def workflow_graph(store, run, board, config):
     if build and report_run:
         config = RunConfig.model_validate_json(report_run["config"])
     report = [node(
-        "提交软件想法" if config.workflow_mode != "planning" else "导入设计规格",
-        "completed", detail=board.idea, timestamp=report_run["created"] if report_run else None,
+        "导入设计规格" if config.workflow_mode == "planning" else "提交软件想法",
+        "completed",
+        detail=(
+            f"{board.idea}\n设计规格附件：{board.design_reference.name}"
+            if board.design_reference else board.idea
+        ),
+        timestamp=report_run["created"] if report_run else None,
     )]
     starts_with_frame = config.workflow_mode == "full" or (
         config.workflow_mode == "legacy" and not config.technical_mode
@@ -354,7 +360,14 @@ def workflow_graph(store, run, board, config):
         build_run = run if build else store.latest_project_build(run["id"], run["revision"])
     else:
         build_run = None
-    groups = [{"title": "方案设计", "nodes": report}]
+    if config.workflow_mode == "full":
+        split = next((index for index, step in enumerate(report)
+                      if step.get("phase") in PLANNING_STEPS), len(report))
+    else:
+        split = len(report)
+    groups = [{"title": "方案设计", "nodes": report[:split]}]
+    if split < len(report):
+        groups.append({"title": "技术编排", "nodes": report[split:]})
     build_plan = None
     if build_run:
         from assignment3.project import Plan

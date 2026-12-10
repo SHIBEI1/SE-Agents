@@ -641,8 +641,14 @@ class ProjectBuildResult(Record):
     acceptance: ProjectAcceptance | None = None
 
 
+class DesignReference(Record):
+    name: str
+    text: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=60_000)]
+
+
 class Blackboard(Record):
     idea: str
+    design_reference: DesignReference | None = Field(default=None, exclude_if=lambda value: value is None)
     frame: Frame | None = None
     frame_hints: FrameNotes | None = None
     divergence_notes: dict[Role, str] = Field(default_factory=dict)
@@ -668,3 +674,11 @@ class Blackboard(Record):
     budget_pause: DeliberationPause | None = None
     engineering: Engineering | None = None
     deliberation: Deliberation | None = None
+
+    def design_reference_context(self) -> dict:
+        if self.design_reference is None:
+            return {}
+        return {
+            "已有设计规格（供参考）": self.design_reference.model_dump(),
+            "规格使用方式": "保留与当前目标一致的内容。如有冲突，以用户明确确认的范围与决定为准。",
+        }

@@ -18,15 +18,25 @@ from integration.models import ModelInvalidOutput, ModelRunner
 from integration.schemas import Blackboard, Divergence, Role
 
 
+def problem_context(board: Blackboard) -> dict:
+    payload = {"sources": exploration.source_texts(board), "frame": board.frame.model_dump()}
+    if board.design_reference:
+        payload["规格使用方式"] = (
+            "USER-DESIGN-SPEC 是用户上传的参考规格。结合当前想法使用，以用户最新明确的决定为准。"
+        )
+    return payload
+
+
 def problem_view(board: Blackboard, role: Role, model: ModelRunner) -> exploration.ProblemPerspective:
-    sources = exploration.source_texts(board)
+    payload = problem_context(board)
+    sources = payload["sources"]
 
     def check(view: exploration.ProblemPerspective) -> None:
         if not exploration.ground_observations(view.observations, sources):
             raise ValueError("问题探索至少需要一条可登记的观察。")
 
     view = model.run(
-        "problem_explore", role, {"sources": sources, "frame": board.frame.model_dump()},
+        "problem_explore", role, payload,
         exploration.ProblemPerspective, check,
     )
     return view.model_copy(update={
@@ -37,7 +47,7 @@ def problem_view(board: Blackboard, role: Role, model: ModelRunner) -> explorati
 def define_problem(board: Blackboard, model: ModelRunner) -> None:
     ledger = board.deliberation
     payload = {
-        "sources": exploration.source_texts(board), "frame": board.frame.model_dump(),
+        **problem_context(board),
         "role_views": {
             f"VIEW-{role}": {
                 "observations": [item.model_dump() for item in observations],
@@ -45,7 +55,7 @@ def define_problem(board: Blackboard, model: ModelRunner) -> None:
             } for role, observations in ledger.problem_views.items()
         },
     }
-    sources = exploration.source_texts(board)
+    sources = payload["sources"]
     views = payload["role_views"].keys()
 
     def grounded(value: exploration.ProblemDefinition) -> exploration.ProblemDefinition:

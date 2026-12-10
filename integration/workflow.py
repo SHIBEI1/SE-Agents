@@ -570,6 +570,7 @@ class Workshop:
             "requirements_spec", "user",
             {"想法": board.idea, "选定方案": traceability.proposal_for_specification(board, context),
              "尚未解决的评审条件": board.proposal_review_issues,
+             **board.design_reference_context(),
              "修改意见": engineering.feedback, **context,
              **({"对照实验": True} if self.model.config.evaluation_only else {})},
             DesignSpecification, lambda draft: scope_contract.validate_content(board, draft),
@@ -642,6 +643,7 @@ class Workshop:
                  baseline.model_dump() if self.model.config.evaluation_only else board.technical_report.sections
              ),
              "已确认需求": baseline.model_dump() if baseline else None,
+             **board.design_reference_context(),
              "修改意见": engineering.feedback, **traceability.specification_context(board),
              **({"对照实验": True} if self.model.config.evaluation_only else {})},
             DesignSpecification, check,
@@ -1061,6 +1063,8 @@ class Workshop:
     def divergence_input(board: Blackboard, role: Role) -> dict:
         payload = {"idea": board.idea, "frame": board.frame.model_dump(),
                    **phases.exploration_context(board), **strategies.independent_payload(board, role)}
+        if not (board.deliberation and board.deliberation.problem):
+            payload.update(board.design_reference_context())
         if board.engineering and board.engineering.feedback:
             payload["feedback"] = board.engineering.feedback
         return payload

@@ -1,6 +1,7 @@
 import copy
 
 import pytest
+from assignment3.flow_graph import workflow_graph
 
 from integration.mock import mock_reply
 from integration.planning import (
@@ -12,7 +13,7 @@ from integration.planning import (
     validate_spec,
 )
 from integration.reporting import export_design_spec, export_technical_report
-from integration.schemas import RunConfig
+from integration.schemas import DesignReference, RunConfig
 from integration.service import Service
 from integration.task_execution import execute_task, update_task
 
@@ -189,14 +190,49 @@ def test_schedule_starts_waiting_tasks_when_a_slot_frees_up():
     assert row["planned_start"] == 1
 
 
-def test_full_flow_reaches_requirements_design_and_plan(tmp_path, engineering_replies, monkeypatch):
+@pytest.mark.parametrize("entry", ["idea", "idea-and-spec", "spec"])
+def test_full_flow_reaches_requirements_design_and_plan(
+    tmp_path, engineering_replies, monkeypatch, entry,
+):
+    from integration import models
+    from integration import service as service_module
+
+    idea = "校园工具\n目标用户：学生\n目标：便于查询\n限制：四周完成"
+    draft = DesignReference(name="campus.md", text="设计规格草稿：首版使用 SQLite。")
+    reference = None if entry == "idea" else draft
+    previous = models.mock_reply
+    received_reference = set()
+
+    def reply_with_reference(phase, role, payload):
+        if phase in {"problem_explore", "problem_definition"}:
+            found = payload["sources"].get("USER-DESIGN-SPEC")
+            assert found == (reference.text if reference else None)
+            received_reference.add(phase)
+        elif phase in {"requirements_spec", "report_scope", "engineering_design"}:
+            source = payload["输入"] if phase == "report_scope" else payload
+            assert source.get("已有设计规格（供参考）") == (
+                reference.model_dump() if reference else None
+            )
+            received_reference.add(phase)
+        return previous(phase, role, payload)
+
+    monkeypatch.setattr(models, "mock_reply", reply_with_reference)
     service = Service(tmp_path)
     run = service.create(
-        "校园工具\n目标用户：学生\n目标：便于查询\n限制：四周完成",
-        RunConfig(workflow_mode="full", chat_mode=True),
+        "" if entry == "spec" else idea,
+        RunConfig(workflow_mode="full", technical_mode=True, chat_mode=True,
+                  autonomous_intake=True, max_calls=100, max_tokens=800_000),
+        design_reference=reference,
     )
+    initial = service.store.board(run)
+    assert initial.idea == ("根据《campus.md》设计项目" if entry == "spec" else idea)
+    assert initial.design_reference == reference
+    assert initial.engineering.source_text == ""
     service.execute(run)
     pending = service.store.run(run)
+    config = service.config(run)
+    graph = workflow_graph(service.store, pending, service.store.board(run), config)
+    assert [group["title"] for group in graph["groups"]] == ["方案设计"]
     with pytest.raises(ValueError, match="请先"):
         service.create_build(run, pending["revision"], str(tmp_path / "too-early"))
     kinds = []
@@ -216,17 +252,17 @@ def test_full_flow_reaches_requirements_design_and_plan(tmp_path, engineering_re
     assert any(item.kind == "select" and item.actor == "orchestrator" for item in board.decisions)
     assert board.engineering.requirements_approval
     assert board.technical_report and board.engineering.plan_approval
+    assert received_reference == {
+        "problem_explore", "problem_definition", "requirements_spec", "report_scope",
+        "engineering_design",
+    }
     spec = export_design_spec(board.engineering.design, confirmed=True)
     assert all(value in spec for value in ("已确认", "R01", "MOD02", "IF01", "使用SQLite持久化"))
     report = export_technical_report(board, service.store.run(run)["name"])
     assert all(title in report for title in board.technical_report.sections)
     assert any(phase == "diverge" for phase, _ in engineering_replies)
 
-    from integration import models
-    from integration import service as service_module
-
     monkeypatch.setattr(service_module, "configured_model", lambda: RunConfig(technical_mode=True))
-    previous = models.mock_reply
     attempts = []
     repair_attempts = []
     files = {
@@ -289,7 +325,17 @@ def test_full_flow_reaches_requirements_design_and_plan(tmp_path, engineering_re
     build = service.create_build(run, service.store.run(run)["revision"], str(target), verify_locally=True)
     completed = service.execute(build)
     assert completed["status"] == "completed", completed["error"]
-    result = service.store.board(build).project_result
+    built_board = service.store.board(build)
+    assert built_board.design_reference == reference
+    graph = workflow_graph(service.store, completed, built_board, service.config(build))
+    assert [group["title"] for group in graph["groups"]] == ["方案设计", "技术编排", "项目构建"]
+    groups = {step["id"]: group["title"] for group in graph["groups"] for step in group["nodes"]}
+    assert {
+        (groups[edge["source"]], groups[edge["target"]])
+        for edge in graph["edges"] if groups[edge["source"]] != groups[edge["target"]]
+    } == {("方案设计", "技术编排"), ("技术编排", "项目构建")}
+    assert any(edge["kind"] == "dependency" for edge in graph["edges"])
+    result = built_board.project_result
     assert result.acceptance.status == "passed", result.acceptance.output
     assert attempts == ["app.py", "app.py", "tests/test_app.py", "README.md", "app.py"]
     assert repair_attempts == [list(files)] * 2
@@ -602,10 +648,8 @@ def test_front_page_and_planning_dashboard(tmp_path, engineering_replies, monkey
     app_file = str(Path(__file__).resolve().parents[1] / "integration" / "app.py")
     app = AppTest.from_file(app_file, default_timeout=30).run()
     assert not app.exception
-    choice = next(item for item in app.selectbox if item.label == "选择起点")
-    assert "课堂作业二：设计规格到任务编排" in choice.options
-    choice.set_value("课堂作业二：设计规格到任务编排").run()
-    assert not app.exception
+    assert not any(item.label == "选择起点" for item in app.selectbox)
+    assert set(app.chat_input(key="new_idea").proto.file_type) == {".txt", ".md", ".json"}
     next(button for button in app.button if button.key == f"select-{run}").click().run()
     assert not app.exception
     assert {tab.label for tab in app.tabs} >= {
@@ -618,8 +662,10 @@ def test_front_page_and_planning_dashboard(tmp_path, engineering_replies, monkey
 
 
 def test_upload_design_and_edit_gantt_in_workbench(tmp_path, engineering_replies, monkeypatch):
+    from io import BytesIO
     from pathlib import Path
 
+    import streamlit as st
     from streamlit.testing.v1 import AppTest
 
     from integration import models
@@ -635,20 +681,44 @@ def test_upload_design_and_edit_gantt_in_workbench(tmp_path, engineering_replies
     root = Path(__file__).resolve().parents[1]
     service = Service(tmp_path)
     app = AppTest.from_file(str(root / "integration" / "app.py"), default_timeout=30).run()
+    spec = root / "examples" / "design-notes.md"
+    data = spec.read_bytes()
+    upload = BytesIO(data)
+    upload.name = spec.name
+    upload.size = len(data)
+    chat_input = st.chat_input
 
-    def click(label):
-        next(button for button in app.button if button.label == label).click().run()
+    def submit_with_file(*args, **kwargs):
+        value = chat_input(*args, **kwargs)
+        if value is not None and kwargs.get("key") == "new_idea":
+            value.files.append(upload)
+        return value
+
+    def finish_turn():
         if "work" in app.session_state:
             app.session_state["work"].result(timeout=15)
             app.run()
         assert not app.exception
 
-    app.selectbox(key="workflow-choice").set_value("课堂作业二：设计规格到任务编排").run()
-    spec = root / "examples" / "design-notes.md"
-    app.file_uploader[0].set_value((spec.name, spec.read_bytes(), "text/markdown"))
-    click("导入设计规格")
+    def click(label):
+        risk = next((box for box in app.checkbox if box.label == "我已查看遗留问题与风险"), None)
+        if risk:
+            risk.check()
+        next(button for button in app.button if button.label == label).click().run()
+        finish_turn()
+
+    monkeypatch.setattr(st, "chat_input", submit_with_file)
+    idea = "我想开发笔记社区，让用户查询和分享笔记"
+    app.chat_input(key="new_idea").set_value(idea).run()
+    finish_turn()
     run = service.store.list_runs()[0]["id"]
-    assert "POST /sessions" in service.store.board(run).engineering.source_text
+    board = service.store.board(run)
+    assert board.idea == idea
+    assert board.design_reference.name == spec.name
+    assert "POST /sessions" in board.design_reference.text
+    assert not board.engineering.source_text
+    click("确认产品方向")
+    click("确认当前版本并继续")
     click("确认设计规格并拆任务")
     assert any("预计总工期 4 小时" in field.value for field in app.markdown)
     app.selectbox(key=f"edit-task-{run}").set_value("T002").run()
@@ -659,6 +729,7 @@ def test_upload_design_and_edit_gantt_in_workbench(tmp_path, engineering_replies
     assert any("甘特图已更新" in field.value for field in app.success)
     click("复核并确认任务计划")
     assert service.store.run(run)["status"] == "completed"
+    assert any(button.label == "开始构建项目" for button in app.button)
     assert not any(button.label == "保存并重排" for button in app.button)
 
 

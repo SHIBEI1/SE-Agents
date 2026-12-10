@@ -23,7 +23,7 @@ uv run --locked streamlit run integration/app.py --server.address 127.0.0.1 --se
 uv run --locked se-agents start examples/campus-study.md --workflow full
 ```
 
-网页入口选择「完整流程：从想法到任务编排」。真实模型的配置方式见[项目使用说明](../使用说明.md)。
+在工作台点击「新建任务」并发送想法即可进入完整流程。真实模型的配置方式见[项目使用说明](../使用说明.md)。
 
 ## 负责范围
 
