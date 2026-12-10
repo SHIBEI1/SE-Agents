@@ -153,11 +153,12 @@ def test_live_plan_edit_preserves_revision_and_recalculates_schedule(tmp_path, e
     assert service.store.run(run)["revision"] == before
     assert service.request(run)["id"] == request["id"]
 
-    edit.update(task_id="T002", depends_on=["T001"])
+    edit.update(task_id="T002", depends_on=["T001"], done_criteria=["查询结果与已保存内容一致"])
     assert answer(service, run, **value)["status"] == "waiting_input"
     reopened = Service(tmp_path)
     updated = reopened.store.board(run).engineering
     assert updated.plan.tasks[1].depends_on == ["T001"]
+    assert updated.plan.tasks[1].done_criteria == ["查询结果与已保存内容一致"]
     assert updated.max_parallel == 1
     assert updated.plan_approval is None and updated.plan_review is None
     assert {row.task_id: row.planned_start for row in updated.schedule_rows} == {
@@ -289,6 +290,8 @@ def test_full_flow_reaches_requirements_design_and_plan(
         if phase == "project_plan":
             assert board.engineering.design.title in payload["已确认报告"]
             assert "T001" in payload["已确认报告"]
+            assert "| 交付物 | 完成标准 |" in payload["已确认报告"]
+            assert "| T001.py |" in payload["已确认报告"]
             return {
                 "contracts": "查询账单",
                 "files": [
@@ -573,8 +576,9 @@ def test_failed_plan_rewrite_resumes_and_keeps_all_valid_criteria(
         if phase == "plan_review" and len(payload["任务计划"]["tasks"][0]["done_criteria"]) == 1:
             return {"findings": [{"task_id": "T001", "severity": "major",
                                   "issue": "请覆盖额外的登录边界场景。"}]}
-        if phase == "task_decompose" and payload["上一版任务索引"]:
+        if phase == "task_decompose" and payload["上一版完整任务计划"]:
             assert payload["需求到模块的映射"]["R01"] == ["MOD01"]
+            assert payload["上一版完整任务计划"]["tasks"][0]["done_criteria"] == plan()["tasks"][0]["done_criteria"]
             result["tasks"][0]["done_criteria"] = [
                 f"核对登录场景 {i} 的结果" for i in range(17 if fail_rewrite else 8)
             ]
@@ -594,6 +598,47 @@ def test_failed_plan_rewrite_resumes_and_keeps_all_valid_criteria(
     assert service.execute(run)["status"] == "waiting_input"
     assert not service.request(run)["payload"]["approval_blocked"]
     assert len(service.store.board(run).engineering.plan.tasks[0].done_criteria) == 8
+
+
+def test_recheck_blocked_plan_keeps_plan_and_requires_separate_approval(
+    tmp_path, engineering_replies, monkeypatch,
+):
+    from integration import models
+
+    previous = models.mock_reply
+    reviews = []
+    blocking = {"task_id": "T001", "severity": "major", "issue": "计划没有要求检查凭据"}
+
+    def reply(phase, role, payload):
+        if phase == "plan_review":
+            assert role == ("tech" if "复核请求" in payload else "devil")
+            reviews.append(payload)
+            if len(reviews) <= 2:
+                return {"findings": [blocking]}
+            return {"findings": []}
+        return previous(phase, role, payload)
+
+    monkeypatch.setattr(models, "mock_reply", reply)
+    service = Service(tmp_path)
+    run = service.create("设计规格", RunConfig(workflow_mode="planning"))
+    service.execute(run)
+    assert approve(service, run)["status"] == "waiting_input"
+    original = service.store.board(run).engineering.plan
+    snapshot = service.request(run)["payload"]["snapshot"]
+    with pytest.raises(ValueError, match="任务计划已更新"):
+        answer(service, run, action="recheck_plan", snapshot="stale")
+    for blocked in (True, False):
+        assert answer(service, run, action="recheck_plan", snapshot=snapshot)["status"] == "waiting_input"
+        engineering = service.store.board(run).engineering
+        assert engineering.plan == original and engineering.plan_approval is None
+        assert service.request(run)["payload"]["approval_blocked"] == blocked
+        if blocked:
+            with pytest.raises(ValueError, match="重大评审"):
+                approve(service, run)
+    assert len(reviews) == 3
+    assert reviews[1]["复核请求"]["上一轮意见"]["findings"] == [blocking]
+    assert reviews[1]["复核请求"]["编号"] != reviews[2]["复核请求"]["编号"]
+    assert approve(service, run)["status"] == "completed"
 
 
 def test_static_findings_cannot_unlock_downstream(tmp_path, engineering_replies, monkeypatch):
@@ -723,9 +768,15 @@ def test_upload_design_and_edit_gantt_in_workbench(tmp_path, engineering_replies
     assert any("预计总工期 4 小时" in field.value for field in app.markdown)
     app.selectbox(key=f"edit-task-{run}").set_value("T002").run()
     app.multiselect[0].set_value(["T001"])
+    next(field for field in app.text_area if field.label == "完成标准（每行一项）").set_value(
+        "查询内容列表\n只返回已保存的内容"
+    )
     click("保存并重排")
     assert any("预计总工期 6 小时" in field.value for field in app.markdown)
     assert app.multiselect[0].value == ["T001"]
+    assert service.store.board(run).engineering.plan.tasks[1].done_criteria == [
+        "查询内容列表", "只返回已保存的内容",
+    ]
     assert any("甘特图已更新" in field.value for field in app.success)
     click("复核并确认任务计划")
     assert service.store.run(run)["status"] == "completed"

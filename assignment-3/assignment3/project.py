@@ -215,10 +215,16 @@ def generate_files(
     }
     prefix = f"build_progress:{digest(plan_input)}:"
     plan_key = prefix + "plan"
+    plan = None
     if saved := model.store.cached(model.run_id, plan_key):
-        plan = Plan.model_validate_json(saved)
-        validate_plan(plan)
-    else:
+        try:
+            candidate = Plan.model_validate_json(saved)
+            validate_plan(candidate)
+            plan = candidate
+        except ValueError:
+            # Checkpoints can predate stricter validation of the generated contract.
+            pass
+    if plan is None:
         stage("project_plan")
         plan = model.run("project_plan", "tech", plan_input, Plan, validate_plan)
         model.store.activity(

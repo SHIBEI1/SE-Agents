@@ -95,6 +95,7 @@ class PlanEdit(PlanningRecord):
     depends_on: list[Reference]
     estimate_hours: float = Field(gt=0, le=16, allow_inf_nan=False)
     max_parallel: int = Field(strict=True, ge=1, le=4)
+    done_criteria: list[Line] | None = Field(default=None, min_length=1, max_length=16)
 
 
 class PlanFinding(PlanningRecord):
@@ -210,8 +211,15 @@ def validate_plan(plan: DevelopmentPlan, spec: DesignSpecification) -> None:
     covered = set()
     tested = set()
     for task in plan.tasks:
-        if set(task.requirement_ids) - requirements or set(task.module_ids) - modules.keys():
-            raise ValueError(f"{task.id} 的需求或模块引用不存在。")
+        unknown_requirements = set(task.requirement_ids) - requirements
+        unknown_modules = set(task.module_ids) - modules.keys()
+        if unknown_requirements or unknown_modules:
+            invalid = "、".join(sorted(unknown_requirements | unknown_modules))
+            raise ValueError(
+                f"{task.id} 的需求或模块引用不存在：{invalid}。"
+                f"照录设计中的需求编号 {'、'.join(sorted(requirements))}，"
+                f"模块编号 {'、'.join(sorted(modules))}。"
+            )
         linked = {ref for key in task.module_ids for ref in modules[key].requirement_ids}
         if set(task.requirement_ids) - linked:
             missing = sorted(set(task.requirement_ids) - linked)
@@ -248,10 +256,11 @@ def task_order(plan: DevelopmentPlan) -> list[str]:
 def edited_plan(plan: DevelopmentPlan, edit: PlanEdit) -> DevelopmentPlan:
     if edit.task_id not in {task.id for task in plan.tasks}:
         raise ValueError("找不到要修改的任务，请刷新后重试。")
+    changes = {"depends_on": edit.depends_on, "estimate_hours": edit.estimate_hours}
+    if edit.done_criteria is not None:
+        changes["done_criteria"] = edit.done_criteria
     updated = plan.model_copy(update={"tasks": [
-        task.model_copy(update={
-            "depends_on": edit.depends_on, "estimate_hours": edit.estimate_hours,
-        }) if task.id == edit.task_id else task
+        task.model_copy(update=changes) if task.id == edit.task_id else task
         for task in plan.tasks
     ]})
     task_order(updated)
@@ -417,15 +426,15 @@ def export_plan(engineering: Engineering) -> str:
         return ""
     lines = [f"# {engineering.design.title} 开发任务与执行编排",
              f"最大并行任务数 {engineering.max_parallel}",
-             "| 任务 | 负责人 | 来源需求 | 模块 | 依赖 | 完成标准 |",
-             "| --- | --- | --- | --- | --- | --- |"]
+             "| 任务 | 类型 | 负责人 | 来源需求 | 模块 | 依赖 | 交付物 | 完成标准 |",
+             "| --- | --- | --- | --- | --- | --- | --- | --- |"]
     def clean(value):
         return re.sub(r"[|\r\n]", " ", value)
     for task in engineering.plan.tasks:
         lines.append("| " + " | ".join(map(clean, [
-            f"{task.id} {task.title}", task.owner, ", ".join(task.requirement_ids),
+            f"{task.id} {task.title}", task.kind, task.owner, ", ".join(task.requirement_ids),
             ", ".join(task.module_ids), ", ".join(task.depends_on) or "无",
-            " / ".join(task.done_criteria),
+            " / ".join(task.deliverables), " / ".join(task.done_criteria),
         ])) + " |")
     lines.extend(["", "## 预计执行排期", "| 任务 | 批次 | 开始（小时） | 完成（小时） |",
                   "| --- | --- | --- | --- |"])

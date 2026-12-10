@@ -13,6 +13,7 @@ import time
 from pathlib import Path, PurePosixPath
 from typing import Literal
 from urllib.error import HTTPError
+from urllib.parse import urlencode
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 from pydantic import Field, JsonValue, field_validator, model_validator
@@ -34,6 +35,13 @@ class HttpCheck(Record):
     fields: dict[str, JsonValue] = Field(default_factory=dict)
     capture: dict[str, str] = Field(default_factory=dict)
     html: str | None = None
+    form: dict[str, str] | None = Field(default=None, exclude_if=lambda value: value is None)
+
+    @model_validator(mode="after")
+    def one_body_format(self):
+        if self.form is not None and self.body is not None:
+            raise ValueError("同一个请求只能选择 JSON body 或 HTML form。")
+        return self
 
 
 class RuntimeAcceptance(Record):
@@ -102,8 +110,20 @@ def validate_runtime_plan(plan: RuntimeAcceptance, paths: set[str]) -> None:
         not step.path.startswith("/") or step.path.startswith(("//", "/\\")) for step in plan.checks
     ):
         raise ValueError("验收请求必须使用以 / 开头的本机应用路径。")
-    if not any(step.fields and step.status < 300 for step in plan.checks):
-        raise ValueError("至少需要一条成功的 HTTP 验收请求断言业务数据。")
+    for step in plan.checks:
+        if any("document.querySelector" in field for field in step.capture.values()):
+            raise ValueError(f"{step.label} 的 capture 只能从 JSON 响应读取字段路径，HTML 请用 html 断言。")
+        if plan.surface == "web" and isinstance(step.body, str) and re.match(r"^[\w.-]+=", step.body):
+            raise ValueError(f"{step.label} 的 HTML 表单需在 form 填写参数对象，body 仅用于 JSON。")
+    submitted = False
+    form_result = False
+    for step in plan.checks:
+        submitted |= step.method != "GET" and step.form is not None and 200 <= step.status < 400
+        form_result |= submitted and bool(step.html) and 200 <= step.status < 300
+    if not any(step.fields and 200 <= step.status < 300 for step in plan.checks) and not (
+        plan.surface == "web" and form_result
+    ):
+        raise ValueError("请用响应字段，或用表单操作及 HTML 结果检查，断言实际业务数据。")
     if plan.surface == "web" and not any(
         step.html and step.method == "GET" and step.status == 200 for step in plan.checks
     ):
@@ -276,6 +296,7 @@ def verify_project(
             startup = f"按 README 启动：{plan.startup_command()}"
             model.store.activity(model.run_id, startup, kind="check", state="running", subject="启动")
             logs.append(startup)
+            logs.append("验收环境通过 HOST、PORT 和 DB_PATH 指定监听地址、端口和独立数据库。")
             with (
                 tempfile.TemporaryFile() as output,
                 launch(entry_command, output, prefix=entry_prefix) as proc,
@@ -349,9 +370,14 @@ def check_http(model, plan, port, proc, logs, output):
         tick = time.monotonic()
         try:
             headers = {key: str(value) for key, value in fill(step.headers).items()}
-            body = json.dumps(fill(step.body)).encode() if step.body is not None else None
-            if body is not None:
+            if step.form is not None:
+                headers.setdefault("Content-Type", "application/x-www-form-urlencoded")
+                body = urlencode(fill(step.form)).encode()
+            elif step.body is not None:
                 headers.setdefault("Content-Type", "application/json")
+                body = json.dumps(fill(step.body)).encode()
+            else:
+                body = None
             path = fill(step.path)
             if (
                 not isinstance(path, str)

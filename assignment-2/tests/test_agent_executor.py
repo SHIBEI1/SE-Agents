@@ -108,6 +108,38 @@ def test_agent_executor_reports_array_response(tmp_path, monkeypatch):
     assert engine.records["T-001"].status == TaskStatus.FAILED
 
 
+def test_agent_receives_transitive_source_after_human_approval(tmp_path, monkeypatch):
+    plan = load_plan(Path(__file__).with_name("fixtures") / "todo-plan.json")
+    first = plan["tasks"][0]
+    gate = {**first, "id": "T-002", "type": "human", "depends_on": ["T-001"],
+            "outputs": ["approval.txt"]}
+    check = {**first, "id": "T-003", "type": "test", "depends_on": ["T-002"],
+             "outputs": ["test_page.py"]}
+    plan["tasks"].extend([gate, check])
+    engine = Orchestrator(plan, tmp_path / "todo.sqlite3")
+    root = tmp_path / "artifacts"
+
+    def fake_request(prompt, *, capture=False):
+        payload = json.loads(prompt.split("\n", 1)[1])
+        if payload["task"]["id"] == "T-001":
+            files = {"index.html": "<html></html>"}
+        else:
+            assert payload["dependencies"] == {"index.html": "<html></html>"}
+            files = {"test_page.py": "assert True\n"}
+        return {"files": files}, json.dumps({"files": files})
+
+    monkeypatch.setattr(agent_executor, "request_json", fake_request)
+    agent_executor.execute_agent(engine, first, root)
+    engine.accept("T-001", "reviewer", "页面已打开")
+    assert engine.records["T-003"].status == TaskStatus.BLOCKED
+    engine.start("T-002")
+    engine.submit_result("T-002", "已人工检查页面")
+    engine.accept("T-002", "reviewer", "人工检查通过")
+    result = agent_executor.execute_agent(engine, check, root)
+    assert (result.parent / "test_page.py").is_file()
+    assert engine.records["T-003"].status == TaskStatus.AWAITING_ACCEPTANCE
+
+
 def test_retry_prompt_contains_previous_rejection_reason(tmp_path, monkeypatch):
     engine, plan = todo_engine(tmp_path)
     task = next(item for item in plan["tasks"] if item["id"] == "T-001")

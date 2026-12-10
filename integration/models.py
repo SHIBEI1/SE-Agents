@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import time
 from collections.abc import Callable
@@ -90,7 +91,9 @@ def validation_detail(exc: ValueError) -> str:
         f"{'.'.join(map(str, error['loc'])) or '整体输出'}："
         f"{descriptions.get(error['type'], '格式或类型不符合要求')}"
         + (
-            f"（最多 {error['ctx']['max_length']} 字符）"
+            f"（允许值：{error['ctx']['expected']}）"
+            if error["type"] == "literal_error" and error.get("ctx", {}).get("expected")
+            else f"（最多 {error['ctx']['max_length']} 字符）"
             if error["type"] == "string_too_long"
             else f"（最多 {error['ctx']['max_length']} 条）"
             if error["type"] == "too_long" and "max_length" in error.get("ctx", {})
@@ -160,6 +163,7 @@ class ModelRunner:
                 "diverge", "score_feedback", "feedback_impact",
                 "revise_feedback_option", "revise_feedback_wording",
                 "revise_option_design", "hard_block_review", "signoff", "score",
+                "project_plan",
             }:
                 validate(result)
             return result
@@ -246,9 +250,14 @@ class ModelRunner:
                     result = schema.model_validate_json(raw)
                 except ValidationError as exc:
                     errors = exc.errors(include_input=False, include_url=False)
-                    if not allowed_generated_annotations(phase, errors):
+                    if phase == "respond" and all(error["loc"][:1] == ("revision",) for error in errors):
+                        response = json.loads(raw)
+                        response["revision"] = None
+                        result = schema.model_validate(response)
+                    elif allowed_generated_annotations(phase, errors):
+                        result = schema.model_validate_json(raw, extra="ignore")
+                    else:
                         raise
-                    result = schema.model_validate_json(raw, extra="ignore")
                 if validate:
                     validate(result)
             except (APIConnectionError, APIStatusError) as exc:

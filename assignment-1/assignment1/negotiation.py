@@ -83,6 +83,8 @@ def related_evidence(board: Blackboard, option: Option, issue: Objection) -> set
         for event in board.deliberation.events
     )):
         refs.add(issue.evidence_id)
+    if decision_policy.enabled(board) and issue.basis_ids:
+        refs.update(decision_policy.basis_evidence(board, option, issue))
     return refs
 
 
@@ -188,6 +190,9 @@ def context(board: Blackboard, option: Option, issues: list[Objection], *, indep
         "issues": [{**item.model_dump(exclude={"transitions"}),
                     "decision_id": rulings[item.id].id if item.id in rulings else None} for item in issues],
         **({"required_issue_ids": [item.id for item in issues]} if independent_review else {}),
+        **({"allowed_evidence_ids": {
+            item.id: sorted(related_evidence(board, option, item) & evidence_ids) for item in issues
+        }} if independent_review else {}),
         **({"rulings": [ruling.model_dump() for ref, ruling in rulings.items() if ref in refs]}
            if rulings else {}),
         "evidence": [e.model_dump() for e in board.evidence if e.id in evidence_ids],
@@ -359,7 +364,8 @@ def validate_review(board: Blackboard, issues: list[Objection], result: Revision
             raise ValueError("复核只能处理当前候选版本中待复核的异议。")
         relevant = related_evidence(board, option, issue)
         if not set(item.evidence_ids) <= (evidence.keys() & relevant):
-            raise ValueError("复核只可引用当前方案或异议所关联的证据。")
+            allowed = "、".join(sorted(evidence.keys() & relevant)) or "无"
+            raise ValueError(f"{issue.id} 的复核只能引用这些证据编号：{allowed}。")
 
 
 def grounded_revision(board: Blackboard, option: Option, issue: Objection, quote: str | None) -> bool:

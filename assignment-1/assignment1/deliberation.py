@@ -420,24 +420,34 @@ def compose(board: Blackboard, option_id: str, weights: dict[str, float]) -> Pro
     return Proposal(option_id=option_id, sections=sections, dependency_hash=digest(dependencies))
 
 
+def signoff_basis_ids(board: Blackboard, option: Option) -> set[str]:
+    relevant = set(condition_status(board, option.id))
+    relevant.update(ref for item in option.assumptions for ref in item.evidence_ids)
+    relevant.update(ref for item in option.hard_constraint_results for ref in item.evidence_ids)
+    relevant.update(item.evidence_id for item in board.objections
+                    if item.option_id == option.id and item.evidence_id)
+    if board.deliberation and board.deliberation.problem:
+        relevant.update(item.id for item in core_goals(board))
+    return relevant
+
+
 def validate_signoff(board: Blackboard, reply: Signoff) -> None:
     status = condition_status(board, board.proposal.option_id)
     if not valid_conditions(reply.condition_ids, status, reply.verdict == "conditional"):
         raise ValueError("签署条件必须引用当前方案的约束、假设或异议。")
     if reply.verdict == "block":
         option = next(item for item in board.options if item.id == board.proposal.option_id)
-        relevant = set(status) | {
-            ref for item in option.assumptions for ref in item.evidence_ids
-        } | {ref for item in option.hard_constraint_results for ref in item.evidence_ids} | {
-            item.evidence_id for item in board.objections if item.option_id == option.id and item.evidence_id
-        }
-        if board.deliberation and board.deliberation.problem:
-            relevant.update(item.id for item in core_goals(board))
+        relevant = signoff_basis_ids(board, option)
         quote = reply.design_quote
         has_quote = quote and len(quote) >= 4 and any(quote in text for text in decision_policy.design_text(option))
         if (not reply.repair or (quote and not has_quote) or set(reply.basis_ids) - relevant
                 or not (reply.basis_ids or has_quote)):
-            raise ValueError("硬性拒签须引用当前方案的约束、事实或设计原文，并给出最小修复。")
+            raise ValueError(
+                "硬性拒签须填写 repair，并引用 allowed_block_basis_ids 内的编号或摘录 "
+                "allowed_design_quotes 中的原文。没有可核对依据的设计取舍请用 dissent。"
+            )
+        if reply.basis_ids and all(status.get(ref) for ref in reply.basis_ids):
+            raise ValueError("拒签只引用了已经解决的条件。请依据当前证据重新签署。新缺陷可另行引用尚未解决的依据或设计原文。")
 
 
 def signoffs_pass(board: Blackboard) -> bool:

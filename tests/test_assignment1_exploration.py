@@ -253,6 +253,9 @@ def test_pareto_and_reassessment_use_real_evidence_and_leave_unknown_scores(tmp_
                     item["scores"]["value"] = 2 if role == "pm" else 5
         if stage == "score_feedback":
             calls.append((role, [item["id"] for item in payload["options"]]))
+            if role == "pm":
+                result["options"][0]["assessment"]["scores"]["value"] = 5
+                result["options"][0]["basis_quote"] = "未登记的设计细节"
             if role == "tech":
                 change = result["options"][0]
                 change["assessment"]["scores"]["value"] = 4
@@ -269,6 +272,8 @@ def test_pareto_and_reassessment_use_real_evidence_and_leave_unknown_scores(tmp_
     assert set(role for role, _ in calls) == {"pm", "tech"}
     assert all(ids == ["OPT-001"] for _, ids in calls)
     assert ledger.score_round == 2 and ledger.dominated_by["OPT-003"] == ["OPT-001"]
+    assert not any(row.role == "pm" for row in ledger.score_changes)
+    assert any("保留对应候选的已校验评分" in row["detail"] for row in service.store.activities(run_id))
     assert "OPT-002" not in ledger.dominated_by
     assert ledger.score_summaries["OPT-002"].dimensions["feasibility"].mean is None
     change = next(row for row in ledger.score_changes if row.role == "tech")

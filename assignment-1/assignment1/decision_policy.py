@@ -27,7 +27,18 @@ def evidence_for(board: Blackboard, option: Option, issue: Objection) -> set[str
                 for ref in item.evidence_ids)
     refs.update(ref for row in issue.transitions if row.option_version == option.version
                 for ref in row.evidence_ids)
+    refs.update(basis_evidence(board, option, issue))
     return refs & {item.id for item in board.evidence}
+
+
+def basis_evidence(board: Blackboard, option: Option, issue: Objection) -> set[str]:
+    return {
+        linked.evidence_id for linked in board.objections
+        if linked.id in issue.basis_ids and linked.evidence_id
+        and linked.option_id == option.id and linked.option_version == option.version
+    } | {
+        ref for item in option.assumptions if item.id in issue.basis_ids for ref in item.evidence_ids
+    }
 
 
 def triage(board: Blackboard, option: Option, issue: Objection) -> None:
@@ -195,6 +206,7 @@ class HardFinding(Record):
     issue_id: str
     verdict: Literal["confirmed", "refuted", "uncertain"]
     rationale: Text
+    failure: Literal["current_defect", "missing_validation"] = "current_defect"
 
 
 class HardReview(Record):
@@ -238,14 +250,26 @@ def review_hard_claims(board: Blackboard, option: Option, model) -> None:
                     len(issue.hard_block_quote) >= 4
                     and any(issue.hard_block_quote in value for value in design_text(option))
                 ) or bool(set(issue.basis_ids) & grounding_refs)
-                if finding.verdict == "confirmed" and grounded:
+                if finding.failure == "missing_validation":
+                    issue.hard_block_quote = None
+                    issue.blocking_level = "P1" if issue.kind == "factual" else "P2"
+                    issue.decision_owner = "agent"
+                    if issue.kind != "factual":
+                        move_objection(board, issue, option, "deferred", "program", finding.rationale)
+                elif finding.verdict == "confirmed" and grounded:
                     issue.blocking_level = "P0"
                     issue.decision_owner = "agent"
-                elif finding.verdict == "refuted" and grounded:
-                    # Keep the independent finding in the ledger and treat the concern as a design tradeoff.
+                elif finding.verdict == "refuted" and (
+                    grounded or bool(evidence_for(board, option, issue))
+                ):
                     issue.hard_block_quote = None
-                    issue.blocking_level = "P1"
-                    issue.decision_owner = "decision_owner"
+                    issue.blocking_level = "P2"
+                    issue.decision_owner = "agent"
+                    if issue.kind != "factual":
+                        move_objection(
+                            board, issue, option, "deferred", "program", finding.rationale,
+                            evidence_ids=tuple(sorted(evidence_for(board, option, issue))),
+                        )
                 record_event(
                     board, option, author=reviewer, kind="ACCEPT" if finding.verdict == "refuted" else "CHALLENGE",
                     relation="resolves" if finding.verdict == "refuted" else "attacks",

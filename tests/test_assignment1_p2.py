@@ -303,7 +303,7 @@ def test_scope_gate_preserves_no_external_dependency_constraints(tmp_path):
         scope_contract.validate_content(board, doc)
 
 
-@pytest.mark.parametrize("invalid_embedded_revision", [False, True])
+@pytest.mark.parametrize("invalid_embedded_revision", [None, "reference", "schema"])
 def test_requested_revision_can_be_completed_as_a_separate_model_step(
     tmp_path, monkeypatch, invalid_embedded_revision,
 ):
@@ -335,7 +335,10 @@ def test_requested_revision_can_be_completed_as_a_separate_model_step(
                     response.update(action="revise", content="先生成差异清单，再让人工确认发布。")
                     if invalid_embedded_revision:
                         revision = mock_reply("revise_feedback_option", role, payload)["option"]
-                        revision["addressed_problem_ids"] = ["UNREGISTERED-PROBLEM"]
+                        if invalid_embedded_revision == "reference":
+                            revision["addressed_problem_ids"] = ["UNREGISTERED-PROBLEM"]
+                        else:
+                            revision["implementation_path"] = ["超限步骤"] * 7
                         result["revision"] = revision
         if phase == "review_revision":
             assert payload["required_issue_ids"] == [item["id"] for item in payload["issues"]]

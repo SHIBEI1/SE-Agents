@@ -130,14 +130,20 @@ def update_option(
         ref for a in option.assumptions for ref in a.evidence_ids
     }
 
-    def check(answer: OptionUpdate) -> None:
-        if core(answer.option) == core(option):
-            raise ValueError("局部设计修改需要实际机制或功能变化。")
-        if impact.scope == "technical" and answer.option.features != option.features:
-            raise ValueError("技术细节修订必须保持当前功能清单。")
-        validate_option(board, answer.option)
+    def preserve_features(answer: OptionUpdate) -> OptionUpdate:
+        if impact.scope != "technical":
+            return answer
+        return answer.model_copy(update={
+            "option": answer.option.model_copy(update={"features": option.features.copy()}),
+        })
 
-    return model.run(
+    def check(answer: OptionUpdate) -> None:
+        revised = preserve_features(answer).option
+        if core(revised) == core(option):
+            raise ValueError("局部设计修改需要实际机制或功能变化。")
+        validate_option(board, revised)
+
+    answer = model.run(
         "revise_feedback_option", role,
         {"scope": impact.scope, "feedback": decision.value["feedback"],
          "option": option.model_dump(), "problem": board.deliberation.problem.model_dump(),
@@ -146,6 +152,7 @@ def update_option(
          "evidence": [item.model_dump() for item in board.evidence if item.id in evidence_ids]},
         OptionUpdate, check,
     )
+    return preserve_features(answer)
 
 
 def update_wording(board: Blackboard, model: ModelRunner, decision: Decision) -> None:

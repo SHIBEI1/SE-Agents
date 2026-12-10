@@ -264,7 +264,8 @@ def structured_reply(answer: dict) -> str:
     if value.get("action") == "edit_plan":
         return answer["reason"]
     if value.get("action") == "provide_evidence":
-        return f"{value['issue_id']} · {value['source']} · {value['excerpt']}"
+        issues = "、".join(value.get("issue_ids") or [value["issue_id"]])
+        return f"{issues} · {value['source']} · {value['excerpt']}"
     if "reply" in value:
         return value["reply"]
     if "choice" in value:

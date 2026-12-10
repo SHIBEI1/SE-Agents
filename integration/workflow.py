@@ -40,7 +40,7 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.types import Overwrite, interrupt
 
 from integration.human import validate_answer
-from integration.models import ModelError, ModelRunner
+from integration.models import ModelError, ModelInvalidOutput, ModelRunner
 from integration.planning import (
     DesignSpecification,
     DevelopmentPlan,
@@ -57,6 +57,7 @@ from integration.planning import (
 )
 from integration.reporting import export_design_spec, export_markdown
 from integration.schemas import (
+    ROLE_NAMES,
     ROLES,
     AssumptionReview,
     Blackboard,
@@ -72,6 +73,7 @@ from integration.schemas import (
     Frame,
     Objection,
     ObjectionTransition,
+    Option,
     ReviewBinding,
     Role,
     Scorecard,
@@ -102,6 +104,7 @@ class GraphState(TypedDict, total=False):
     hard_repair: bool
     coverage_recheck: bool
     reopened_conditional: bool
+    review_reserve: bool
 
 
 class ProjectDecisionStopped(Exception):
@@ -167,6 +170,7 @@ class Workshop:
             "revise_option": self.revise_option,
             "review_revision": self.review_revision,
             "convergence_check": self.convergence_check,
+            "review_reserve": self.review_reserve,
             "score": self.score,
             "score_feedback": self.score_feedback,
             "select": self.select,
@@ -228,7 +232,7 @@ class Workshop:
             "plan_confirm",
             lambda state: END if state.get("halt") else (
                 "task_decompose" if state.get("revise") else {
-                    "saved": "plan_confirm", "review": "plan_review",
+                    "saved": "plan_confirm", "review": "plan_review", "recheck": "plan_review",
                 }.get(state.get("plan_action"), "orchestrate")
             ),
             [END, "task_decompose", "orchestrate", "plan_confirm", "plan_review"],
@@ -305,9 +309,13 @@ class Workshop:
         graph.add_edge("review_revision", "convergence_check")
         graph.add_conditional_edges(
             "convergence_check",
-            lambda state: END if state.get("halt") else "respond" if state.get("revise") else "feasibility_gate",
-            [END, "respond", "feasibility_gate"],
+            lambda state: END if state.get("halt") else (
+                "review_reserve" if state.get("review_reserve")
+                else "respond" if state.get("revise") else "feasibility_gate"
+            ),
+            [END, "review_reserve", "respond", "feasibility_gate"],
         )
+        graph.add_edge("review_reserve", "critique")
         graph.add_conditional_edges(
             "select",
             lambda state: END if state.get("halt") else (
@@ -454,9 +462,12 @@ class Workshop:
 
     def register_proposal_evidence(self, board: Blackboard, answer: dict) -> None:
         value = answer["value"]
-        issue = next(item for item in board.objections if item.id == value["issue_id"])
-        option = next(item for item in board.options if item.id == issue.option_id)
-        if issue.option_version != option.version:
+        ids = set(value.get("issue_ids", [value.get("issue_id")]))
+        option = next(item for item in board.options if item.id == board.proposal.option_id)
+        targets = [item for item in board.objections if item.id in ids]
+        if len(targets) != len(ids) or any(
+            issue.option_id != option.id or issue.option_version != option.version for issue in targets
+        ):
             raise ValueError("只能为当前候选版本提交证据。")
         board.deliberation.round_progress = progress(board)
         evidence = Evidence(
@@ -464,22 +475,26 @@ class Workshop:
             excerpt=value["excerpt"], judgment=value["verdict"],
         )
         board.evidence.append(evidence)
-        issue.evidence_id = evidence.id
-        issue.decision_id = self.log_decision(board, "resolve", {
-            **answer, "value": {**value, "option_id": option.id, "option_version": option.version},
-        }).id
+        for issue in targets:
+            issue.evidence_id = evidence.id
+            issue.decision_id = self.log_decision(board, "resolve", {
+                **answer, "value": {**value, "issue_id": issue.id,
+                                     "option_id": option.id, "option_version": option.version},
+            }).id
+        assumptions = {item.assumption_id for item in targets if item.assumption_id}
         for assumption in option.assumptions:
-            if assumption.id == issue.assumption_id:
+            if assumption.id in assumptions:
                 assumption.evidence_ids.append(evidence.id)
                 assumption.status = (
                     evidence.judgment if evidence.judgment != "supported" else "unverified"
                 )
         for linked in board.objections:
-            if issue.assumption_id and linked.assumption_id == issue.assumption_id:
+            if (linked.assumption_id in assumptions and linked.option_id == option.id
+                    and linked.option_version == option.version):
                 linked.evidence_id = evidence.id
         record_event(
             board, option, author=answer["actor"], kind="EVIDENCE", relation="derives_from",
-            targets=[issue.id, option_ref(option)], content=evidence.excerpt,
+            targets=[*(item.id for item in targets), option_ref(option)], content=evidence.excerpt,
             rationale=answer["reason"], evidence_ids=[evidence.id],
         )
         option.hard_constraint_results.clear()
@@ -663,6 +678,12 @@ class Workshop:
         if engineering.design_approval != fingerprint(engineering.design):
             raise ValueError("当前设计规格尚未确认。")
         old_plan, old_review = engineering.plan, engineering.plan_review
+        latest_feedback = next(
+            (item.value["feedback"] for item in reversed(board.decisions)
+             if item.kind == "plan_confirm" and not item.value.get("approve")
+             and item.value.get("feedback")),
+            None,
+        )
         engineering.plan = self.model.run(
             "task_decompose", "pm",
             {"设计规格": engineering.design.model_dump(),
@@ -671,16 +692,10 @@ class Workshop:
                           if req.id in module.requirement_ids]
                  for req in engineering.design.requirements
              },
-             "上一版任务索引": [
-                 {"id": task.id, "title": task.title, "depends_on": task.depends_on}
-                 for task in engineering.plan.tasks
-             ] if engineering.plan else [],
-             "上一版评审意见": engineering.plan_review.model_dump() if engineering.plan_review else {},
+             "上一版完整任务计划": old_plan.model_dump() if old_plan else None,
+             "上一版评审意见": old_review.model_dump() if old_review else {},
              "最大并行任务数": engineering.max_parallel,
-             "修改意见": [
-                 item.value["feedback"] for item in board.decisions
-                 if item.kind == "plan_confirm" and item.value.get("feedback")
-             ]},
+             "修改意见": [latest_feedback] if latest_feedback else []},
             DevelopmentPlan, lambda plan: validate_plan(plan, engineering.design),
         )
         engineering.plan_approval = None
@@ -706,16 +721,24 @@ class Workshop:
             if any(f.task_id is not None and f.task_id not in ids for f in review.findings):
                 raise ValueError("评审必须引用实际任务编号。")
 
-        unchanged = state.get("plan_action") == "unchanged" and engineering.plan_review is not None
+        action = state.get("plan_action")
+        unchanged = action == "unchanged" and engineering.plan_review is not None
         if not unchanged:
+            payload = {"设计规格": engineering.design.model_dump(), "任务计划": engineering.plan.model_dump()}
+            if action == "recheck":
+                request = board.decisions[-1]
+                payload["复核请求"] = {
+                    "编号": request.id, "核对重点": request.reason,
+                    "上一轮意见": engineering.plan_review.model_dump(),
+                }
             engineering.plan_review = self.model.run(
-                "plan_review", "devil",
-                {"设计规格": engineering.design.model_dump(), "任务计划": engineering.plan.model_dump()},
-                PlanReview, check,
+                "plan_review", "tech" if action == "recheck" else "devil", payload, PlanReview, check,
             )
         major = any(f.severity == "major" for f in engineering.plan_review.findings)
-        manual = state.get("plan_action") == "review"
-        revise = major and not (manual or unchanged) and engineering.plan_revisions < 2
+        if action == "recheck" and not major:
+            board.stop_reason = None
+        manual = action == "review"
+        revise = major and not (manual or unchanged or action == "recheck") and engineering.plan_revisions < 2
         if revise:
             engineering.plan_revisions += 1
         approved = manual and not major
@@ -739,6 +762,9 @@ class Workshop:
         if value == {"stop": True}:
             return self.user_stop(state, "plan_confirm", board, answer)
         self.log_decision(board, "plan_confirm", answer)
+        if value.get("action") == "recheck_plan":
+            return self.commit(state, "plan_confirm", board, halt=False, revise=False,
+                               plan_action="recheck")
         if value.get("action") == "edit_plan":
             edit = PlanEdit.model_validate(value["edit"])
             engineering.plan = edited_plan(plan, edit)
@@ -1357,7 +1383,7 @@ class Workshop:
         try:
             phases.respond(board, self.model, only=active)
         except BudgetLimit:
-            if not decision_policy.enabled(board):
+            if not decision_policy.enabled(board) or scope:
                 raise
             return self.commit(
                 state, "respond", board, round_in_progress=False, negotiation_budget_stop=True,
@@ -1377,7 +1403,7 @@ class Workshop:
             try:
                 phases.prepare_revisions(board, self.model)
             except BudgetLimit:
-                if not decision_policy.enabled(board):
+                if not decision_policy.enabled(board) or state.get("review_targets"):
                     raise
                 budget_stop = True
         negotiation.revise_options(board)
@@ -1394,7 +1420,7 @@ class Workshop:
                     for option in pending_options(board, only=scope):
                         decision_policy.review_hard_claims(board, option, self.model)
         except BudgetLimit:
-            if not decision_policy.enabled(board):
+            if not decision_policy.enabled(board) or scope:
                 raise
             budget_stop = True
         existing = {(item.value.get("issue_id"), item.value.get("option_version"))
@@ -1438,6 +1464,15 @@ class Workshop:
         revise = work and rounds_left and not budget_stop and not state.get("hard_repair")
         stop = not revise and not ready and bool(candidates)
         if decision_policy.enabled(board):
+            if stop and not budget_stop and self.reserve_candidates(board):
+                ledger.convergence = result(
+                    "CONTINUE", "已审候选有阻断事项，继续审查尚未评审的备选方案。",
+                    pending=unfinished_ids(board),
+                )
+                return self.commit(
+                    state, "convergence_check", board, halt=False, revise=False,
+                    negotiated=True, round_in_progress=False, hard_repair=False, review_reserve=True,
+                )
             if stop:
                 board.outcome = "partial"
                 board.stop_reason = "没有可继续评估的候选，仍有硬性缺陷或核心目标缺失。"
@@ -1452,7 +1487,7 @@ class Workshop:
                 )
             return self.commit(
                 state, "convergence_check", board, halt=stop, revise=revise,
-                negotiated=True, round_in_progress=False, hard_repair=False,
+                negotiated=True, round_in_progress=False, hard_repair=False, review_reserve=False,
             )
         if stop and work:
             self.pause_rounds(board)
@@ -1482,6 +1517,27 @@ class Workshop:
         return self.commit(
             state, "convergence_check", board, halt=stop, revise=revise,
             negotiated=True, round_in_progress=False,
+        )
+
+    @staticmethod
+    def reserve_candidates(board: Blackboard) -> list[Option]:
+        return [
+            item for item in pending_options(board, only={option.id for option in board.options})
+            if item.id not in board.shortlist and exploration.complete_candidate(item)
+            and candidate_deliberation(board, item).scoring_eligible
+        ]
+
+    def review_reserve(self, state: GraphState) -> GraphState:
+        board = self.load(state, "review_reserve")
+        option = min(self.reserve_candidates(board), key=lambda item: (
+            bool(assumption_pending(board, item)), bool(constraint_pending(board, item)), item.id,
+        ))
+        board.shortlist.append(option.id)
+        board.deliberation.negotiation_round = 0
+        board.outcome = board.stop_reason = None
+        return self.commit(
+            state, "review_reserve", board, halt=False, revise=False, review_targets=[option.id],
+            review_reserve=False, negotiation_budget_stop=False, hard_repair=False,
         )
 
     @staticmethod
@@ -1650,6 +1706,9 @@ class Workshop:
                                         for item in batch],
                     "disagreement": [ledger.score_summaries[ref].model_dump() for ref in refs],
                     "allowed_conditions": {ref: rules.condition_status(board, ref) for ref in refs},
+                    "allowed_evidence_ids": {
+                        item.id: sorted(trade_study.evidence_ids(board, item)) for item in batch
+                    },
                     "objections": [
                         item.model_dump(exclude={"transitions"})
                         for item in board.objections if item.option_id in refs
@@ -1667,6 +1726,12 @@ class Workshop:
                         raise
                     trade_study.evaluate(board, config)
                     return self.commit(state, "score_feedback", board, negotiation_budget_stop=True)
+                except ModelInvalidOutput:
+                    self.store.activity(
+                        state["run_id"],
+                        f"{ROLE_NAMES[role]}的补充评分未通过校验，保留对应候选的已校验评分。",
+                    )
+                    continue
                 trade_study.record_reassessment(board, role, batch, answer)
         ledger.score_round += 1
         trade_study.evaluate(board, config)
@@ -1832,12 +1897,15 @@ class Workshop:
         if decision_policy.enabled(board):
             return self.signoff_delegated(state, board)
         blocking = rules.blocking_ids(board, option_id)
+        option = next(item for item in board.options if item.id == option_id)
         snapshot = digest(proposal.model_dump())
         payload = {
             "proposal": proposal.model_dump(),
             "review_snapshot": snapshot,
             "blocking_ids": blocking,
             "conditions": rules.condition_status(board, option_id),
+            "allowed_block_basis_ids": sorted(rules.signoff_basis_ids(board, option)),
+            "allowed_design_quotes": decision_policy.design_text(option),
             "objections": [
                 item.model_dump() for item in board.objections if item.option_id == option_id
             ],
@@ -1863,7 +1931,6 @@ class Workshop:
             board.signoffs = self.parallel(assess)
         board.review_snapshot_hash = snapshot
         if board.deliberation:
-            option = next(item for item in board.options if item.id == option_id)
             verdict = DeliberationController(self.model.config).evaluate(board, option, signed=True)
             board.deliberation.convergence = verdict
             blockers = signoff_blockers(board, option)
@@ -1918,7 +1985,13 @@ class Workshop:
         conditions = rules.condition_status(board, option.id)
         checks = constraint_pending(board, option)
         facts = assumption_pending(board, option)
+        expected = list(dict.fromkeys([*checks, *facts, *preflight.pending_ids]))
+        permitted_conditions = set(expected) | {ref for ref, verified in conditions.items() if verified}
+        allowed_basis = sorted(rules.signoff_basis_ids(board, option))
         relevant = [o for o in board.objections if o.option_id == option.id and o.option_version == option.version]
+        fact_ids = set(facts) | {
+            item.id for item in relevant if item.kind == "factual" and item.status == "awaiting_evidence"
+        }
         focus = {
             "pm": "首版范围、成本、实现顺序",
             "user": "用户目标、核心场景、验收与隐私",
@@ -1952,10 +2025,15 @@ class Workshop:
                               for item in exploration.core_goals(board)],
                     "hard_constraints": decision_policy.constraints(board),
                     "role_focus": focus[role], "review_snapshot": snapshot,
-                    "expected_conditions": list(dict.fromkeys([*checks, *facts, *preflight.pending_ids])),
-                    "blocking_ids": list(dict.fromkeys([*checks, *facts, *preflight.pending_ids])),
+                    "expected_conditions": expected,
+                    "blocking_ids": expected,
                     "conditions": conditions,
+                    "allowed_block_basis_ids": allowed_basis,
+                    "allowed_design_quotes": decision_policy.design_text(option),
                     "objections": [item.model_dump(exclude={"transitions"}) for item in related],
+                    "evidence": [
+                        item.model_dump() for item in board.evidence if item.id in allowed_basis
+                    ],
                     "tradeoff_decisions": [
                         item.model_dump() for item in decisions
                         if role in item.value["affected_roles"]
@@ -1964,6 +2042,18 @@ class Workshop:
                 review = self.model.run(
                     "signoff", role, payload, Signoff, lambda reply: rules.validate_signoff(board, reply),
                 )
+                if (review.verdict == "block" and review.basis_ids and not review.design_quote
+                        and set(review.basis_ids) <= fact_ids):
+                    review = review.model_copy(update={
+                        "verdict": "conditional", "condition_ids": review.basis_ids.copy(),
+                    })
+                if review.verdict == "conditional":
+                    accepted = [ref for ref in review.condition_ids if ref in permitted_conditions]
+                    if accepted != review.condition_ids:
+                        review = review.model_copy(update={
+                            "verdict": "conditional" if accepted else "dissent",
+                            "condition_ids": accepted,
+                        })
             row = ReviewBinding(
                 role=role, option_id=option.id, option_version=option.version, snapshot=snapshot,
                 dependencies=dependencies, review_digest=digest(review.model_dump()), reused_from=reused,
@@ -2037,8 +2127,23 @@ class Workshop:
                 state, "signoff", board, hard_repair=True, revise=False, halt=False,
                 review_targets=[option.id], negotiation_budget_stop=False,
             )
+        awaiting_evidence = any(
+            issue.option_id == option.id and issue.option_version == option.version
+            and issue.kind == "factual" and issue.status == "awaiting_evidence"
+            for issue in board.objections
+        )
+        if not verified and awaiting_evidence:
+            ledger.convergence = result(
+                "CONDITIONAL", "方案签署仍需补充可核查的事实证据。",
+                option, unfinished_ids(board),
+            )
+            board.proposal_review_issues = [board.signoffs[role].reason for role in roles]
+            return self.commit(state, "signoff", board, hard_repair=False, revise=False, halt=False)
         reasons = [board.signoffs[role].reason for role in roles]
         board.proposal_review_issues = reasons
+        if not verified:
+            ledger.convergence = result("STAGNATED", "签署意见仍需用户核对或调整方案。", option)
+            return self.commit(state, "signoff", board, hard_repair=False, revise=False, halt=False)
         board.outcome, board.stop_reason = "partial", "报告的硬性缺陷未通过本版本最终审查。"
         ledger.convergence = result(
             "STAGNATED", board.stop_reason, option,

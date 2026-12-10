@@ -31,8 +31,12 @@ STATES = {
 
 def summarize_build(run, events, result):
     files = {}
-    for event in events:
+    latest_plan = max((i for i, event in enumerate(events) if event["kind"] == "plan"), default=0)
+    current_paths = set(result.files) if result else None
+    for event in events[latest_plan:]:
         kind, path = event["kind"], event["subject"]
+        if current_paths is not None and path not in current_paths:
+            continue
         if kind == "file_plan":
             files.setdefault(path, {"文件": path, "用途": event["detail"], "状态": "待生成"})
         elif kind in {"file", "file_repair"}:

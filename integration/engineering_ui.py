@@ -79,21 +79,29 @@ def edit_task_plan(service, run_id, engineering, request):
             max_parallel = parallel.number_input(
                 "最大并行任务数", min_value=1, max_value=4, value=engineering.max_parallel,
             )
+            criteria_text = st.text_area(
+                "完成标准（每行一项）", value="\n".join(task.done_criteria),
+                max_chars=19215, help="修改完成标准后，需要重新评审并确认计划。",
+            )
             submitted = st.form_submit_button("保存并重排")
         if not submitted:
             return
+        criteria = [line.strip() for line in criteria_text.splitlines() if line.strip()]
+        if criteria_text == "\n".join(task.done_criteria):
+            criteria = task.done_criteria
         if (dependencies == task.depends_on and estimate == task.estimate_hours
-                and max_parallel == engineering.max_parallel):
-            st.info("当前任务和并行数没有变化。")
+                and max_parallel == engineering.max_parallel and criteria == task.done_criteria):
+            st.info("任务设置没有变化。")
             return
         answer = {
             "request_id": request["id"],
-            "reason": f"已编辑 {selected} 的排期并重新计算甘特图。",
+            "reason": f"已编辑 {selected} 的任务卡并重新计算甘特图。",
             "value": {
                 "action": "edit_plan",
                 "snapshot": request["payload"]["snapshot"],
                 "edit": {"task_id": selected, "depends_on": dependencies,
-                         "estimate_hours": estimate, "max_parallel": max_parallel},
+                         "estimate_hours": estimate, "max_parallel": max_parallel,
+                         "done_criteria": criteria if criteria != task.done_criteria else None},
             },
         }
         try:

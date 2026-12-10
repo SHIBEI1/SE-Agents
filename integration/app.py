@@ -657,8 +657,8 @@ if request:
                     st.write(f"{ROLE_NAMES[role]} · {SIGNOFF[signoff.verdict]} · {zh(signoff.reason)}")
             if evidence_targets := request["payload"].get("evidence_targets"):
                 with st.expander("补充事实核查材料"), st.form(f"evidence-{request['id']}"):
-                    issue_id = st.selectbox(
-                        "待核查异议", list(evidence_targets),
+                    issue_ids = st.multiselect(
+                        "此材料核查的异议", list(evidence_targets), default=list(evidence_targets)[:1],
                         format_func=lambda ref: f"{ref} · {evidence_targets[ref]}",
                     )
                     verdicts = {"材料支持": "supported", "材料反驳": "refuted", "材料不足": "inconclusive"}
@@ -666,14 +666,14 @@ if request:
                     source = st.text_input("可核对的材料来源", max_chars=2400)
                     excerpt = st.text_area("材料摘要", max_chars=2400)
                     if st.form_submit_button("提交材料并复核"):
-                        if not (source.strip() and excerpt.strip()):
-                            st.error("请填写材料来源和摘要。")
+                        if not (issue_ids and source.strip() and excerpt.strip()):
+                            st.error("请选择关联异议并填写材料来源和摘要。")
                         else:
                             schedule_approval(run_id, request, {
                                 "action": "provide_evidence", "snapshot": request["payload"]["snapshot"],
-                                "issue_id": issue_id, "verdict": verdicts[verdict],
+                                "issue_ids": issue_ids, "verdict": verdicts[verdict],
                                 "source": source, "excerpt": excerpt,
-                            }, "补充该事实异议的核查材料")
+                            }, "补充所选事实异议的核查材料")
         confirmation_labels = {
             "proposal_confirm": "确认产品方向",
             "design_confirm": "确认设计规格并拆任务",
@@ -686,7 +686,11 @@ if request:
         ):
             confirmation_labels["requirements_confirm"] = "确认规格并保留待验证条件"
         with (approval_slot or st.container()), st.form(f"approval-{request['id']}"):
-            feedback = st.text_area("修改意见，退回时必填", max_chars=2400)
+            can_recheck = request["kind"] == "plan_confirm" and request["payload"].get("approval_blocked")
+            feedback = st.text_area(
+                "修改意见或复核重点，退回时必填" if can_recheck else "修改意见，退回时必填",
+                max_chars=2400,
+            )
             feedback_options = request["payload"].get("feedback_options", {})
             feedback_scope = "auto"
             feedback_option = None
@@ -707,14 +711,20 @@ if request:
             risk_ack = st.checkbox("我已查看遗留问题与风险") if (
                 request["payload"].get("needs_risk_ack")
             ) else False
-            confirm, reject = st.columns(2)
+            actions = st.columns(3 if can_recheck else 2)
+            confirm, reject = actions[:2]
             approved = confirm.form_submit_button(
                 confirmation_labels.get(request["kind"], "确认当前版本并继续"),
                 type="primary",
                 disabled=bool(request["payload"].get("approval_blocked")),
             )
             rejected = reject.form_submit_button("调整方向或补充需求" if proposal_question else "退回修改")
-        if approved or rejected:
+            rechecked = can_recheck and actions[2].form_submit_button("复核当前计划")
+        if rechecked:
+            schedule_approval(run_id, request, {
+                "action": "recheck_plan", "snapshot": request["payload"]["snapshot"],
+            }, feedback.strip() or "对照已确认规格、任务原文和依赖重新核对评审意见")
+        elif approved or rejected:
             if rejected and not feedback.strip():
                 st.error("请填写修改意见。")
             elif approved and request["payload"].get("needs_risk_ack") and not risk_ack:
@@ -809,6 +819,16 @@ elif (config.mode != "mock" and (can_recheck_coverage := getattr(service, "can_r
     with thread:
         st.info("已有候选覆盖核心目标并具备验证路径，可以继续评审。")
         if st.button("从已保存的候选继续", key=f"recheck-coverage-{run_id}", type="primary"):
+            schedule(run_id)
+elif config.mode != "mock" and service.can_review_reserve(run, board):
+    with thread:
+        st.info("已审候选仍有阻断事项，可以评审其他备选方案。")
+        if st.button("继续评审备选方案", key=f"review-reserve-{run_id}", type="primary"):
+            schedule(run_id)
+elif config.mode != "mock" and service.can_reopen_signoff(run, board):
+    with thread:
+        st.info("方案已保存，可以提交事实证据或退回调整。")
+        if st.button("补充签署证据", key=f"reopen-signoff-{run_id}", type="primary"):
             schedule(run_id)
 elif not plan_failed and (board.stop_reason or run["error"]):
     with thread:

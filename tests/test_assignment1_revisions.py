@@ -29,7 +29,10 @@ def test_local_feedback_versions_and_reviews_only_the_selected_candidate(tmp_pat
     def provider(stage, role, payload):
         if stage in {"critique", "score"}:
             inputs.append((stage, role, [item["id"] for item in payload["options"]]))
-        return mock_reply(stage, role, payload)
+        answer = mock_reply(stage, role, payload)
+        if stage == "revise_feedback_option":
+            answer["option"]["features"] = ["模型在技术修订中改写的功能"]
+        return answer
 
     monkeypatch.setattr("integration.models.mock_reply", provider)
     service = Service(tmp_path)

@@ -8,13 +8,13 @@ import httpx
 import pytest
 from assignment3.acceptance import RuntimeAcceptance, validate_runtime_plan, verify_project
 from assignment3.build_ui import summarize_build
-from assignment3.project import Plan, recover_project, validate_plan, write_project
+from assignment3.project import Plan, generate_files, recover_project, validate_plan, write_project
 from openai import APITimeoutError
 
 from integration import models
 from integration.models import ModelRunner
 from integration.reporting import export_markdown
-from integration.schemas import Blackboard, ProjectBuild, RunConfig, TechnicalReport
+from integration.schemas import Blackboard, ProjectBuild, RunConfig, TechnicalReport, digest
 from integration.service import Service
 
 
@@ -97,6 +97,51 @@ def test_python_acceptance_uses_current_interpreter(tmp_path, monkeypatch, test_
         assert "没有实际运行的测试用例" in result.output
 
 
+def test_html_form_acceptance_verifies_saved_state_without_json_api(tmp_path):
+    service = Service(tmp_path)
+    config = RunConfig()
+    run = service.create("笔记表单", config)
+    files = {
+        "app.py": """
+import os
+from html import escape
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from urllib.parse import parse_qs
+notes = []
+class Handler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header('Content-Type', 'text/html; charset=UTF-8')
+        self.end_headers()
+        self.wfile.write(escape(', '.join(notes)).encode())
+    def do_POST(self):
+        assert self.headers.get_content_type() == 'application/x-www-form-urlencoded'
+        notes.append(parse_qs(self.rfile.read(int(self.headers['Content-Length'])).decode())['note'][0])
+        self.send_response(303)
+        self.send_header('Location', '/')
+        self.end_headers()
+if __name__ == '__main__':
+    HTTPServer((os.environ['HOST'], int(os.environ['PORT'])), Handler).serve_forever()
+""",
+        "tests/test_notes.py": (
+            "import unittest\nfrom app import notes\n"
+            "class Notes(unittest.TestCase):\n"
+            "    def test_initial_list(self): self.assertEqual(notes, [])\n"
+        ),
+    }
+    plan = RuntimeAcceptance(
+        runtime="python", surface="web", entry="app.py", tests=["tests/test_notes.py"],
+        checks=[
+            {"label": "保存笔记", "path": "/notes", "method": "POST", "status": 303,
+             "form": {"note": "待办 1+2"}},
+            {"label": "检查保存结果", "path": "/", "html": "待办 1+2"},
+        ],
+    )
+    result = verify_project(ModelRunner(service.store, run, config), files, plan, enabled=True)
+    assert result.status == "passed", result.output
+    assert "通过：检查保存结果" in result.output
+
+
 @pytest.mark.parametrize("entry", ["./src/server.js", "node src/server.js", r"src\server.js"])
 def test_project_plan_normalizes_node_entry_and_ignores_notes(entry):
     plan = Plan.model_validate(
@@ -134,6 +179,51 @@ def plan_files():
         {"path": "tests/test_app.py", "purpose": "覆盖点餐计价", "dependencies": ["app.py"]},
         {"path": "README.md", "purpose": "说明启动和测试", "dependencies": ["app.py"]},
     ]
+
+
+def test_build_replans_checkpoints_incompatible_with_current_acceptance(tmp_path, monkeypatch):
+    service = Service(tmp_path)
+    config = RunConfig()
+    idea, report = "笔记表单", "通过表单保存笔记。"
+    run = service.create(idea, config)
+    plan_input = {
+        "原始想法": idea, "已确认报告": report, "用户确认的构建取舍": [], "已启用本机验收": False,
+    }
+    key = f"build_progress:{digest(plan_input)}:plan"
+    plan = {
+        "contracts": "笔记保存到本机", "files": plan_files(),
+        "acceptance": {
+            "surface": "web", "entry": "app.py", "tests": ["tests/test_app.py"],
+            "checks": [
+                {"label": "表单", "method": "POST", "path": "/save", "status": 303,
+                 "body": "note=first"},
+                {"label": "列表", "path": "/", "html": "first", "fields": {"note": "first"}},
+            ],
+        },
+    }
+    service.store.cache(run, key, json.dumps(plan))
+    calls = []
+
+    def reply(phase, role, payload):
+        if phase == "project_plan":
+            calls.append(phase)
+            checks = plan["acceptance"]["checks"]
+            return {**plan, "acceptance": {**plan["acceptance"], "checks": [
+                {**checks[0], "body": None, "form": {"note": "first"}},
+                {**checks[1], "fields": {}},
+            ]}}
+        if phase == "project_file":
+            return {"content": ("# Notes\n\n<!-- project-startup -->\n"
+                                if payload["当前文件"]["path"] == "README.md" else "pass\n")}
+        return {"findings": []}
+
+    monkeypatch.setattr(models, "mock_reply", reply)
+    service.store.begin(run)
+    runner = ModelRunner(service.store, run, config)
+    generate_files(runner, idea, report, verify_locally=False)
+    generate_files(runner, idea, report, verify_locally=False)
+    assert calls == ["project_plan"]
+    assert json.loads(service.store.cached(run, key))["acceptance"]["checks"][0]["form"] == {"note": "first"}
 
 
 @pytest.mark.parametrize("existing_directory", [False, True])

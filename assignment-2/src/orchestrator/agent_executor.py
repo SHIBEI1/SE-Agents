@@ -22,8 +22,7 @@ def execute_agent(engine, task, root):
     try:
         target.mkdir(parents=True, exist_ok=False)
         context = {}
-        for dependency in task["depends_on"]:
-            previous = engine.records[dependency]
+        for previous in engine.artifact_prerequisites(task["id"]):
             evidence_path = Path(previous.result or "")
             evidence = json.loads(evidence_path.read_text(encoding="utf-8-sig"))
             for relative in evidence["files"]:

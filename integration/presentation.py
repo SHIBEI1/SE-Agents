@@ -33,6 +33,7 @@ STAGES = {
     "revise_option_design": "落实提案者的设计修改",
     "review_revision": "独立复核异议",
     "convergence_check": "检查协商进展",
+    "review_reserve": "启用备选方案",
     "decision_gate": "核对正式设计决策",
     "adjudicate": "内部裁决",
     "requirement_trace": "建立需求来源追踪",

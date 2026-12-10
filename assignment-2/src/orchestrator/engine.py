@@ -228,6 +228,22 @@ class Orchestrator:
             if records[task_id].status == TaskStatus.READY
         ]
 
+    def artifact_prerequisites(self, task_id: str) -> list[TaskRecord]:
+        records = self.records
+        pending = list(self._tasks[task_id]["depends_on"])
+        visited = set()
+        prerequisites = []
+        while pending:
+            dependency = pending.pop()
+            if dependency in visited:
+                continue
+            visited.add(dependency)
+            task = self._tasks[dependency]
+            pending.extend(task["depends_on"])
+            if task["type"] != "human":
+                prerequisites.append(records[dependency])
+        return prerequisites
+
     # ------------------------------------------------------------------
     # State transitions
     # ------------------------------------------------------------------

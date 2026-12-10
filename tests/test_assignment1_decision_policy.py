@@ -234,6 +234,42 @@ def test_confirmed_conditional_spec_reopens_for_evidence_before_design(tmp_path,
     assert not tasks(service, run, "engineering_design")
 
 
+@pytest.mark.parametrize("cite_design", [False, True])
+def test_unconfirmed_signoff_block_keeps_evidence_submission_available(tmp_path, monkeypatch, cite_design):
+    def provider(phase, role, payload):
+        reply = copy.deepcopy(mock_reply(phase, role, payload))
+        if phase == "diverge":
+            for option in reply["options"]:
+                option["assumptions"] = copy.deepcopy(OPTIONS["integration"]["assumptions"])
+        if phase == "signoff" and role == "devil" and payload["expected_conditions"]:
+            fact = next(ref for ref in payload["expected_conditions"] if ref.startswith("ASM-"))
+            return {
+                "verdict": "block", "reason": "需要核对接口的访问权限。",
+                "basis_ids": [fact], "repair": "提交授权记录。",
+                **({"design_quote": payload["allowed_design_quotes"][1]} if cite_design else {}),
+            }
+        if phase == "hard_block_review":
+            return {"findings": [
+                {"issue_id": item["id"], "verdict": "refuted" if payload["evidence"] else "uncertain",
+                 "rationale": "核对当前提供的授权记录。"}
+                for item in payload["issues"]
+            ]}
+        return reply
+
+    monkeypatch.setattr("integration.models.mock_reply", provider)
+    service = Service(tmp_path)
+    run, row = start(service)
+    assert row["status"] == "waiting_input", row["error"]
+    request = service.request(run)
+    assert request["kind"] == "proposal_confirm"
+    assert request["payload"]["approval_blocked"] is cite_design
+    issue_id = next(iter(request["payload"]["evidence_targets"]))
+    row = answer(service, run, action="provide_evidence", issue_ids=[issue_id], verdict="supported",
+                 source="平台方的测试接口授权", excerpt="允许访问空闲状态。")
+    assert row["status"] == "waiting_input", row["error"]
+    assert not service.request(run)["payload"]["approval_blocked"]
+
+
 @pytest.mark.parametrize("failure", ["malformed", "timeout"])
 def test_signoff_failure_does_not_forge_approval_and_can_resume(tmp_path, monkeypatch, failure):
     broken = True

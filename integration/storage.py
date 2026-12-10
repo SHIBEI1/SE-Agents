@@ -322,7 +322,11 @@ class Store:
     ) -> None:
         with self.connect(write=True) as db:
             if checkpoint:
-                db.execute("INSERT INTO task_results VALUES(?, ?, ?)", (run_id, *checkpoint))
+                db.execute(
+                    """INSERT INTO task_results VALUES(?, ?, ?)
+                       ON CONFLICT(run_id, task) DO UPDATE SET payload=excluded.payload""",
+                    (run_id, *checkpoint),
+                )
             db.execute(
                 """INSERT INTO activities(run_id, created, detail, elapsed, stage, kind, state, subject)
                    SELECT id, ?, ?, ?, stage, ?, ?, ? FROM runs WHERE id=?""",

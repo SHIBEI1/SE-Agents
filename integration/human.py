@@ -14,23 +14,32 @@ def validate_answer(request: dict, answer: dict) -> None:
     if not isinstance(reason, str) or not reason.strip() or len(reason) > 2400:
         raise ValueError("请填写有效的理由（最多 2400 字符）。")
     value = answer.get("value")
-    if not isinstance(value, dict) or len(canonical(value)) > 12_000:
+    if not isinstance(value, dict):
+        raise ValueError("请提交有效的回答。")
+    edit_request = request["kind"] == "plan_confirm" and value.get("action") == "edit_plan"
+    if len(canonical(value)) > (50_000 if edit_request else 12_000):
         raise ValueError("请提交有效的回答。")
     if value == {"stop": True}:
         return
     kind = request["kind"]
     payload = request["payload"]
-    if kind == "plan_confirm" and value.get("action") == "edit_plan":
+    if kind == "plan_confirm" and value.get("action") in ("edit_plan", "recheck_plan"):
         if value.get("snapshot") != payload["snapshot"]:
-            raise ValueError("任务计划已更新，请刷新后再编辑。")
+            raise ValueError("任务计划已更新，请刷新后重试。")
+        if value["action"] == "recheck_plan":
+            if not payload.get("approval_blocked"):
+                raise ValueError("当前任务计划没有需要重新核对的重大评审意见。")
+            return
         edit = PlanEdit.model_validate(value.get("edit"))
         edited_plan(DevelopmentPlan.model_validate(payload["document"]), edit)
         return
     if kind == "proposal_confirm" and value.get("action") == "provide_evidence":
         if value.get("snapshot") != payload["snapshot"]:
             raise ValueError("证据必须提交到当前方案版本。")
-        issue_id = value.get("issue_id")
-        if not isinstance(issue_id, str) or issue_id not in payload.get("evidence_targets", {}):
+        issues = value.get("issue_ids", [value.get("issue_id")])
+        if (not isinstance(issues, list) or not issues
+                or any(not isinstance(item, str) or item not in payload.get("evidence_targets", {})
+                       for item in issues) or len(set(issues)) != len(issues)):
             raise ValueError("请选择本方案仍待核查的事实异议。")
         if value.get("verdict") not in ("supported", "refuted", "inconclusive") or any(
             not isinstance(value.get(field), str) or not 1 <= len(value[field].strip()) <= 2400

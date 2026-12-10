@@ -277,6 +277,29 @@ class Service:
         )
 
     @staticmethod
+    def can_review_reserve(run: dict, board: Blackboard) -> bool:
+        return bool(
+            run["status"] == "partial" and run["stage"] == "convergence_check"
+            and board.deliberation and board.deliberation.delegated_decisions
+            and board.deliberation.convergence
+            and board.deliberation.convergence.status == "STAGNATED"
+            and Workshop.reserve_candidates(board)
+        )
+
+    @staticmethod
+    def can_reopen_signoff(run: dict, board: Blackboard) -> bool:
+        if not (run["status"] == "partial" and run["stage"] == "signoff"
+                and board.stop_reason == "报告的硬性缺陷未通过本版本最终审查。"
+                and board.deliberation and board.deliberation.delegated_decisions and board.proposal):
+            return False
+        return any(
+            issue.option_id == board.proposal.option_id
+            and issue.option_version == board.proposal.option_version
+            and issue.kind == "factual" and issue.status == "awaiting_evidence"
+            for issue in board.objections
+        )
+
+    @staticmethod
     def resumable_pause(run: dict, board: Blackboard, config: RunConfig) -> DeliberationPause | None:
         if run["status"] != "partial":
             return None
@@ -383,13 +406,16 @@ class Service:
                     pause.kind == "rounds" and config.max_negotiation_rounds > saved.deliberation.negotiation_round
                 ):
                     raise ValueError("请提高触发停机的上限后继续。")
-            reopen_problem = recheck_coverage = reopen_conditional = False
+            reopen_problem = recheck_coverage = reopen_conditional = review_reserve = reopen_signoff = False
             if row["status"] == "partial":
                 saved = self.store.board(run_id, row["revision"])
                 reopen_problem = self.can_reopen_problem(row, saved)
                 recheck_coverage = self.can_recheck_coverage(row, saved)
                 reopen_conditional = self.can_reopen_conditional(row, saved)
-            if not (reopen_problem or recheck_coverage or reopen_conditional or pause) and row["status"] not in {
+                review_reserve = self.can_review_reserve(row, saved)
+                reopen_signoff = self.can_reopen_signoff(row, saved)
+            reopen_proposal = reopen_conditional or reopen_signoff
+            if not (reopen_problem or recheck_coverage or reopen_proposal or review_reserve or pause) and row["status"] not in {
                 "queued", "waiting_input", "failed", "interrupted",
             }:
                 raise ValueError("该运行已结束。")
@@ -403,7 +429,7 @@ class Service:
                 raise ValueError("演示决策仅用于模拟模式。")
             runner = ModelRunner(
                 self.store, run_id, config,
-                resuming=bool(pause or recheck_coverage or reopen_conditional)
+                resuming=bool(pause or recheck_coverage or reopen_proposal or review_reserve)
                 or row["status"] in {"failed", "interrupted"},
             )
             try:
@@ -435,6 +461,17 @@ class Service:
                             graph_config, {"halt": False, "revise": False}, as_node="problem_definition",
                         )
                         snapshot = graph.get_state(graph_config)
+                    if review_reserve:
+                        if (answer is not None or chat is not None or self.pending(snapshot)
+                                or snapshot.values.get("revision") != row["revision"]
+                                or snapshot.next not in ((), ("review_reserve",))):
+                            raise ValueError("未找到可继续审查备选方案的检查点。")
+                        if not snapshot.next:
+                            graph.update_state(
+                                graph_config, {"halt": False, "revise": False, "review_reserve": True},
+                                as_node="convergence_check",
+                            )
+                            snapshot = graph.get_state(graph_config)
                     if recheck_coverage:
                         if (answer is not None or chat is not None or self.pending(snapshot)
                                 or snapshot.values.get("revision") != row["revision"]
@@ -446,7 +483,7 @@ class Service:
                                 as_node="feasibility_gate",
                             )
                             snapshot = graph.get_state(graph_config)
-                    if reopen_conditional:
+                    if reopen_proposal:
                         if (answer is not None or chat is not None or self.pending(snapshot)
                                 or snapshot.values.get("revision") != row["revision"]
                                 or snapshot.next not in ((), ("proposal_confirm",))):
