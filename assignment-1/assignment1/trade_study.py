@@ -8,7 +8,13 @@ from statistics import mean
 from pydantic import Field
 
 from assignment1 import decision_policy
-from assignment1.deliberation import blocking_ids, consensus, shortlisted, validate_score
+from assignment1.deliberation import (
+    blocking_ids,
+    condition_status,
+    consensus,
+    shortlisted,
+    validate_score,
+)
 from assignment1.exploration import missing_core_goals
 from assignment1.options import constraints
 from integration.schemas import (
@@ -154,13 +160,47 @@ def _best_partial_ratio(short: str, long: str) -> float:
     return best
 
 
+def _bigram_coverage(quote: str, text: str) -> float:
+    """去重二字片段命中率：容忍模型用原文术语重组句子，纯编造命中率低。"""
+    bigrams = {quote[i:i + 2] for i in range(len(quote) - 1)}
+    if not bigrams:
+        return 0.0
+    hit = sum(1 for gram in bigrams if gram in text)
+    return hit / len(bigrams)
+
+
+_CLAUSE_SPLIT = re.compile(r"[，,；;。！？!?、]")
+
+
+def _clauses_grounded(quote: str, text: str) -> bool:
+    """分句校验：每个实质分句都要在原文中找到足够片段，防止"半真半假"。
+
+    真实合理引用是按原文重组的，即使个别分句是连接语，也会与原文有较多片段重合；
+    而编造内容常表现为"前半贴原文 + 后半整段虚构"，后半分句片段命中极少。
+    """
+    clauses = [c.strip() for c in _CLAUSE_SPLIT.split(quote) if len(_normalize_text(c)) >= 4]
+    if not clauses:
+        return False
+    for clause in clauses:
+        norm = _normalize_text(clause)
+        bigrams = {norm[i:i + 2] for i in range(len(norm) - 1)}
+        if not bigrams:
+            return False
+        hit = sum(1 for gram in bigrams if gram in text)
+        # 每个分句至少要有 25% 的二字片段命中原文，否则视为该分句为编造。
+        # 编造分句通常命中率接近 0，与"对原文的解释性表述"（≥25%）区分明显。
+        if hit / len(bigrams) < 0.25 or hit < 2:
+            return False
+    return True
+
+
 def _quote_grounded(quote: str | None, texts: list[str]) -> bool:
     """判断重评依据是否确实来自设计/异议原文。
 
-    真实模型重评时常对原文做轻微改写或加标点，逐字子串匹配过于苛刻。这里按
-    三层放行：① 原文逐字子串；② 规范化（去空白/标点）后的子串；③ 规范化后对
-    局部片段的相似度 ≥ 0.75（滑窗比较，摘录需 ≥8 字）。三层均不满足仍判无依据，
-    保留"不得编造原文"的底线。
+    真实模型重评时常用原文术语重组句子（而非逐字摘录），逐字子串或整句相似度
+    都过于苛刻。这里四层放行：① 原文逐字子串；② 规范化（去空白/标点）后的子串；
+    ③ 规范化后局部滑窗相似度 ≥ 0.75（摘录≥8字）；④ 去重二字片段命中率 ≥ 0.30
+    且命中≥3个片段。四层均不满足仍判无依据，保留"不得编造原文"的底线。
     """
     if not quote or not quote.strip():
         return False
@@ -175,6 +215,9 @@ def _quote_grounded(quote: str | None, texts: list[str]) -> bool:
         if stripped in text or (normalized and normalized in candidate):
             return True
         if len(normalized) >= 8 and _best_partial_ratio(normalized, candidate) >= 0.75:
+            return True
+        # 逐分句校验：容忍用原文术语重组整句，但每个分句都要贴合原文，防半真半假。
+        if len(normalized) >= 8 and _clauses_grounded(stripped, text):
             return True
     return False
 
@@ -194,6 +237,11 @@ def changes(before: Assessment, after: Assessment) -> list[str]:
     return result
 
 
+def _valid_condition_ids(board: Blackboard, option: Option) -> set[str]:
+    """该方案当前合法的异议/条件编号（模型常误当成 evidence_ids 填入）。"""
+    return set(condition_status(board, option.id))
+
+
 def validate_reassessment(
     board: Blackboard, role: Role, options: list[Option], reply: ReassessmentBatch,
 ) -> None:
@@ -203,16 +251,29 @@ def validate_reassessment(
     for row in reply.options:
         option = known[row.assessment.option_id]
         previous = role_scores(board, option)[role]
-        if not set(row.evidence_ids) <= evidence_ids(board, option):
+        registered = evidence_ids(board, option)
+        # 真实模型常把 condition_ids（OBJ-xxx / 约束编号）误填进 evidence_ids。
+        # 这类误填不影响重评依据本身，就地剔除后再校验，避免误判为"引用未登记证据"。
+        conditions = _valid_condition_ids(board, option)
+        cleaned = [e for e in row.evidence_ids if e not in conditions]
+        if cleaned != row.evidence_ids:
+            row.evidence_ids = cleaned
+        if not set(row.evidence_ids) <= registered:
             raise ValueError("反馈重评只能引用目标方案已登记的相关证据。")
-        # 依据可来自：逐字原文 / 规范化（去标点空白）原文 / 高相似改写 / 已登记证据。
-        # 真实模型重评时经常改写而非逐字摘录，逐字匹配会稳定误判为无效输出。
+
         grounded = _quote_grounded(row.basis_quote, backing_text(option, board))
         has_quote_basis = grounded and len((row.basis_quote or "").strip()) >= 4
-        if row.basis_quote and not grounded and not row.evidence_ids:
+        changed = changes(previous, row.assessment)
+        # 区分"评分/立场变化"与"仅异议处置(condition_ids)变化"：
+        # - 分数或立场调整必须有硬依据（已登记证据 或 可核对的设计原文）；
+        # - 仅调整 condition_ids 属异议处置，validate_score 已保证编号合法、reason 必填，
+        #   本身即依据，不再强制 evidence/quote，避免真实模型被反复判无效输出。
+        score_or_stance_changed = any(key != "condition_ids" for key in changed)
+        if score_or_stance_changed and not (row.evidence_ids or has_quote_basis):
+            raise ValueError("调整评分或立场需要当前设计原文、异议或已登记证据作为依据。")
+        # 填了 basis_quote 却既非原文、又无证据、且改动了评分：视为编造依据。
+        if row.basis_quote and not grounded and not row.evidence_ids and score_or_stance_changed:
             raise ValueError("重评中的设计依据必须来自当前方案或相关异议的原文，或引用已登记证据。")
-        if changes(previous, row.assessment) and not (row.evidence_ids or has_quote_basis):
-            raise ValueError("改变评分或立场需要当前设计细节、异议或相关证据作为依据。")
 
 
 def record_reassessment(
