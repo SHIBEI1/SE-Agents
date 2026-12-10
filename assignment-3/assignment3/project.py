@@ -446,6 +446,17 @@ def generate_files(
             by_path = {}
             for issue in repair.findings:
                 by_path.setdefault(issue.path, []).append(issue.issue)
+            # Always revisit project tests named in a traceback, including setup errors
+            # that the model may otherwise classify as an application defect.
+            failure_paths = re.findall(r'(?m)^\s*File "([^"]+)", line \d+', acceptance.output)
+            for path in plan.acceptance.tests:
+                if (
+                    any(name.replace("\\", "/").endswith("/" + path) for name in failure_paths)
+                    or f"{path} 没有实际运行的测试用例" in acceptance.output
+                ):
+                    by_path.setdefault(path, []).append(
+                        f"运行日志指向此测试。保留业务断言并修复可复现失败。\n{acceptance.output}"
+                    )
             before = file_map.copy()
             for entry in plan.files:
                 if entry.path in by_path:
