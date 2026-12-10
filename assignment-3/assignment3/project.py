@@ -248,6 +248,11 @@ def generate_files(
         kind = "file_repair" if problems else "file"
         dependency_code = {path: file_map[path] for path in entry.dependencies}
         existing = file_map.get(entry.path)
+        related_code = {
+            path: source for path, source in file_map.items()
+            if problems and path != entry.path and path not in dependency_code
+            and any(path in issue for issue in problems)
+        }
         payload = {
             "用户想法": idea,
             "已确认报告": report,
@@ -261,6 +266,8 @@ def generate_files(
             "原文件": existing,
             "修复意见": problems,
         }
+        if related_code:
+            payload["项目内相关源码"] = related_code
         key = prefix + f"file:{digest(payload)}"
         if saved := model.store.cached(model.run_id, key):
             file_map[entry.path] = json.loads(saved)
@@ -411,7 +418,9 @@ def generate_files(
         return outcome
 
     acceptance = verify("首次验收")
-    if acceptance.status == "failed":
+    for attempt in range(1, 4):
+        if acceptance.status != "failed":
+            break
         try:
             repair_input = {
                 "共享契约": plan.contracts,
@@ -420,6 +429,7 @@ def generate_files(
                 "文件清单": list(file_map),
                 "源码": file_map,
                 "验收日志": acceptance.output,
+                "固定测试入口": plan.acceptance.tests,
             }
             key = prefix + f"runtime_repair:{digest(repair_input)}"
             if saved := model.store.cached(model.run_id, key):
@@ -436,15 +446,19 @@ def generate_files(
                 if entry.path in by_path:
                     generate(entry, by_path[entry.path])
             if file_map != before:
-                acceptance = verify("修复后复验")
-                notes = [f"{item.path}：{item.issue}" for item in review(3).findings]
+                label = "修复后复验" if attempt == 1 else f"第 {attempt} 次修复后复验"
+                acceptance = verify(label)
+                if acceptance.status != "failed":
+                    notes = [f"{item.path}：{item.issue}" for item in review(3).findings]
             else:
-                notes.append("本轮运行修复未改变源码，保留首次验收结果。")
+                notes.append("本轮运行修复未改变源码，保留最近一次验收结果。")
+                break
         except BuildModelTimeout:
             raise
         except (ModelError, ValueError) as exc:
             notes.append(f"运行验收后的修复或复查未完成。{exc}")
             model.store.activity(model.run_id, notes[-1], kind="review", state="failed")
+            break
     contract = json.dumps(
         {
             "contracts": plan.contracts,

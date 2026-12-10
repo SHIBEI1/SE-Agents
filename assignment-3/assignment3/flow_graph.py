@@ -149,7 +149,7 @@ def graph_edges(groups, *, build_plan=None):
                     edges[-1]["label"] = "验收失败"
                 elif step.get("repair") and not parent.get("repair"):
                     edges[-1]["label"] = "返工"
-                elif step["title"] == "修复后复验":
+                elif step.get("acceptance") and step["title"].endswith("修复后复验"):
                     edges[-1]["label"] = "复验"
                 elif step.get("phase") == "project_review_clarify":
                     edges[-1]["label"] = "需要用户决定"

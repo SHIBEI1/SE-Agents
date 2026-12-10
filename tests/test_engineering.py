@@ -314,6 +314,8 @@ def test_full_flow_reaches_requirements_design_and_plan(
                 return {"content": "from flask import Flask\n"}
             if path == "app.py" and not payload["修复意见"]:
                 return {"content": files[path].replace('"total": 48', '"total": 12')}
+            if path == "app.py" and len(repair_attempts) == 2:
+                return {"content": files[path].replace('"total": 48', '"total": 24')}
             return {"content": files[path]}
         if phase == "project_runtime_repair":
             repair_attempts.append(payload["文件清单"])
@@ -340,10 +342,12 @@ def test_full_flow_reaches_requirements_design_and_plan(
     assert any(edge["kind"] == "dependency" for edge in graph["edges"])
     result = built_board.project_result
     assert result.acceptance.status == "passed", result.acceptance.output
-    assert attempts == ["app.py", "app.py", "tests/test_app.py", "README.md", "app.py"]
-    assert repair_attempts == [list(files)] * 2
+    assert attempts == ["app.py", "app.py", "tests/test_app.py", "README.md", "app.py", "app.py"]
+    assert repair_attempts == [list(files)] * 3
     assert [(row["subject"], row["state"]) for row in service.store.activities(build)
-            if row["kind"] == "acceptance"] == [("首次验收", "failed"), ("修复后复验", "passed")]
+            if row["kind"] == "acceptance"] == [
+        ("首次验收", "failed"), ("修复后复验", "failed"), ("第 2 次修复后复验", "passed"),
+    ]
     assert (target / "app.py").read_text(encoding="utf-8") == files["app.py"]
 
 

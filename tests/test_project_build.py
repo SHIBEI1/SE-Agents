@@ -94,7 +94,7 @@ def test_python_acceptance_uses_current_interpreter(tmp_path, monkeypatch, test_
         assert ("启动", "passed") in checks
         assert ("账单", "passed") in checks
     else:
-        assert "没有实际运行的测试用例" in result.output
+        assert "tests/test_total.py 没有实际运行的测试用例" in result.output
 
 
 def test_html_form_acceptance_verifies_saved_state_without_json_api(tmp_path):

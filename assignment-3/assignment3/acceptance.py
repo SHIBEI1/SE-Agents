@@ -145,7 +145,10 @@ sys.path.insert(0, str(root))
 suite = unittest.TestSuite()
 for name in sys.argv[1:]:
     path = root / name
-    suite.addTests(unittest.TestLoader().discover(str(path.parent), pattern=path.name))
+    tests = unittest.TestLoader().discover(str(path.parent), pattern=path.name)
+    if tests.countTestCases() == 0:
+        sys.exit(f"{name} 没有实际运行的测试用例；请提供 unittest.TestCase 的 test_* 方法。")
+    suite.addTests(tests)
 result = unittest.TextTestRunner(verbosity=2).run(suite)
 if result.testsRun <= len(result.skipped):
     sys.exit("没有实际运行的测试用例")

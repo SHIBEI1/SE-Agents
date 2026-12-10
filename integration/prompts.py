@@ -227,6 +227,8 @@ TASKS = {
         "acceptance.runtime 填实际服务端语言 python 或 node。"
         "acceptance.entry 填 files 中同名服务端入口相对路径，如 app.py 或 src/server.js。"
         "acceptance.tests 填 files 中的测试相对路径，Python 用 tests/test_*.py，Node.js 用 *.test.js。"
+        "列出覆盖核心行为的测试文件。Python 验收通过 unittest 自动发现测试，"
+        "测试写入 unittest.TestCase 子类，每个方法名以 test_ 开头。"
         "acceptance.checks 按优先级保留 2 到 16 条，优先验证核心业务及最终状态。"
         "顶层只返回 contracts、files 和 acceptance。"
         "网页必须检查 HTML 内容；API 断言实际业务数据和失败路径。用 capture 保存响应字段，"
@@ -254,7 +256,10 @@ TASKS = {
         "当输入提供 README 启动命令时，启动说明仅在独立的一行输出 <!-- project-startup -->，"
         "程序会插入验收实际执行的命令。请说明所需环境变量，全文避免重复或另写启动命令。"
         "如果有审查意见，输出修复后的完整文件并保持其他文件的接口契约。"
+        "核对原文件和项目内相关源码。保持调用参数的名称、顺序、类型及返回结构一致。"
         "按独立验收约定实现所有业务断言，网页应包含可操作表单和与后端交互的逻辑。"
+        "验收列出的 Python 测试须由 unittest 自动发现，使用 unittest.TestCase 和 test_* 方法，"
+        "测试入口放在 if __name__ == '__main__' 中仍须能被导入和发现。"
         "Python 服务脚本在 __main__ 入口启动，测试使用 unittest.TestCase 和隔离数据。"
         "若独立验收约定的 runtime 是 python，只用标准库和文件计划内的模块。"
         "不要从报告中的建议继承 Flask、pytest 或 Selenium。"
@@ -277,6 +282,8 @@ TASKS = {
         "每条 finding 的 path 必须逐字使用文件清单中的完整相对路径。"
         "不得引用临时文件、外部依赖或未交付的文件。覆盖需要同步修改的实现和测试。"
         "固定的验收约定不可更改。保持业务断言和测试覆盖。"
+        "验收日志若显示 Ran 0 tests 或没有实际运行的测试用例，先修复固定测试入口中的用例发现。"
+        "Python 测试用 unittest.TestCase 及公开 test_* 方法，保留原本的业务断言。"
     ),
     "design_probe": (
         "你负责启动软件设计。从一句话提取问题与可能范围。只在答案会明显改变核心架构、"
