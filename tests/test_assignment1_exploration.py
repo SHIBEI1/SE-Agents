@@ -278,7 +278,7 @@ def test_pareto_and_reassessment_use_real_evidence_and_leave_unknown_scores(tmp_
     unaudited = trade_study.ReassessmentBatch(options=[{
         "assessment": change.before, "reason": "其他角色给了不同分数。",
     }])
-    with pytest.raises(ValueError, match="需要当前设计细节"):
+    with pytest.raises(ValueError, match="需要当前设计原文"):
         trade_study.validate_reassessment(board, "tech", [current], unaudited)
 
 

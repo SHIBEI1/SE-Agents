@@ -27,6 +27,12 @@ def test_paraphrase_high_similarity_grounded():
     assert trade_study._quote_grounded(paraphrase, [APPROACH]) is True
 
 
+def test_recombined_terms_grounded():
+    # 真实模型常把原文术语重组成新句子（术语全部来自原文、仅语序变化），应放行。
+    recombined = "静态估算原型仅能展示概率与时段，精度低，主打最便宜的证伪"
+    assert trade_study._quote_grounded(recombined, [APPROACH]) is True
+
+
 def test_fabricated_quote_not_grounded():
     assert trade_study._quote_grounded("该系统接入了国家级实时座位数据库", [APPROACH]) is False
     assert trade_study._quote_grounded("", [APPROACH]) is False
