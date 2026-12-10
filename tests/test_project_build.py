@@ -8,7 +8,15 @@ import httpx
 import pytest
 from assignment3.acceptance import RuntimeAcceptance, validate_runtime_plan, verify_project
 from assignment3.build_ui import summarize_build
-from assignment3.project import Plan, generate_files, recover_project, validate_plan, write_project
+from assignment3.project import (
+    Plan,
+    SourceFile,
+    generate_files,
+    recover_project,
+    validate_plan,
+    validate_source,
+    write_project,
+)
 from openai import APITimeoutError
 
 from integration import models
@@ -34,6 +42,26 @@ def test_build_request_timeout_pauses_without_silent_retries(tmp_path, monkeypat
     with pytest.raises(models.ModelError, match="调用模型超时"):
         runner.run("project_plan", "tech", {}, Plan)
     assert [row["diagnostic"] for row in service.store.call_log(run)] == ["请求超时"]
+
+
+def test_project_file_retry_gets_failing_source_line(tmp_path, monkeypatch):
+    config = RunConfig()
+    service = Service(tmp_path)
+    run = service.create("文字笔记", config)
+    service.store.begin(run)
+    prompts = []
+
+    def reply(phase, role, payload):
+        prompts.append(payload)
+        return {"content": "name = '笔记\n"} if len(prompts) == 1 else {"content": "name = '笔记'\n"}
+
+    monkeypatch.setattr(models, "mock_reply", reply)
+    model = ModelRunner(service.store, run, config)
+    result = model.run("project_file", "tech", {}, SourceFile,
+                       lambda output: validate_source("note.py", output))
+    assert result.content == "name = '笔记'\n"
+    diagnostic = service.store.call_log(run)[0]["diagnostic"]
+    assert "第 1 行" in diagnostic and "name = '笔记" in diagnostic
 
 
 @pytest.mark.parametrize(

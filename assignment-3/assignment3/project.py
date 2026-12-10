@@ -177,7 +177,12 @@ def validate_source(path: str, source: SourceFile) -> None:
             json.loads(content)
         elif extension == ".toml":
             tomllib.loads(content)
-    except (SyntaxError, ValueError) as exc:
+    except SyntaxError as exc:
+        location = f"第 {exc.lineno} 行" if exc.lineno else "位置未知"
+        if exc.text:
+            location += f"（源码 {exc.text.strip()[:200]!r}）"
+        raise ValueError(f"{path} 语法错误：{location} {exc.msg}。") from exc
+    except ValueError as exc:
         raise ValueError(f"{path} 语法错误：{exc}") from exc
 
 

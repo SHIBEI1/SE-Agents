@@ -292,6 +292,12 @@ class ModelRunner:
                     repair = f"\n上次校验问题：{detail}。请按要求重新返回完整的 JSON。"
                     if file_stage:
                         repair += ' 将完整文件文本放在 {"content":"..."} 中，勿用说明代替源码。'
+                        if "unterminated string literal" in detail:
+                            repair += (
+                                " 请重写该处字面量并检查上下文。多行字符串使用三引号。"
+                                " 涉及反斜线时可用 chr(92) 或为 SQL ESCAPE 选择一个普通字符，"
+                                " 并同步对该字符及通配符进行转义。"
+                            )
                     continue
                 if truncated:
                     raise ModelOutputTruncated(f"{task_label}的输出被截断。") from None
