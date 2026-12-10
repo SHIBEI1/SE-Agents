@@ -10,11 +10,11 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 import httpx  # noqa: E402
+from assignment1 import deliberation as rules  # noqa: E402
+from assignment1 import trade_study  # noqa: E402
 from dotenv import load_dotenv  # noqa: E402
 from openai import OpenAI  # noqa: E402
 
-from assignment1 import deliberation as rules  # noqa: E402
-from assignment1 import trade_study  # noqa: E402
 from integration import prompts  # noqa: E402
 from integration.schemas import canonical  # noqa: E402
 from integration.service import Service  # noqa: E402
