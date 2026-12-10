@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import re
 from collections import defaultdict
+from difflib import SequenceMatcher
 from statistics import mean
 
 from pydantic import Field
@@ -124,6 +126,59 @@ def backing_text(option: Option, board: Blackboard) -> list[str]:
                                            if item.option_id == option.id]]
 
 
+_PUNCT_SPACE = re.compile(
+    r"[\s\u3000，。！？；：、,.;:!?\"'“”‘’`（）()【】\[\]《》<>《》—\-…·~～]+"
+)
+
+
+def _normalize_text(text: str) -> str:
+    """去掉空白与中英文标点，便于容忍模型摘录时的格式差异。"""
+    return _PUNCT_SPACE.sub("", text or "")
+
+
+def _best_partial_ratio(short: str, long: str) -> float:
+    """短摘录对长原文的局部相似度（滑窗取最大），避免被长度差拉低。"""
+    if not short or not long:
+        return 0.0
+    if short in long:
+        return 1.0
+    if len(long) <= len(short):
+        return SequenceMatcher(None, short, long).ratio()
+    best = 0.0
+    step = max(1, len(short) // 4)
+    for start in range(0, len(long) - len(short) + 1, step):
+        window = long[start:start + len(short)]
+        best = max(best, SequenceMatcher(None, short, window).ratio())
+        if best >= 0.9:
+            break
+    return best
+
+
+def _quote_grounded(quote: str | None, texts: list[str]) -> bool:
+    """判断重评依据是否确实来自设计/异议原文。
+
+    真实模型重评时常对原文做轻微改写或加标点，逐字子串匹配过于苛刻。这里按
+    三层放行：① 原文逐字子串；② 规范化（去空白/标点）后的子串；③ 规范化后对
+    局部片段的相似度 ≥ 0.75（滑窗比较，摘录需 ≥8 字）。三层均不满足仍判无依据，
+    保留"不得编造原文"的底线。
+    """
+    if not quote or not quote.strip():
+        return False
+    stripped = quote.strip()
+    normalized = _normalize_text(stripped)
+    if len(normalized) < 4:
+        return False
+    for text in texts:
+        if not text:
+            continue
+        candidate = _normalize_text(text)
+        if stripped in text or (normalized and normalized in candidate):
+            return True
+        if len(normalized) >= 8 and _best_partial_ratio(normalized, candidate) >= 0.75:
+            return True
+    return False
+
+
 def evidence_ids(board: Blackboard, option: Option) -> set[str]:
     related = {ref for a in option.assumptions for ref in a.evidence_ids}
     related.update(o.evidence_id for o in board.objections if o.option_id == option.id and o.evidence_id)
@@ -150,11 +205,13 @@ def validate_reassessment(
         previous = role_scores(board, option)[role]
         if not set(row.evidence_ids) <= evidence_ids(board, option):
             raise ValueError("反馈重评只能引用目标方案已登记的相关证据。")
-        if row.basis_quote and not any(row.basis_quote in text for text in backing_text(option, board)):
-            raise ValueError("重评中的设计依据必须是当前方案或相关异议的原文。")
-        if changes(previous, row.assessment) and not (
-            row.evidence_ids or (row.basis_quote and len(row.basis_quote.strip()) >= 4)
-        ):
+        # 依据可来自：逐字原文 / 规范化（去标点空白）原文 / 高相似改写 / 已登记证据。
+        # 真实模型重评时经常改写而非逐字摘录，逐字匹配会稳定误判为无效输出。
+        grounded = _quote_grounded(row.basis_quote, backing_text(option, board))
+        has_quote_basis = grounded and len((row.basis_quote or "").strip()) >= 4
+        if row.basis_quote and not grounded and not row.evidence_ids:
+            raise ValueError("重评中的设计依据必须来自当前方案或相关异议的原文，或引用已登记证据。")
+        if changes(previous, row.assessment) and not (row.evidence_ids or has_quote_basis):
             raise ValueError("改变评分或立场需要当前设计细节、异议或相关证据作为依据。")
 
 
