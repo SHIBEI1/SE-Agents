@@ -551,6 +551,8 @@ class Deliberation(Record):
     frozen_option: str | None = Field(default=None, exclude_if=lambda value: value is None)
     frozen_version: int | None = Field(default=None, exclude_if=lambda value: value is None)
     hard_review_attempts: dict[str, int] = Field(default_factory=dict, exclude_if=lambda value: not value)
+    hard_claim_reviews: dict[str, str] = Field(default_factory=dict, exclude_if=lambda value: not value)
+    reserve_review_count: int = Field(default=0, ge=0, exclude_if=lambda value: not value)
     review_bindings: dict[Role, ReviewBinding] = Field(default_factory=dict, exclude_if=lambda value: not value)
     review_reuse: list[ReviewBinding] = Field(default_factory=list, exclude_if=lambda value: not value)
     review_source: dict[Role, ReviewBinding] = Field(default_factory=dict, exclude_if=lambda value: not value)

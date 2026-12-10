@@ -6,7 +6,7 @@ from integration.schemas import OptionSeed, RunConfig
 from integration.service import Service
 
 
-@pytest.mark.parametrize("scenario", ["viable_a", "all_blocked", "wording_only", "reserve"])
+@pytest.mark.parametrize("scenario", ["viable_a", "all_blocked", "wording_only", "reserve", "reserve_blocked"])
 def test_candidate_release_and_stagnation(tmp_path, monkeypatch, scenario):
     scores = set()
     rewrites = 0
@@ -47,7 +47,7 @@ def test_candidate_release_and_stagnation(tmp_path, monkeypatch, scenario):
     case = CASES["study"]
     service = Service(tmp_path)
     config = RunConfig(workflow_mode="full", max_negotiation_rounds=3,
-                       max_review_candidates=1 if scenario == "reserve" else 3)
+                       max_review_candidates=1 if scenario in {"reserve", "reserve_blocked"} else 3)
     run = service.create(case.idea, config, case.frame)
     row = service.execute(run)
     board = service.store.board(run)
@@ -71,6 +71,11 @@ def test_candidate_release_and_stagnation(tmp_path, monkeypatch, scenario):
         assert not scores
         assert blocked <= set(board.deliberation.convergence.pending_ids)
         assert board.deliberation.convergence.status == "STAGNATED"
+        if scenario == "reserve_blocked":
+            assert board.deliberation.reserve_review_count == 1
+            assert board.deliberation.negotiation_round <= config.max_negotiation_rounds
+            assert sum(event["stage"] == "review_reserve"
+                       for event in service.store.activities(run)) == 1
         if scenario == "wording_only":
             assert rewrites
             assert board.deliberation.negotiation_round == 2

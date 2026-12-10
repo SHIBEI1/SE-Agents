@@ -12,10 +12,63 @@ from test_engineering import design
 from integration.mock import OPTIONS, mock_reply
 from integration.presentation import zh
 from integration.reporting import export_markdown
-from integration.schemas import ROLES, Frame, RunConfig
+from integration.schemas import ROLES, Evidence, Frame, Objection, RunConfig
 from integration.service import Service
 
 IDEA = "我想做一个方便大学生寻找空闲自习室的软件。"
+
+
+def test_unchanged_hard_claim_is_reviewed_once_but_new_evidence_is_rechecked(tmp_path):
+    service = Service(tmp_path)
+    run, _ = start(service)
+    board = service.store.board(run)
+    option = next(o for o in board.options if o.id == board.proposal.option_id)
+    issue = Objection(
+        id="OBJ-RECHECK", option_id=option.id, option_version=option.version,
+        author="devil", kind="technical", severity="major",
+        reason="当前方案的状态恢复方式需要核对。", action="核对重启后的状态。",
+        hard_block_quote=option.approach,
+    )
+    board.objections.append(issue)
+    calls = []
+
+    class Reviewer:
+        def run(self, phase, role, payload, schema, validate):
+            calls.append(payload)
+            result = schema.model_validate({"findings": [
+                {"issue_id": issue.id, "verdict": "uncertain", "rationale": "还需要定位失败机制。"},
+            ]})
+            validate(result)
+            return result
+
+    reviewer = Reviewer()
+    decision_policy.review_hard_claims(board, option, reviewer)
+    issue.status = "retained"
+    decision_policy.review_hard_claims(board, option, reviewer)
+    assert len(calls) == 1
+    assert issue.blocking_level != "P0"
+    board.evidence.append(Evidence(id="EVD-RECHECK", source="本机复现", excerpt="记录重启状态",
+                                   judgment="supported"))
+    issue.evidence_id = "EVD-RECHECK"
+    decision_policy.review_hard_claims(board, option, reviewer)
+    assert len(calls) == 2
+
+
+def test_unverified_environment_quote_is_a_verification_condition(tmp_path):
+    service = Service(tmp_path)
+    run, _ = start(service)
+    board = service.store.board(run)
+    option = next(o for o in board.options if o.id == board.proposal.option_id)
+    issue = Objection(
+        id="OBJ-ENV", option_id=option.id, option_version=option.version,
+        author="devil", kind="factual", severity="major", status="awaiting_evidence",
+        reason="尚未核对目标设备能否运行。", action="在目标设备试运行。",
+        hard_block_quote=option.approach, blocking_level="P0",
+    )
+    board.objections.append(issue)
+    decision_policy.review_hard_claims(board, option, None)
+    assert issue.blocking_level == "P1" and issue.hard_block_quote is None
+    assert issue.status == "awaiting_evidence"
 
 
 def start(service, *, idea=IDEA, frame=None, **settings):

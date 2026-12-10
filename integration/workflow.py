@@ -521,6 +521,7 @@ class Workshop:
                 negotiation.apply_revision(board, option, update.option, update.reason, [decision.id])
                 revisions.invalidate_proposal(board)
                 board.deliberation.negotiation_round = board.deliberation.stalled_rounds = 0
+                board.deliberation.reserve_review_count = 0
                 board.deliberation.candidate_deliberation.pop(option.id, None)
                 return self.commit(
                     state, "reopen_discussion", board, feedback_route="critique",
@@ -1475,7 +1476,10 @@ class Workshop:
                 )
             if stop:
                 board.outcome = "partial"
-                board.stop_reason = "没有可继续评估的候选，仍有硬性缺陷或核心目标缺失。"
+                board.stop_reason = (
+                    "本次自动协商已达到轮次或停滞限制，已停止继续改写方案。"
+                    "当前候选仍有阻断事项，请查看异议记录，补充证据或调整范围后再继续。"
+                )
                 ledger.convergence = result(
                     "BUDGET_EXHAUSTED" if budget_stop else "STAGNATED",
                     board.stop_reason, pending=unfinished_ids(board),
@@ -1521,6 +1525,8 @@ class Workshop:
 
     @staticmethod
     def reserve_candidates(board: Blackboard) -> list[Option]:
+        if board.deliberation.reserve_review_count >= 1:
+            return []
         return [
             item for item in pending_options(board, only={option.id for option in board.options})
             if item.id not in board.shortlist and exploration.complete_candidate(item)
@@ -1533,7 +1539,7 @@ class Workshop:
             bool(assumption_pending(board, item)), bool(constraint_pending(board, item)), item.id,
         ))
         board.shortlist.append(option.id)
-        board.deliberation.negotiation_round = 0
+        board.deliberation.reserve_review_count += 1
         board.outcome = board.stop_reason = None
         return self.commit(
             state, "review_reserve", board, halt=False, revise=False, review_targets=[option.id],

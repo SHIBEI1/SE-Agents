@@ -21,6 +21,18 @@ def design_text(option: Option) -> list[str]:
             *option.implementation_path, option.validation_plan or ""]
 
 
+def review_scope(board: Blackboard) -> dict:
+    problem = board.deliberation.problem if board.deliberation else None
+    return {
+        "user_idea": board.idea,
+        "problem": {
+            key: [item.model_dump(include={"id", "text", "origin"})
+                  for item in getattr(problem, key)]
+            for key in ("goals", "non_goals", "hard_constraints", "success_criteria")
+        } if problem else {},
+    }
+
+
 def evidence_for(board: Blackboard, option: Option, issue: Objection) -> set[str]:
     refs = {issue.evidence_id} | set(issue.basis_ids)
     refs.update(ref for item in option.assumptions if item.id == issue.assumption_id
@@ -216,9 +228,33 @@ class HardReview(Record):
 def review_hard_claims(board: Blackboard, option: Option, model) -> None:
     issues = [item for item in board.objections if item.option_id == option.id
               and item.option_version == option.version and item.hard_block_quote
-              and item.status not in SUCCESSFULLY_CLOSED and item.blocking_level != "P0"]
+              and item.status not in SUCCESSFULLY_CLOSED
+              and (item.blocking_level != "P0" or item.kind == "factual")]
     groups = {role: [] for role in ROLES}
+    signatures = {}
     for issue in issues:
+        evidence = evidence_for(board, option, issue)
+        if issue.kind == "factual" and not evidence:
+            issue.hard_block_quote = None
+            issue.blocking_level = "P1"
+            issue.decision_owner = "agent"
+            continue
+        signature = digest({
+            "candidate": option.model_dump(include={
+                "id", "version", "title", "approach", "features", "limitations", "implementation_path",
+                "assumptions", "validation_plan",
+            }),
+            "issue": issue.model_dump(include={
+                "reason", "action", "basis_ids", "hard_block_quote", "kind", "assumption_id",
+            }),
+            "evidence": [e.model_dump() for e in board.evidence if e.id in evidence],
+            "constraints": constraints(board),
+            "goals": [item.model_dump() for item in core_goals(board)],
+            "scope": review_scope(board),
+        })
+        if board.deliberation.hard_claim_reviews.get(issue.id) == signature:
+            continue
+        signatures[issue.id] = signature
         reporters = {issue.author, *issue.contributors}
         reviewer = next((role for role in ("devil", "tech", "user", "pm") if role not in reporters), None)
         if reviewer:
@@ -239,6 +275,7 @@ def review_hard_claims(board: Blackboard, option: Option, model) -> None:
             answer = model.run(
                 "hard_block_review", reviewer,
                 {"option": option.model_dump(), "constraints": constraints(board),
+                 "scope": review_scope(board),
                  "goals": [item.model_dump() for item in goals],
                  "issues": [item.model_dump(exclude={"transitions"}) for item in group],
                  "evidence": [e.model_dump() for e in board.evidence if e.id in relevant]},
@@ -275,3 +312,4 @@ def review_hard_claims(board: Blackboard, option: Option, model) -> None:
                     relation="resolves" if finding.verdict == "refuted" else "attacks",
                     targets=[issue.id, option_ref(option)], content=finding.verdict, rationale=finding.rationale,
                 )
+                board.deliberation.hard_claim_reviews[issue.id] = signatures[issue.id]

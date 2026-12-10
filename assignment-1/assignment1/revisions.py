@@ -96,6 +96,8 @@ def archive_problem(board: Blackboard, impact: FeedbackImpact) -> None:
     ledger.divergence_quality = None
     ledger.last_supplement_ids.clear()
     ledger.negotiation_round = ledger.stalled_rounds = ledger.score_round = 0
+    ledger.reserve_review_count = 0
+    ledger.hard_claim_reviews.clear()
     ledger.round_progress = ""
     ledger.pending_revisions.clear()
     ledger.pending_revision_requests.clear()

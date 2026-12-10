@@ -186,6 +186,7 @@ def context(board: Blackboard, option: Option, issues: list[Objection], *, indep
     return {
         "goal": board.frame.goal,
         "constraints": board.frame.constraints,
+        "scope": decision_policy.review_scope(board),
         "option": candidate,
         "issues": [{**item.model_dump(exclude={"transitions"}),
                     "decision_id": rulings[item.id].id if item.id in rulings else None} for item in issues],
