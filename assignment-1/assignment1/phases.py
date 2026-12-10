@@ -248,14 +248,23 @@ def prepare_revisions(board: Blackboard, model: ModelRunner) -> None:
             if reply.option:
                 if core(reply.option) == core(option):
                     raise ValueError("已请求的设计修订需要改变实际机制或功能。")
-                exploration.validate_option(board, reply.option)
+                grounded = exploration.grounded_option(board, reply.option)
+                if reply.option.addressed_problem_ids and not grounded.addressed_problem_ids:
+                    exploration.validate_option(board, reply.option)
+                exploration.validate_option(board, grounded)
 
-        answer = model.run(
-            "revise_option_design", negotiation.author(board, option),
-            payload, negotiation.RevisionDesign, check,
-        )
+        try:
+            answer = model.run(
+                "revise_option_design", negotiation.author(board, option),
+                payload, negotiation.RevisionDesign, check,
+            )
+        except ModelInvalidOutput as exc:
+            model.store.activity(
+                model.run_id, f"{option.id} 的修订未通过校验，保留原方案和异议，交由复核判断。{exc}",
+            )
+            continue
         if answer.option:
-            ledger.pending_revisions[option.id] = answer.option
+            ledger.pending_revisions[option.id] = exploration.grounded_option(board, answer.option)
 
 
 def review(board: Blackboard, model: ModelRunner, *, only: set[str] | None = None) -> None:

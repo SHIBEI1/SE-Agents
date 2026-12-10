@@ -339,8 +339,14 @@ def validate_option(board: Blackboard, option: OptionSeed) -> None:
     if any(choice not in dims.get(dim, ()) for dim, choice in option.exploration_choices.items()):
         raise ValueError("候选方案选择了不存在或不属于该维度的探索选项。")
     refs = set(option.addressed_problem_ids)
-    if not refs <= problem_items(board).keys() or len(refs) != len(option.addressed_problem_ids):
-        raise ValueError("候选方案需要引用存在且不重复的问题编号。")
+    known = problem_items(board)
+    if not refs <= known.keys() or len(refs) != len(option.addressed_problem_ids):
+        invalid = sorted(refs - known.keys())
+        raise ValueError(
+            f"候选方案的问题编号无效或重复。无效编号：{'、'.join(invalid) or '无'}。"
+            f"addressed_problem_ids 只能从 {'、'.join(known)} 中选择，每个编号只写一次。"
+            "异议 OBJ、决策 DEC 和约束 HC 编号不属于问题覆盖编号。"
+        )
 
 
 def grounded_option(board: Blackboard, option: OptionSeed) -> OptionSeed:

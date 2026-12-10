@@ -1,15 +1,24 @@
 import json
 
 import pytest
-from assignment1 import exploration, negotiation, scope_contract, semantic, strategies, traceability
+from assignment1 import (
+    exploration,
+    negotiation,
+    phases,
+    scope_contract,
+    semantic,
+    strategies,
+    traceability,
+)
 from assignment1.benchmark import CASES, inspect_specification, measured_quality, run_trial
 from assignment1.convergence import result as convergence_result
 from streamlit.testing.v1 import AppTest
 
 from integration.benchmark_fixtures import spec_reply
 from integration.mock import mock_reply
+from integration.models import ModelRunner
 from integration.planning import DesignSpecification
-from integration.schemas import Assumption, ProblemObservation, RunConfig, StageBudget
+from integration.schemas import Assumption, Objection, ProblemObservation, RunConfig, StageBudget
 from integration.service import Service
 from integration.workflow import Workshop
 
@@ -303,7 +312,7 @@ def test_scope_gate_preserves_no_external_dependency_constraints(tmp_path):
         scope_contract.validate_content(board, doc)
 
 
-@pytest.mark.parametrize("invalid_embedded_revision", [None, "reference", "schema"])
+@pytest.mark.parametrize("invalid_embedded_revision", [None, "reference", "schema", "separate_reference"])
 def test_requested_revision_can_be_completed_as_a_separate_model_step(
     tmp_path, monkeypatch, invalid_embedded_revision,
 ):
@@ -320,6 +329,9 @@ def test_requested_revision_can_be_completed_as_a_separate_model_step(
             )
             called.append((role, payload["option"]["id"]))
             revised = mock_reply("revise_feedback_option", role, payload)
+            if invalid_embedded_revision == "separate_reference":
+                refs = revised["option"]["addressed_problem_ids"]
+                revised["option"]["addressed_problem_ids"] = [*refs, *refs, "OBJ-015", "HC-01"]
             return {"option": revised["option"], "rationale": revised["reason"]}
         result = mock_reply(phase, role, payload)
         if phase == "critique" and role == "devil":
@@ -364,8 +376,42 @@ def test_requested_revision_can_be_completed_as_a_separate_model_step(
     change = next(row for row in board.objections if row.kind == "technical")
     assert change.status == "resolved" and change.transitions[-1].actor == "devil"
     assert "UNREGISTERED-PROBLEM" not in board.options[0].addressed_problem_ids
+    assert set(board.options[0].addressed_problem_ids) <= exploration.problem_items(board).keys()
+    assert len(board.options[0].addressed_problem_ids) == len(set(board.options[0].addressed_problem_ids))
     assert any(decision.objection_ids == [change.id] and decision.option_version == 2
                for decision in board.deliberation.design_decisions)
+
+
+def test_invalid_optional_revision_preserves_original_and_unresolved_issue(tmp_path, monkeypatch):
+    service = Service(tmp_path)
+    run, _ = start(service)
+    board = service.store.board(run)
+    option = board.options[0]
+    original = option.model_dump()
+    issue = Objection(
+        id="OBJ-INVALID", option_id=option.id, option_version=option.version, author="devil",
+        kind="technical", severity="major", status="awaiting_review",
+        reason="缺少状态恢复机制", action="补充恢复机制",
+    )
+    board.objections.append(issue)
+    board.deliberation.pending_revision_requests = {option.id: [issue.id]}
+
+    def provider(phase, role, payload):
+        reply = mock_reply("revise_feedback_option", role, payload)
+        reply["option"]["addressed_problem_ids"] = ["OBJ-INVALID"]
+        return {"option": reply["option"], "rationale": reply["reason"]}
+
+    monkeypatch.setattr("integration.models.mock_reply", provider)
+    service.store.begin(run)
+    model = ModelRunner(service.store, run, service.config(run))
+    phases.prepare_revisions(board, model)
+    assert board.options[0].model_dump() == original
+    assert option.id not in board.deliberation.pending_revisions
+    assert issue.status == "awaiting_review"
+    invalid_calls = [c for c in service.store.call_log(run) if c["task"].startswith("revise_option_design:")]
+    assert len(invalid_calls) == 3
+    assert all("OBJ-INVALID" in c["diagnostic"] and "PG-001" in c["diagnostic"] for c in invalid_calls)
+    assert "保留原方案和异议" in service.store.activities(run)[-1]["detail"]
 
 
 def test_clear_scope_reply_prevents_repeated_questions_without_source_conflict(tmp_path, monkeypatch):
