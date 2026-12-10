@@ -306,8 +306,17 @@ def running(run_id: str) -> None:
         st.rerun()
     board = service.store.board(run_id, run["revision"])
     if board.project_build:
-        stage = STAGES.get(run["stage"], "准备构建") if run["stage"] != "frame" else "准备构建"
-        st.caption("正在停止构建" if run["cancel"] else stage)
+        if run["cancel"]:
+            st.caption("正在停止构建")
+        elif run["stage"] == "project_file":
+            latest_file = next((
+                event for event in reversed(service.store.activities(run_id))
+                if event["kind"] in {"file", "file_repair"}
+            ), None)
+            if latest_file and latest_file["state"] == "running":
+                action = "正在修订" if latest_file["kind"] == "file_repair" else "正在生成"
+                st.caption(f"{action} {latest_file['subject']}")
+        activity_panel(run, live=True)
     else:
         activity_panel(run, live=True)
         render_engineering(service, run_id, board, schedule_task, live=True)
@@ -890,31 +899,6 @@ elif board.technical_report and board.engineering is None:
             schedule(service.create_planning(run_id, run["revision"]))
         except (ValueError, Busy) as exc:
             st.error(str(exc))
-    if board.engineering is None and run["status"] in {"completed", "partial"}:
-        with st.expander("确认方案并构建项目"):
-            if run["status"] == "partial":
-                st.warning("这版报告标为待复核草案。请先查看其中的待处理事项。")
-            with st.form(f"build-{run_id}"):
-                st.caption("工作台将在指定目录生成源码、测试和启动说明。目录不存在时会自动创建。")
-                directory = st.text_input("项目目录", placeholder="~/Downloads/我的软件项目")
-                verify = st.checkbox(
-                    "运行本机验收",
-                    help="Python 项目复用工作台的 Python。会在临时目录执行生成的代码。"
-                    "只在信任生成内容时启用，本机运行仍可能访问网络和本机文件。",
-                )
-                approved = st.checkbox("我已审阅并确认这版技术方案")
-                if st.form_submit_button("开始构建项目", type="primary"):
-                    if not approved:
-                        st.error("请先确认这版技术方案。")
-                    else:
-                        try:
-                            build_id = service.create_build(
-                                run_id, run["revision"], directory, verify_locally=verify
-                            )
-                        except (ValueError, OSError) as exc:
-                            st.error(zh(str(exc)))
-                        else:
-                            schedule(build_id)
 elif board.proposal:
     with thread, st.chat_message("开发助手", avatar=":material/terminal:"):
         st.subheader("论证方案")
@@ -933,6 +917,32 @@ elif board.proposal:
                     st.write(
                         f"{ROLE_NAMES[role]} · {SIGNOFF[signoff.verdict]} · {zh(signoff.reason)}"
                     )
+
+if service.can_build(run, board):
+    with st.expander("确认方案并构建项目"):
+        if run["status"] == "partial":
+            st.warning("这版报告标为待复核草案。请先查看其中的待处理事项。")
+        with st.form(f"build-{run_id}"):
+            st.caption("工作台将在指定目录生成源码、测试和启动说明。目录不存在时会自动创建。")
+            directory = st.text_input("项目目录", placeholder="~/Downloads/我的软件项目")
+            verify = st.checkbox(
+                "运行本机验收",
+                help="Python 项目复用工作台的 Python。会在临时目录执行生成的代码。"
+                "只在信任生成内容时启用，本机运行仍可能访问网络和本机文件。",
+            )
+            approved = st.checkbox("我已审阅并确认这版技术方案")
+            if st.form_submit_button("开始构建项目", type="primary"):
+                if not approved:
+                    st.error("请先确认这版技术方案。")
+                else:
+                    try:
+                        build_id = service.create_build(
+                            run_id, run["revision"], directory, verify_locally=verify
+                        )
+                    except (ValueError, OSError) as exc:
+                        st.error(zh(str(exc)))
+                    else:
+                        schedule(build_id)
 
 if not board.project_build and (
     board.technical_report or board.proposal or board.options or board.outcome

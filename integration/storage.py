@@ -318,8 +318,11 @@ class Store:
     def activity(
         self, run_id: str, detail: str, elapsed: float | None = None, *,
         kind: str | None = None, state: str | None = None, subject: str | None = None,
+        checkpoint: tuple[str, str] | None = None,
     ) -> None:
         with self.connect(write=True) as db:
+            if checkpoint:
+                db.execute("INSERT INTO task_results VALUES(?, ?, ?)", (run_id, *checkpoint))
             db.execute(
                 """INSERT INTO activities(run_id, created, detail, elapsed, stage, kind, state, subject)
                    SELECT id, ?, ?, ?, stage, ?, ?, ? FROM runs WHERE id=?""",

@@ -9,7 +9,7 @@ from pathlib import Path
 import streamlit as st
 
 from integration.presentation import CALL_STATUS, STAGES
-from integration.schemas import ROLE_NAMES
+from integration.schemas import ROLE_NAMES, RunConfig
 
 REPORT_STEPS = (
     "design_probe", "design_clarify", "report_scope", "report_architecture",
@@ -313,6 +313,8 @@ def workflow_graph(store, run, board, config):
         except ValueError:
             report_run = None
 
+    if build and report_run:
+        config = RunConfig.model_validate_json(report_run["config"])
     report = [node(
         "提交软件想法" if config.workflow_mode != "planning" else "导入设计规格",
         "completed", detail=board.idea, timestamp=report_run["created"] if report_run else None,
@@ -348,7 +350,7 @@ def workflow_graph(store, run, board, config):
             add_stop(report, board, "结束讨论并保留结果")
     report = expand_divergence(store, report_run, report)
 
-    if build or (board.technical_report and config.workflow_mode == "legacy"):
+    if build or board.technical_report:
         build_run = run if build else store.latest_project_build(run["id"], run["revision"])
     else:
         build_run = None

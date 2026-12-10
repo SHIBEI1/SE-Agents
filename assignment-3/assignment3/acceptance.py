@@ -239,7 +239,7 @@ def verify_project(
                 ]
             )
             entry_command = plan.startup_args()
-            entry_prefix = [sys.executable, "-X", "utf8"] if python else args
+            entry_prefix = [sys.executable, "-X", "utf8", "-S", "-u"] if python else args
             tick = time.monotonic()
             model.store.activity(
                 model.run_id, "运行项目自动化测试", kind="check",
@@ -264,6 +264,9 @@ def verify_project(
                 if proc.returncode or (
                     not python and not re.search(r"^# pass [1-9][0-9]*$", result, re.M)
                 ):
+                    missing = re.findall(r"ModuleNotFoundError: No module named ['\"]([^'\"]+)['\"]", result)
+                    if missing:
+                        raise ValueError(f"自动化测试无法导入模块：{'、'.join(sorted(set(missing)))}。")
                     raise ValueError("项目测试未通过，或实际通过的测试数为零。")
             model.store.activity(
                 model.run_id, "项目自动化测试通过", time.monotonic() - tick,
@@ -289,7 +292,8 @@ def verify_project(
         status = "passed"
         summary = f"{'Python' if python else 'Node.js'} 项目测试和 {len(plan.checks)} 项 HTTP 验收均通过。"
     except (KeyError, OSError, ValueError) as exc:
-        logs.append(str(exc))
+        summary = str(exc) or summary
+        logs.append(summary)
         model.store.activity(
             model.run_id, str(exc), time.monotonic() - started, kind="check", state="failed",
         )

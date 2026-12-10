@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ast
 import ctypes
 import errno
 import hashlib
@@ -11,7 +12,7 @@ import sys
 import tempfile
 import time
 import tomllib
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Sequence, Set
 from contextlib import ExitStack, suppress
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
@@ -23,7 +24,7 @@ from assignment3.acceptance import (
     validate_runtime_plan,
     verify_project,
 )
-from integration.models import ModelError, ModelOutputTruncated, ModelRunner
+from integration.models import BuildModelTimeout, ModelError, ModelOutputTruncated, ModelRunner
 from integration.schemas import (
     DesignQuestion,
     ProjectAcceptance,
@@ -32,6 +33,7 @@ from integration.schemas import (
     Record,
     Text,
     canonical,
+    digest,
 )
 from integration.storage import BudgetLimit
 from integration.windows_io import is_reparse_point, publish_windows_directory
@@ -179,6 +181,20 @@ def validate_source(path: str, source: SourceFile) -> None:
         raise ValueError(f"{path} 语法错误：{exc}") from exc
 
 
+def validate_python_imports(path: str, content: str, local_modules: Set[str]) -> None:
+    imported = set()
+    for statement in ast.walk(ast.parse(content, filename=path)):
+        if isinstance(statement, ast.Import):
+            imported.update(alias.name.split(".")[0] for alias in statement.names)
+        elif isinstance(statement, ast.ImportFrom) and statement.level == 0 and statement.module:
+            imported.add(statement.module.split(".")[0])
+    if unavailable := imported - sys.stdlib_module_names - local_modules:
+        raise ValueError(
+            f"{path} 导入了本机验收无法加载的模块：{'、'.join(sorted(unavailable))}。"
+            "请使用 Python 标准库或文件计划内的模块；测试请使用 unittest。"
+        )
+
+
 def generate_files(
     model: ModelRunner,
     idea: str,
@@ -189,47 +205,41 @@ def generate_files(
     decide: Callable[[DesignQuestion], str] | None = None,
 ) -> tuple[dict[str, str], list[str], str, ProjectAcceptance]:
     def stage(phase: str) -> None:
+        model.store.check_cancel(model.run_id)
         model.store.set_stage(model.run_id, phase)
 
     choices = list(decisions)
-    stage("project_plan")
-    plan = model.run(
-        "project_plan",
-        "tech",
-        {
-            "原始想法": idea,
-            "已确认报告": report,
-            "用户确认的构建取舍": choices,
-            "已启用本机验收": verify_locally,
-        },
-        Plan,
-        validate_plan,
-    )
-    model.store.activity(
-        model.run_id,
-        f"已确定 {len(plan.files)} 个交付文件",
-        kind="plan", state="completed",
-    )
-    if plan.acceptance:
-        surface = "网页" if plan.acceptance.surface == "web" else "API"
+    plan_input = {
+        "原始想法": idea, "已确认报告": report,
+        "用户确认的构建取舍": list(choices), "已启用本机验收": verify_locally,
+    }
+    prefix = f"build_progress:{digest(plan_input)}:"
+    plan_key = prefix + "plan"
+    if saved := model.store.cached(model.run_id, plan_key):
+        plan = Plan.model_validate_json(saved)
+        validate_plan(plan)
+    else:
+        stage("project_plan")
+        plan = model.run("project_plan", "tech", plan_input, Plan, validate_plan)
         model.store.activity(
-            model.run_id, f"已规划{surface}入口和 {len(plan.acceptance.checks)} 项 HTTP 验收"
+            model.run_id, f"已确定 {len(plan.files)} 个交付文件",
+            kind="plan", state="completed", checkpoint=(plan_key, plan.model_dump_json()),
         )
+        for entry in plan.files:
+            model.store.activity(
+                model.run_id, entry.purpose, kind="file_plan", state="queued", subject=entry.path,
+            )
     entries = {entry.path: entry for entry in plan.files}
+    stdlib_only = verify_locally and plan.acceptance is not None and plan.acceptance.runtime == "python"
+    local_modules = {
+        PurePosixPath(path).parts[0].removesuffix(".py")
+        for path in entries if path.endswith(".py")
+    }
     file_map: dict[str, str] = {}
-    for entry in plan.files:
-        model.store.activity(
-            model.run_id, entry.purpose, kind="file_plan", state="queued", subject=entry.path,
-        )
 
     def generate(entry: PlannedFile, problems: list[str]) -> None:
-        stage("project_file")
-        started = time.monotonic()
         action = "修复" if problems else "生成"
         kind = "file_repair" if problems else "file"
-        model.store.activity(
-            model.run_id, f"{action} {entry.path}", kind=kind, state="running", subject=entry.path,
-        )
         dependency_code = {path: file_map[path] for path in entry.dependencies}
         existing = file_map.get(entry.path)
         payload = {
@@ -245,9 +255,25 @@ def generate_files(
             "原文件": existing,
             "修复意见": problems,
         }
+        key = prefix + f"file:{digest(payload)}"
+        if saved := model.store.cached(model.run_id, key):
+            file_map[entry.path] = json.loads(saved)
+            return
+        stage("project_file")
+        started = time.monotonic()
+        model.store.activity(
+            model.run_id, f"{action} {entry.path}", kind=kind, state="running", subject=entry.path,
+        )
+        other_size = sum(
+            len(body.encode("utf-8")) for path, body in file_map.items() if path != entry.path
+        )
 
         def check(output: SourceFile) -> None:
             validate_source(entry.path, output)
+            if stdlib_only and entry.path.endswith(".py"):
+                validate_python_imports(entry.path, output.content, local_modules)
+            if other_size + len(output.content.encode("utf-8")) > PROJECT_LIMIT:
+                raise ValueError("项目源码超过大小上限。请精简当前文件，同时保持完整功能。")
             if entry.path == "README.md" and plan.acceptance:
                 if output.content.splitlines().count(STARTUP_MARKER) != 1:
                     raise ValueError(f"README 启动处必须有一行 {STARTUP_MARKER}。")
@@ -262,14 +288,17 @@ def generate_files(
                     "返回完整 JSON 和完整文件。"
                 )
                 result = model.run("project_file", "tech", payload, SourceFile, check)
-        except (ModelError, BudgetLimit) as exc:
+            # Older cache entries may have passed the syntax-only validator.
+            check(result)
+        except (ModelError, BudgetLimit, ValueError) as exc:
             model.store.activity(
                 model.run_id, str(exc), time.monotonic() - started,
                 kind=kind, state="failed", subject=entry.path,
             )
             if isinstance(exc, BudgetLimit):
                 raise
-            raise ModelError(f"{action} {entry.path} 失败。{exc}") from exc
+            error_type = BuildModelTimeout if isinstance(exc, BuildModelTimeout) else ModelError
+            raise error_type(f"{action} {entry.path} 失败。{exc}") from exc
         content = result.content
         if entry.path == "README.md" and plan.acceptance:
             command = plan.acceptance.startup_command()
@@ -284,47 +313,50 @@ def generate_files(
                 content,
                 count=1,
             )
-        other_size = sum(
-            len(body.encode("utf-8")) for path, body in file_map.items() if path != entry.path
-        )
         if other_size + len(content.encode("utf-8")) > PROJECT_LIMIT:
             raise ValueError("项目超过本轮构建的源码大小上限。")
         file_map[entry.path] = content
         model.store.activity(
             model.run_id, f"已{action} {entry.path}", time.monotonic() - started,
             kind=kind, state="completed", subject=entry.path,
+            checkpoint=(key, json.dumps(content, ensure_ascii=False)),
         )
 
     def validate_review(result: Review) -> None:
-        if any(item.path not in file_map for item in result.findings):
-            raise ValueError("审查意见必须引用项目中的文件。")
+        invalid = {item.path for item in result.findings if item.path not in file_map}
         if isinstance(result, InitialReview) and result.choice:
-            if any(path not in file_map for path in result.choice.paths):
-                raise ValueError("交互取舍必须引用项目中受影响的文件。")
+            invalid.update(set(result.choice.paths) - file_map.keys())
+        if invalid:
+            raise ValueError(
+                f"路径 {'、'.join(sorted(invalid))} 不在项目中。"
+                f"请从文件清单选择完整相对路径：{'、'.join(file_map)}。"
+            )
 
     def review(round_number: int) -> Review:
-        stage("project_review")
         can_ask = round_number == 1 and decide is not None
+        schema = InitialReview if can_ask else Review
+        payload = {
+            "用户想法": idea,
+            "已确认报告": report,
+            "用户确认的构建取舍": list(choices),
+            "允许提出用户取舍": can_ask,
+            "共享契约": plan.contracts,
+            "源码": file_map,
+            "审查轮次": round_number,
+        }
+        key = prefix + f"review:{digest(payload)}"
+        if saved := model.store.cached(model.run_id, key):
+            return schema.model_validate_json(saved)
+        stage("project_review")
         started = time.monotonic()
         result = model.run(
-            "project_review",
-            "devil",
-            {
-                "用户想法": idea,
-                "已确认报告": report,
-                "用户确认的构建取舍": choices,
-                "允许提出用户取舍": can_ask,
-                "共享契约": plan.contracts,
-                "源码": file_map,
-                "审查轮次": round_number,
-            },
-            InitialReview if can_ask else Review,
-            validate_review,
+            "project_review", "devil", payload, schema, validate_review,
         )
         model.store.activity(
             model.run_id, f"源码审查发现 {len(result.findings)} 项问题", time.monotonic() - started,
             kind="review", state="needs_review" if result.findings else "passed",
             subject=f"第 {round_number} 轮",
+            checkpoint=(key, result.model_dump_json()),
         )
         return result
 
@@ -347,50 +379,64 @@ def generate_files(
                 f"{path}（待复查）：{issue}"
                 for path, issues in by_path.items() for issue in issues
             ]
+            before = file_map.copy()
             for entry in plan.files:
                 if entry.path in by_path:
                     generate(entry, by_path[entry.path])
-            notes = [f"{item.path}：{item.issue}" for item in review(2).findings]
-    except (ModelError, BudgetLimit, ValueError) as exc:
+            if file_map != before:
+                notes = [f"{item.path}：{item.issue}" for item in review(2).findings]
+    except BuildModelTimeout:
+        raise
+    except (ModelError, ValueError) as exc:
         notes.insert(0, f"审查或修复未完成。{exc}")
         model.store.activity(model.run_id, notes[0], kind="review", state="failed")
 
     def verify(label: str) -> ProjectAcceptance:
+        key = prefix + f"verify:{digest([label, file_map])}"
+        if saved := model.store.cached(model.run_id, key):
+            return ProjectAcceptance.model_validate_json(saved)
         stage("project_verify")
         outcome = verify_project(model, file_map, plan.acceptance, verify_locally)
         model.store.activity(
             model.run_id, outcome.summary, outcome.elapsed, kind="acceptance",
             state=outcome.status, subject=label,
+            checkpoint=(key, outcome.model_dump_json()),
         )
         return outcome
 
     acceptance = verify("首次验收")
     if acceptance.status == "failed":
         try:
-            stage("project_runtime_repair")
-            repair = model.run(
-                "project_runtime_repair",
-                "tech",
-                {
-                    "共享契约": plan.contracts,
-                    "用户确认的构建取舍": choices,
-                    "验收约定": plan.acceptance.model_dump(),
-                    "源码": file_map,
-                    "验收日志": acceptance.output,
-                },
-                Review,
-                validate_review,
-            )
+            repair_input = {
+                "共享契约": plan.contracts,
+                "用户确认的构建取舍": list(choices),
+                "验收约定": plan.acceptance.model_dump(),
+                "文件清单": list(file_map),
+                "源码": file_map,
+                "验收日志": acceptance.output,
+            }
+            key = prefix + f"runtime_repair:{digest(repair_input)}"
+            if saved := model.store.cached(model.run_id, key):
+                repair = Review.model_validate_json(saved)
+            else:
+                stage("project_runtime_repair")
+                repair = model.run("project_runtime_repair", "tech", repair_input, Review, validate_review)
+                model.store.cache(model.run_id, key, repair.model_dump_json())
             by_path = {}
             for issue in repair.findings:
                 by_path.setdefault(issue.path, []).append(issue.issue)
+            before = file_map.copy()
             for entry in plan.files:
                 if entry.path in by_path:
                     generate(entry, by_path[entry.path])
-            if by_path:
+            if file_map != before:
                 acceptance = verify("修复后复验")
                 notes = [f"{item.path}：{item.issue}" for item in review(3).findings]
-        except (ModelError, BudgetLimit, ValueError) as exc:
+            else:
+                notes.append("本轮运行修复未改变源码，保留首次验收结果。")
+        except BuildModelTimeout:
+            raise
+        except (ModelError, ValueError) as exc:
             notes.append(f"运行验收后的修复或复查未完成。{exc}")
             model.store.activity(model.run_id, notes[-1], kind="review", state="failed")
     contract = json.dumps(

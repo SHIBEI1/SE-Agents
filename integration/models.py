@@ -6,7 +6,7 @@ from collections.abc import Callable
 from typing import TypeVar
 from urllib.parse import urlsplit
 
-from openai import APIConnectionError, APIStatusError, OpenAI
+from openai import APIConnectionError, APIStatusError, APITimeoutError, OpenAI
 from pydantic import BaseModel, ValidationError
 
 from integration import prompts
@@ -19,6 +19,10 @@ T = TypeVar("T", bound=BaseModel)
 
 
 class ModelError(RuntimeError):
+    pass
+
+
+class BuildModelTimeout(ModelError):
     pass
 
 
@@ -137,7 +141,8 @@ class ModelRunner:
         task = task_prefix + prompt_hash[:12]
         report_stage = phase.startswith("report_")
         repairable_stage = report_stage or file_stage or phase in {
-            "project_plan", "project_probe", "requirements_spec", "engineering_design",
+            "project_plan", "project_probe", "project_review", "project_runtime_repair",
+            "requirements_spec", "engineering_design",
             "task_decompose", "plan_review", "task_execute", "task_review", "internal_resolution",
             "critique", "critique_assumption", "score", "synthesize", "feasibility_gate",
             "respond", "review_revision", "requirement_trace",
@@ -249,12 +254,18 @@ class ModelRunner:
             except (APIConnectionError, APIStatusError) as exc:
                 status = getattr(exc, "status_code", None)
                 rejected = status is not None and 400 <= status < 500 and status not in {408, 499}
-                label = f"状态码 {status}" if status else "连接错误"
+                label = f"状态码 {status}" if status else (
+                    "请求超时" if isinstance(exc, APITimeoutError) else "连接错误"
+                )
                 self.store.end_call(
                     call_id, "rejected" if rejected else "unknown",
                     {"total_tokens": 0} if rejected else usage,
                     time.monotonic() - started, diagnostic=label,
                 )
+                # A long construction request already spent its full network timeout.
+                # Let the user resume from the saved file instead of silently waiting again.
+                if phase.startswith("project_") and (isinstance(exc, APITimeoutError) or status == 408):
+                    raise BuildModelTimeout(f"{task_label}调用模型超时，已保存此前的构建进度。") from None
                 if attempt < 2 and (status is None or status in {408, 429} or status >= 500):
                     time.sleep(0.5 * (attempt + 1))
                     continue

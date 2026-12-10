@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import errno
+import json
 import logging
 import sqlite3
 import sys
@@ -121,6 +122,20 @@ class Service:
             config, name,
         )
 
+    @staticmethod
+    def can_build(run: dict, board: Blackboard) -> bool:
+        if not board.technical_report or board.project_build:
+            return False
+        engineering = board.engineering
+        if engineering is None:
+            return run["status"] in {"completed", "partial"}
+        return (
+            run["status"] == "completed" and engineering.design is not None
+            and engineering.design_approval == fingerprint(engineering.design)
+            and engineering.plan is not None
+            and engineering.plan_approval == fingerprint(engineering.plan)
+        )
+
     def create_build(
         self, source_id: str, revision: int, directory: str, *, verify_locally: bool = False
     ) -> str:
@@ -128,12 +143,8 @@ class Service:
         if source["revision"] != revision:
             raise ValueError("报告版本已更新，请刷新后重新确认。")
         board = self.store.board(source_id, revision)
-        if (
-            source["status"] not in {"completed", "partial"}
-            or not board.technical_report
-            or board.project_build
-        ):
-            raise ValueError("请先生成并审阅技术报告。")
+        if not self.can_build(source, board):
+            raise ValueError("请先生成并审阅技术报告，完整流程还需确认设计规格和任务计划。")
         directory = str(project_destination(directory))
         config = configured_model().model_copy(
             update={
@@ -154,6 +165,7 @@ class Service:
         )
         board.outcome = None
         board.stop_reason = None
+        board.budget_pause = None
         return self.store.create(board, config, f"{source['name'][:50]}－项目构建")
 
     def create_planning(self, source_id: str, revision: int) -> str:
@@ -438,11 +450,16 @@ class Service:
                             )
                             snapshot = graph.get_state(graph_config)
                     request = self.pending(snapshot)
+                    saved_build_answer = None
                     if request:
                         self.store.add_chat_message(
                             run_id, request["id"], "question", question_text(request)
                         )
-                        if answer is None and chat is None:
+                        answer_key = f"build_answer:{request['id']}"
+                        if request["kind"] == "project_review_clarify":
+                            # A failed LangGraph node can still expose its original interrupt.
+                            saved_build_answer = self.store.cached(run_id, answer_key)
+                        if answer is None and chat is None and saved_build_answer is None:
                             if pause:
                                 # A budget stop during chat parsing leaves the human interrupt in place.
                                 self.store.publish(run_id, row["revision"], "budget", self.store.board(
@@ -487,19 +504,25 @@ class Service:
                                     )
                                     self.store.finish(run_id, "waiting_input")
                                     return self.store.run(run_id)
-                            else:
+                            elif answer is not None:
                                 self.store.add_chat_message(
                                     run_id, request["id"], "user", structured_reply(answer)
                                 )
-                            event = Command(
-                                resume={
+                            if answer is None:
+                                resumed_answer = json.loads(saved_build_answer)
+                            else:
+                                resumed_answer = {
                                     "request_id": answer["request_id"],
                                     "value": answer["value"],
                                     "reason": answer["reason"].strip(),
                                     "actor": "demo" if demo else "human",
                                     "answered_at": time.time(),
                                 }
-                            )
+                                if request["kind"] == "project_review_clarify":
+                                    self.store.cache(
+                                        run_id, answer_key, json.dumps(resumed_answer, ensure_ascii=False),
+                                    )
+                            event = Command(resume=resumed_answer)
                         graph.invoke(event, graph_config, durability="sync")
                         board = self.store.board(run_id)
                         pending = self.pending(graph.get_state(graph_config))

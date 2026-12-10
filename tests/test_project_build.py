@@ -4,16 +4,36 @@ import subprocess
 import sys
 from types import SimpleNamespace
 
+import httpx
 import pytest
 from assignment3.acceptance import RuntimeAcceptance, validate_runtime_plan, verify_project
 from assignment3.build_ui import summarize_build
 from assignment3.project import Plan, recover_project, validate_plan, write_project
+from openai import APITimeoutError
 
 from integration import models
 from integration.models import ModelRunner
 from integration.reporting import export_markdown
 from integration.schemas import Blackboard, ProjectBuild, RunConfig, TechnicalReport
 from integration.service import Service
+
+
+def test_build_request_timeout_pauses_without_silent_retries(tmp_path, monkeypatch):
+    service = Service(tmp_path)
+    config = RunConfig()
+    run = service.create("测试模型超时", config)
+    service.store.begin(run)
+    runner = ModelRunner(service.store, run, config)
+
+    def timed_out(**kwargs):
+        raise APITimeoutError(httpx.Request("POST", "https://example.invalid"))
+
+    monkeypatch.setattr(runner, "client", SimpleNamespace(
+        chat=SimpleNamespace(completions=SimpleNamespace(create=timed_out)),
+    ))
+    with pytest.raises(models.ModelError, match="调用模型超时"):
+        runner.run("project_plan", "tech", {}, Plan)
+    assert [row["diagnostic"] for row in service.store.call_log(run)] == ["请求超时"]
 
 
 @pytest.mark.parametrize(
@@ -208,6 +228,8 @@ def test_confirmed_report_builds_project(tmp_path, monkeypatch, existing_directo
                     assert payload["原文件"] == "def total(prices):\n    return prices[0]\n"
                     if existing_directory:
                         assert "最早的订单排在前面" in payload["修复意见"][1]
+                        if attempts_by_path[path] == 2:
+                            raise APITimeoutError(httpx.Request("POST", "https://example.invalid"))
                     body = "def total(prices):\n    return sum(prices)\n"
                 else:
                     body = "def total(prices):\n    return prices[0]\n"
@@ -273,6 +295,8 @@ def test_confirmed_report_builds_project(tmp_path, monkeypatch, existing_directo
         assert request["kind"] == "project_review_clarify"
         assert not (target / "app.py").exists()
         run = service.execute(run_id, chat=(request["id"], "你决定"))
+        assert run["status"] == "failed" and "请求超时" in service.store.call_log(run_id)[-1]["diagnostic"]
+        run = service.execute(run_id)
     else:
         assert run["status"] == "failed"
         assert "生成 tests/test_app.py 失败" in run["error"]
@@ -296,6 +320,11 @@ def test_confirmed_report_builds_project(tmp_path, monkeypatch, existing_directo
     assert any(event["kind"] == "delivery" for event in events)
     if existing_directory:
         assert sum(event["state"] == "waiting_input" for event in events) == 3
+        assert [event["subject"] for event in events if event["kind"] == "file"
+                and event["state"] == "completed"] == ["app.py", "tests/test_app.py", "README.md"]
+        assert len([event for event in events if event["kind"] == "plan"]) == 1
+        assert len([event for event in events if event["kind"] == "review"
+                    and event["subject"] == "第 1 轮"]) == 1
     else:
         assert any(event["kind"] == "file" and event["state"] == "failed" for event in events)
     if existing_directory:

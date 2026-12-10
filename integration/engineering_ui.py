@@ -186,6 +186,8 @@ def render_engineering(service, run_id, board, dispatch_task, *, live=False, req
     )
     approval_slot = None
     if not live and not approved and request and request["kind"] == "plan_confirm":
+        if board.stop_reason and request["payload"].get("approval_blocked"):
+            st.warning(board.stop_reason)
         edit_task_plan(service, run_id, engineering, request)
         approval_slot = st.container()
     st.dataframe(

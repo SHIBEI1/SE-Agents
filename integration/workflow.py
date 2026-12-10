@@ -49,12 +49,13 @@ from integration.planning import (
     ScheduledTask,
     TaskProgress,
     edited_plan,
+    export_plan,
     fingerprint,
     refresh_ready,
     schedule,
     validate_plan,
 )
-from integration.reporting import export_markdown
+from integration.reporting import export_design_spec, export_markdown
 from integration.schemas import (
     ROLES,
     AssumptionReview,
@@ -659,6 +660,7 @@ class Workshop:
         engineering = board.engineering
         if engineering.design_approval != fingerprint(engineering.design):
             raise ValueError("当前设计规格尚未确认。")
+        old_plan, old_review = engineering.plan, engineering.plan_review
         engineering.plan = self.model.run(
             "task_decompose", "pm",
             {"设计规格": engineering.design.model_dump(),
@@ -680,10 +682,18 @@ class Workshop:
             DevelopmentPlan, lambda plan: validate_plan(plan, engineering.design),
         )
         engineering.plan_approval = None
-        engineering.plan_review = None
+        # An unchanged revision cannot resolve its existing review findings.
+        unchanged = old_plan is not None and old_plan.tasks == engineering.plan.tasks
+        engineering.plan_review = old_review if unchanged else None
         engineering.schedule_rows = []
-        board.stop_reason = None
-        return self.commit(state, "task_decompose", board, halt=False, revise=False, plan_action="")
+        board.stop_reason = (
+            "这次修改未改变任务内容，已有评审意见已保留。请调整任务计划或补充具体修改意见。"
+            if unchanged and old_review else None
+        )
+        return self.commit(
+            state, "task_decompose", board, halt=False, revise=False,
+            plan_action="unchanged" if unchanged and old_review is not None else "",
+        )
 
     def plan_review(self, state: GraphState) -> GraphState:
         board = self.load(state, "plan_review")
@@ -694,14 +704,16 @@ class Workshop:
             if any(f.task_id is not None and f.task_id not in ids for f in review.findings):
                 raise ValueError("评审必须引用实际任务编号。")
 
-        engineering.plan_review = self.model.run(
-            "plan_review", "devil",
-            {"设计规格": engineering.design.model_dump(), "任务计划": engineering.plan.model_dump()},
-            PlanReview, check,
-        )
+        unchanged = state.get("plan_action") == "unchanged" and engineering.plan_review is not None
+        if not unchanged:
+            engineering.plan_review = self.model.run(
+                "plan_review", "devil",
+                {"设计规格": engineering.design.model_dump(), "任务计划": engineering.plan.model_dump()},
+                PlanReview, check,
+            )
         major = any(f.severity == "major" for f in engineering.plan_review.findings)
         manual = state.get("plan_action") == "review"
-        revise = major and not manual and engineering.plan_revisions < 2
+        revise = major and not (manual or unchanged) and engineering.plan_revisions < 2
         if revise:
             engineering.plan_revisions += 1
         approved = manual and not major
@@ -1014,6 +1026,10 @@ class Workshop:
                 report = export_markdown(
                     approved, self.model.config, {"name": build.source_name}, []
                 )
+                if board.engineering and board.engineering.design and board.engineering.plan:
+                    report += "\n" + export_design_spec(
+                        board.engineering.design, confirmed=True, deliberation=board.deliberation,
+                    ) + "\n" + export_plan(board.engineering)
                 files, notes, contract, acceptance = generate_files(
                     self.model, board.idea, report, verify_locally=build.verify_locally,
                     decisions=decisions, decide=decide,

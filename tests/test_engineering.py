@@ -189,13 +189,16 @@ def test_schedule_starts_waiting_tasks_when_a_slot_frees_up():
     assert row["planned_start"] == 1
 
 
-def test_full_flow_reaches_requirements_design_and_plan(tmp_path, engineering_replies):
+def test_full_flow_reaches_requirements_design_and_plan(tmp_path, engineering_replies, monkeypatch):
     service = Service(tmp_path)
     run = service.create(
         "校园工具\n目标用户：学生\n目标：便于查询\n限制：四周完成",
         RunConfig(workflow_mode="full", chat_mode=True),
     )
     service.execute(run)
+    pending = service.store.run(run)
+    with pytest.raises(ValueError, match="请先"):
+        service.create_build(run, pending["revision"], str(tmp_path / "too-early"))
     kinds = []
     for _ in range(12):
         request = service.request(run)
@@ -218,6 +221,81 @@ def test_full_flow_reaches_requirements_design_and_plan(tmp_path, engineering_re
     report = export_technical_report(board, service.store.run(run)["name"])
     assert all(title in report for title in board.technical_report.sections)
     assert any(phase == "diverge" for phase, _ in engineering_replies)
+
+    from integration import models
+    from integration import service as service_module
+
+    monkeypatch.setattr(service_module, "configured_model", lambda: RunConfig(technical_mode=True))
+    previous = models.mock_reply
+    attempts = []
+    repair_attempts = []
+    files = {
+        "app.py": (
+            "import os\nfrom http.server import BaseHTTPRequestHandler, HTTPServer\n"
+            "class Handler(BaseHTTPRequestHandler):\n"
+            "    def do_GET(self):\n"
+            "        self.send_response(200)\n"
+            "        self.end_headers()\n"
+            "        self.wfile.write(b'{\"total\": 48}')\n"
+            "if __name__ == '__main__':\n"
+            "    HTTPServer((os.environ['HOST'], int(os.environ['PORT'])), Handler).serve_forever()\n"
+        ),
+        "tests/test_app.py": (
+            "import unittest\nfrom app import Handler\nclass Smoke(unittest.TestCase):\n"
+            "    def test_handler_exists(self): self.assertTrue(callable(Handler.do_GET))\n"
+        ),
+        "README.md": "# 校园工具\n\n<!-- project-startup -->\n",
+    }
+
+    def reply(phase, role, payload):
+        if phase == "project_probe":
+            return {"questions": []}
+        if phase == "project_plan":
+            assert board.engineering.design.title in payload["已确认报告"]
+            assert "T001" in payload["已确认报告"]
+            return {
+                "contracts": "查询账单",
+                "files": [
+                    {"path": path, "purpose": path, "dependencies": ["app.py"] if path.startswith("tests/") else []}
+                    for path in files
+                ],
+                "acceptance": {
+                    "runtime": "python", "surface": "api", "entry": "app.py",
+                    "tests": ["tests/test_app.py"],
+                    "checks": [
+                        {"label": "账单", "path": "/total", "fields": {"total": 48}},
+                        {"label": "健康检查", "path": "/health"},
+                    ],
+                },
+            }
+        if phase == "project_file":
+            path = payload["当前文件"]["path"]
+            attempts.append(path)
+            if path == "app.py" and attempts.count(path) == 1:
+                return {"content": "from flask import Flask\n"}
+            if path == "app.py" and not payload["修复意见"]:
+                return {"content": files[path].replace('"total": 48', '"total": 12')}
+            return {"content": files[path]}
+        if phase == "project_runtime_repair":
+            repair_attempts.append(payload["文件清单"])
+            path = "missing/app.py" if len(repair_attempts) == 1 else "app.py"
+            return {"findings": [{"path": path, "issue": "返回正确的账单总额。"}]}
+        if phase == "project_review":
+            return {"findings": []}
+        return previous(phase, role, payload)
+
+    monkeypatch.setattr(models, "mock_reply", reply)
+    target = tmp_path / "校园工具"
+    build = service.create_build(run, service.store.run(run)["revision"], str(target), verify_locally=True)
+    completed = service.execute(build)
+    assert completed["status"] == "completed", completed["error"]
+    result = service.store.board(build).project_result
+    assert result.acceptance.status == "passed", result.acceptance.output
+    assert attempts == ["app.py", "app.py", "tests/test_app.py", "README.md", "app.py"]
+    assert repair_attempts == [list(files)] * 2
+    assert [(row["subject"], row["state"]) for row in service.store.activities(build)
+            if row["kind"] == "acceptance"] == [("首次验收", "failed"), ("修复后复验", "passed")]
+    assert (target / "app.py").read_text(encoding="utf-8") == files["app.py"]
 
 
 def test_assignment1_confirmed_requirements_cannot_be_rewritten(tmp_path, engineering_replies, monkeypatch):
@@ -421,7 +499,9 @@ def test_major_plan_findings_cannot_be_approved(tmp_path, engineering_replies, m
     service.execute(run)
     assert approve(service, run)["status"] == "waiting_input"
     board = service.store.board(run)
-    assert board.engineering.plan_revisions == 2
+    assert board.engineering.plan_revisions == 1
+    assert "未改变任务内容" in board.stop_reason
+    assert len([row for row in service.store.revisions(run) if row["stage"] == "task_decompose"]) == 2
     assert board.engineering.plan_approval is None
     request = service.request(run)
     assert request["kind"] == "plan_confirm" and request["payload"]["approval_blocked"]
