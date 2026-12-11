@@ -1455,6 +1455,10 @@ class Workshop:
         board = self.load(state, "convergence_check")
         ledger = board.deliberation
         if ledger.practical_review:
+            board.outcome = board.stop_reason = None
+            for option in pending_options(board):
+                decision_policy.review_hard_claims(board, option, self.model)
+            ledger.review_policy_version = 2
             changed = [decision_policy.defer_optional_claims(board, option) for option in pending_options(board)]
             if any(changed):
                 board.outcome = board.stop_reason = None
@@ -1472,7 +1476,7 @@ class Workshop:
         revise = work and rounds_left and not budget_stop and not state.get("hard_repair")
         stop = not revise and not ready and bool(candidates)
         if decision_policy.enabled(board):
-            if stop and not budget_stop and self.reserve_candidates(board):
+            if stop and not ledger.practical_review and not budget_stop and self.reserve_candidates(board):
                 ledger.convergence = result(
                     "CONTINUE", "已审候选有阻断事项，继续审查尚未评审的备选方案。",
                     pending=unfinished_ids(board),
@@ -2187,7 +2191,8 @@ class Workshop:
                 [verdict.reason, *verdict.pending_ids] if verdict.status == "CONDITIONAL" else []
             )
             return self.commit(state, "signoff", board, hard_repair=False, revise=False, halt=False)
-        if verified and not ledger.hard_review_attempts.get(option.id):
+        if (verified and not ledger.practical_review
+                and not ledger.hard_review_attempts.get(option.id)):
             ledger.hard_review_attempts[option.id] = 1
             ledger.candidate_deliberation.pop(option.id, None)
             for issue in verified:

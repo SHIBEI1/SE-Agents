@@ -219,6 +219,9 @@ class HardFinding(Record):
     verdict: Literal["confirmed", "refuted", "uncertain"]
     rationale: Text
     failure: Literal["current_defect", "missing_validation"] = "current_defect"
+    failure_class: Literal[
+        "core_logic", "security", "data_integrity", "environment", "scope_expansion", "implementation_detail",
+    ] = "core_logic"
 
 
 class HardReview(Record):
@@ -227,6 +230,8 @@ class HardReview(Record):
 
 def noncritical_fact_ids(board: Blackboard, option: Option) -> set[str]:
     assumptions = {item.id for item in option.assumptions if not item.critical and item.status != "refuted"}
+    if board.deliberation.practical_review:
+        assumptions.update(board.deliberation.post_build_validation_ids)
     related = [item for item in board.objections if item.option_id == option.id
                and item.option_version == option.version]
     known = assumptions | {
@@ -280,7 +285,7 @@ def review_hard_claims(board: Blackboard, option: Option, model) -> None:
     signatures = {}
     for issue in issues:
         evidence = evidence_for(board, option, issue)
-        if issue.blocking_level == "P0" and issue.kind != "factual":
+        if issue.blocking_level == "P0" and issue.kind != "factual" and not board.deliberation.practical_review:
             continue
         if issue.kind == "factual" and not evidence:
             issue.hard_block_quote = None
@@ -288,6 +293,7 @@ def review_hard_claims(board: Blackboard, option: Option, model) -> None:
             issue.decision_owner = "agent"
             continue
         signature = digest({
+            "review_policy_version": 2 if board.deliberation.practical_review else 0,
             "candidate": option.model_dump(include={
                 "id", "version", "title", "approach", "features", "limitations", "implementation_path",
                 "assumptions", "validation_plan",
@@ -335,7 +341,25 @@ def review_hard_claims(board: Blackboard, option: Option, model) -> None:
                     len(issue.hard_block_quote) >= 4
                     and any(issue.hard_block_quote in value for value in design_text(option))
                 ) or bool(set(issue.basis_ids) & grounding_refs)
-                if (finding.failure == "missing_validation"
+                delivery_validation = board.deliberation.practical_review and finding.failure_class in {
+                    "environment", "scope_expansion", "implementation_detail",
+                } and not evidence_for(board, option, issue)
+                if delivery_validation:
+                    refs = set(issue.basis_ids) | ({issue.assumption_id} if issue.assumption_id else set())
+                    # Preserve uncertainty and its provenance; this is a delivery task,
+                    # not fabricated evidence that the environment has passed.
+                    for assumption in option.assumptions:
+                        linked = {item.id for item in board.objections
+                                  if item.assumption_id == assumption.id and item.option_id == option.id}
+                        if assumption.status != "refuted" and (assumption.id in refs or refs & linked):
+                            board.deliberation.post_build_validation_ids.append(assumption.id)
+                    board.deliberation.post_build_validation_ids.extend([issue.id, *refs & {
+                        item.id for item in board.objections if item.option_id == option.id and item.kind == "factual"
+                    }])
+                    board.deliberation.post_build_validation_ids = list(dict.fromkeys(
+                        board.deliberation.post_build_validation_ids,
+                    ))
+                if (finding.failure == "missing_validation" or delivery_validation
                         or (board.deliberation.practical_review and finding.verdict == "uncertain")):
                     issue.hard_block_quote = None
                     issue.blocking_level = "P1" if issue.kind == "factual" else "P2"

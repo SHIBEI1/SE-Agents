@@ -459,7 +459,9 @@ def signoffs_pass(board: Blackboard) -> bool:
         option = next(item for item in board.options if item.id == board.proposal.option_id)
         status = condition_status(board, option.id)
         return not signoff_blockers(board, option) and all(
-            all(status.get(ref, False) for ref in item.condition_ids) for item in board.signoffs.values()
+            all(status.get(ref, False) or (board.deliberation.practical_review
+                and ref in decision_policy.noncritical_fact_ids(board, option)) for ref in item.condition_ids)
+            for item in board.signoffs.values()
         )
     status = condition_status(board, board.proposal.option_id)
     return set(board.signoffs) == set(ROLES) and all(

@@ -55,7 +55,9 @@ def assumption_pending(board: Blackboard, option: Option) -> list[str]:
     evidence = {item.id for item in board.evidence if item.judgment == "supported"}
     return [
         item.id for item in option.assumptions
-        if item.critical and (item.status != "supported" or not (set(item.evidence_ids) & evidence))
+        if item.critical and not (board.deliberation.practical_review
+                                  and item.id in board.deliberation.post_build_validation_ids)
+        and (item.status != "supported" or not (set(item.evidence_ids) & evidence))
     ]
 
 
@@ -151,6 +153,8 @@ def signoff_blockers(board: Blackboard, option: Option) -> list[str]:
         return ["当前版本没有有效的签署快照。"]
     permitted = {ref for ref, verified in condition_status(board, option.id).items() if verified}
     permitted.update(assumption_pending(board, option))
+    if board.deliberation.practical_review:
+        permitted.update(decision_policy.noncritical_fact_ids(board, option))
     if decision_policy.enabled(board):
         permitted.update(constraint_pending(board, option))
     permitted.update(issue.id for issue in unresolved(board, option) if issue.kind == "factual")
@@ -310,10 +314,13 @@ class DeliberationController:
         optional_facts = decision_policy.noncritical_fact_ids(board, option) if ledger.practical_review else set()
         pending = [*checks, *facts, *(item.id for item in issues
                                      if item.kind == "factual" and item.id not in optional_facts)]
-        if score is None and pending:
+        scoring_conditions = set(pending) | (
+            set(ledger.post_build_validation_ids) if ledger.practical_review else set()
+        )
+        if score is None and scoring_conditions:
             rows = option_assessments(board, option.id)
             if len(rows) == len(ROLES) and all(
-                row.stance == "conditional" and set(row.condition_ids).intersection(pending)
+                row.stance == "conditional" and set(row.condition_ids).intersection(scoring_conditions)
                 and all(getattr(row.scores, field) is not None for field in ("value", "cost", "fit"))
                 for row in rows
             ):
@@ -333,7 +340,9 @@ class DeliberationController:
                 return result("STAGNATED", f"当前方案有 {len(blockers)} 项签署阻断。", option, pending)
             conditions = condition_status(board, option.id)
             pending.extend(ref for review in board.signoffs.values() for ref in review.condition_ids
-                           if not conditions.get(ref, False))
+                           if not conditions.get(ref, False) and not (
+                               ledger.practical_review and ref in optional_facts
+                           ))
         if pending:
             return result("CONDITIONAL", "当前方案有待验证的约束、事实或签署条件。", option, pending)
         if signed:

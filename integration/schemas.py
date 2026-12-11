@@ -562,6 +562,8 @@ class CandidateDeliberation(Record):
 
 
 class Deliberation(Record):
+    review_policy_version: int = 0
+    post_build_validation_ids: list[str] = Field(default_factory=list)
     practical_review: bool = Field(default=False, exclude_if=lambda value: not value)
     generation: int = Field(default=1, ge=1)
     delegated_decisions: bool = Field(default=False, exclude_if=lambda value: not value)

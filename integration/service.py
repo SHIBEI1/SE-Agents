@@ -11,7 +11,13 @@ from pathlib import Path
 
 from assignment1 import decision_policy
 from assignment1.chat import chat_answer, question_text, structured_reply
-from assignment1.convergence import candidate_deliberation, result, unfinished_ids
+from assignment1.convergence import (
+    DeliberationController,
+    candidate_deliberation,
+    result,
+    signoff_blockers,
+    unfinished_ids,
+)
 from assignment1.exploration import complete_candidate, core_goals
 from assignment3.project import project_destination
 from langgraph.checkpoint.sqlite import SqliteSaver
@@ -283,8 +289,10 @@ class Service:
             config.uses_practical_review and run["status"] == "partial"
             and run["stage"] in {"convergence_check", "signoff"}
             and board.deliberation and board.deliberation.delegated_decisions
-            and any(decision_policy.optional_claim(board, option, issue)
-                    for option in board.options for issue in board.objections)
+            and (any(decision_policy.optional_claim(board, option, issue)
+                     for option in board.options for issue in board.objections)
+                 or (board.deliberation.review_policy_version < 2
+                     and any(issue.hard_block_quote for issue in board.objections)))
         )
 
     @staticmethod
@@ -589,6 +597,20 @@ class Service:
                             )
                             snapshot = graph.get_state(graph_config)
                     request = self.pending(snapshot)
+                    if (request and request["kind"] == "proposal_confirm"
+                            and request["payload"].get("approval_blocked") and config.uses_practical_review
+                            and answer is None and chat is None):
+                        saved = self.store.board(run_id)
+                        option = next(item for item in saved.options if item.id == saved.proposal.option_id)
+                        verdict = DeliberationController(config).evaluate(saved, option, signed=True)
+                        if verdict.status in {"CONVERGED", "ADJUDICATED", "CONDITIONAL"} and not signoff_blockers(saved, option):
+                            saved.deliberation.convergence = verdict
+                            saved.proposal_review_issues = [] if verdict.status != "CONDITIONAL" else [verdict.reason]
+                            revision = self.store.publish(run_id, row["revision"], "signoff", saved)
+                            graph.update_state(graph_config, {"revision": revision, "halt": False,
+                                                             "hard_repair": False, "revise": False}, as_node="signoff")
+                            snapshot = graph.get_state(graph_config)
+                            request = self.pending(snapshot)
                     saved_build_answer = None
                     if request:
                         self.store.add_chat_message(

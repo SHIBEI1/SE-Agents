@@ -191,3 +191,59 @@ def test_optional_environment_fact_cannot_become_a_hard_veto(tmp_path, monkeypat
     assert board.deliberation.convergence.status in {"CONVERGED", "ADJUDICATED"}
     assert any(issue.kind == "factual" and issue.status == "awaiting_evidence" for issue in board.objections)
     assert not any(issue.blocking_level == "P0" for issue in board.objections)
+
+
+@pytest.mark.usefixtures("engineering_replies")
+@pytest.mark.parametrize("failure_class", ["environment", "scope_expansion", "implementation_detail"])
+def test_signoff_validation_concerns_do_not_restart_negotiation(tmp_path, monkeypatch, failure_class):
+    import copy
+
+    from integration.mock import OPTIONS
+
+    original = models.mock_reply
+
+    def provider(phase, role, payload):
+        reply = copy.deepcopy(original(phase, role, payload))
+        if phase == "diverge":
+            for seed in reply["options"]:
+                seed["assumptions"] = copy.deepcopy(OPTIONS["integration"]["assumptions"])
+                for assumption in seed["assumptions"]:
+                    assumption["statement"] = "目标浏览器与打印机支持订单页面输出，需在交付时验证。"
+                    assumption["verification_plan"] = "构建后检查浏览器预览与打印输出，不影响录入与保存订单。"
+        if phase == "signoff" and role == "tech":
+            return {
+                "verdict": "block", "reason": "打印机现场验证和所有移动浏览器兼容尚未完成。",
+                "basis_ids": [payload["current_assumptions"][0]["id"]],
+                "design_quote": payload["allowed_design_quotes"][1],
+                "repair": "在交付测试中验证浏览器、打印机及操作步骤。",
+            }
+        if phase == "hard_block_review":
+            return {"findings": [{
+                "issue_id": item["id"], "verdict": "confirmed", "failure": "current_defect",
+                "failure_class": failure_class,
+                "rationale": "归入实现和交付验收，不是当前核心逻辑的数据或安全缺陷。",
+            } for item in payload["issues"]]}
+        return reply
+
+    monkeypatch.setattr(models, "mock_reply", provider)
+    service = Service(tmp_path)
+    run, row = start(service, practical_review=True, max_calls=150, max_tokens=800_000)
+    kinds = []
+    for _ in range(6):
+        q = service.request(run)
+        if not q:
+            break
+        assert not q["payload"].get("approval_blocked")
+        kinds.append(q["kind"])
+        row = service.execute(run, {"request_id": q["id"], "reason": "确认当前设计基线",
+                                  "value": {"approve": True, "risk_ack": True,
+                                            "snapshot": q["payload"]["snapshot"]}})
+    assert kinds == ["proposal_confirm", "requirements_confirm", "design_confirm", "plan_confirm"]
+    assert row["status"] == "completed", row["error"]
+    b = service.store.board(run)
+    assert b.deliberation.post_build_validation_ids
+    assert b.deliberation.reserve_review_count == 0
+    assert not b.deliberation.hard_review_attempts
+    assert b.deliberation.negotiation_round <= 1
+    assert service.can_build(row, b)
+    assert any(a.status == "unverified" for o in b.options for a in o.assumptions)
