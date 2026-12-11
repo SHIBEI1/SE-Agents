@@ -82,14 +82,20 @@ def validation_detail(exc: ValueError) -> str:
         "extra_forbidden": "包含未定义字段",
         "json_invalid": "不是有效的结构化数据",
         "too_long": "条目数量超限",
+        "too_short": "条目数量不足",
         "string_too_short": "文本为空",
         "string_too_long": "文本长度超限",
         "string_type": "应为文本",
+        "list_type": "应为 JSON 数组，不能是对象、单个字符串或 null",
+        "dict_type": "应为 JSON 对象",
+        "model_type": "应为包含所需字段的 JSON 对象",
     }
     errors = exc.errors(include_input=False, include_url=False)
     return "；".join(
         f"{'.'.join(map(str, error['loc'])) or '整体输出'}："
-        f"{descriptions.get(error['type'], '格式或类型不符合要求')}"
+        + (str(error.get("ctx", {}).get("error", "校验不通过"))[:800]
+           if error["type"] == "value_error"
+           else descriptions.get(error["type"], "格式或类型不符合要求"))
         + (
             f"（允许值：{error['ctx']['expected']}）"
             if error["type"] == "literal_error" and error.get("ctx", {}).get("expected")
@@ -97,6 +103,8 @@ def validation_detail(exc: ValueError) -> str:
             if error["type"] == "string_too_long"
             else f"（最多 {error['ctx']['max_length']} 条）"
             if error["type"] == "too_long" and "max_length" in error.get("ctx", {})
+            else f"（至少 {error['ctx']['min_length']} 条）"
+            if error["type"] == "too_short" and "min_length" in error.get("ctx", {})
             else ""
         )
         for error in errors[:3]

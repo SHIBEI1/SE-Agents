@@ -64,6 +64,45 @@ class Plan(Record):
     files: list[PlannedFile] = Field(min_length=3, max_length=32)
     acceptance: RuntimeAcceptance | None = None
 
+    @field_validator("files", mode="before")
+    @classmethod
+    def normalize_file_manifest(cls, value):
+        if isinstance(value, str):
+            try:
+                value = json.loads(value)
+            except ValueError:
+                raise ValueError("files 必须是文件对象的 JSON 数组，不能是目录树、Markdown 或说明文本。") from None
+        if isinstance(value, dict):
+            entries = []
+            for path, metadata in value.items():
+                if not isinstance(metadata, dict):
+                    raise ValueError("files 路径映射的值必须包含 purpose 和 dependencies，不能只有文件名或用途文本。")
+                if "path" in metadata and metadata["path"] != path:
+                    raise ValueError("files 映射键与条目的 path 不一致。")
+                entries.append({**metadata, "path": path})
+            # A JSON object's key order is not a dependency order (canonical
+            # serialization sorts keys). Order complete mappings by their graph.
+            if all(isinstance(entry.get("dependencies"), list)
+                   and all(isinstance(ref, str) for ref in entry["dependencies"]) for entry in entries):
+                remaining = {entry["path"]: entry for entry in entries}
+                ordered = []
+                known = set(remaining)
+                if any(set(entry["dependencies"]) - known for entry in entries):
+                    raise ValueError("files 的 dependencies 引用了文件清单中不存在的路径。")
+                while remaining:
+                    ready = [entry for entry in remaining.values()
+                             if not set(entry["dependencies"]) & remaining.keys()]
+                    if not ready:
+                        raise ValueError("files 的 dependencies 存在循环依赖。")
+                    for entry in ready:
+                        ordered.append(entry)
+                        del remaining[entry["path"]]
+                entries = ordered
+            value = entries
+        if not isinstance(value, list):
+            raise ValueError("files 必须是 JSON 数组，每项包含 path、purpose、dependencies。")
+        return value
+
     @field_validator("contracts")
     @classmethod
     def validate_contracts(cls, value: str | list | dict) -> str | list | dict:

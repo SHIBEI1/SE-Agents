@@ -537,3 +537,81 @@ def test_existing_project_conflict_preserves_directory(tmp_path, symlink):
     assert not list(outside.iterdir())
     if not symlink:
         assert (target / conflict).read_text(encoding="utf-8") == "已有说明"
+
+
+@pytest.mark.parametrize("representation", ["array", "mapping", "encoded_array", "encoded_mapping"])
+def test_file_manifest_normalizes_only_complete_entries(representation):
+    files = plan_files()
+    value = files if representation.endswith("array") else {
+        row["path"]: {key: val for key, val in row.items() if key != "path"} for row in files
+    }
+    if representation.startswith("encoded_"):
+        value = json.dumps(value)
+    plan = Plan.model_validate({"contracts": "固定业务契约", "files": value})
+    validate_plan(plan)
+    assert [row.model_dump() for row in plan.files] == files
+
+
+@pytest.mark.parametrize("files", [
+    "README.md\\napp.py", None, {"app.py": "应用入口"},
+    {"app.py": {"path": "other.py", "purpose": "入口", "dependencies": []}},
+])
+def test_ambiguous_manifest_is_rejected_with_actionable_error(files):
+    with pytest.raises(ValueError, match="files"):
+        Plan.model_validate({"contracts": "业务契约", "files": files})
+
+
+def test_normalized_manifest_still_enforces_paths_dependencies_and_test_files():
+    for files in [
+        {"../app.py": {"purpose": "入口", "dependencies": []},
+         "README.md": {"purpose": "说明", "dependencies": []},
+         "tests/test_app.py": {"purpose": "测试", "dependencies": []}},
+        {row["path"]: {**row, "dependencies": ["not-generated.py"]} for row in plan_files()},
+    ]:
+        with pytest.raises(ValueError):
+            validate_plan(Plan.model_validate({"contracts": "业务契约", "files": files}))
+
+
+def test_single_test_path_is_normalized_without_accepting_test_commands():
+    fields = {
+        "runtime": "python", "surface": "web", "entry": "app.py",
+        "tests": "./tests/test_app.py",
+        "checks": [{"label": "首页", "path": "/", "html": "餐厅"},
+                   {"label": "提交订单", "method": "POST", "path": "/orders", "form": {"dish": "rice"}, "html": "订单"}],
+    }
+    acceptance = RuntimeAcceptance.model_validate(fields)
+    validate_runtime_plan(acceptance, {"app.py", "tests/test_app.py"})
+    assert acceptance.tests == ["tests/test_app.py"]
+    with pytest.raises(ValueError):
+        validate_runtime_plan(RuntimeAcceptance.model_validate({**fields, "tests": "python -m unittest"}),
+                              {"app.py", "tests/test_app.py"})
+
+
+def test_project_plan_mapping_is_cached_as_validated_array(tmp_path, monkeypatch):
+    service = Service(tmp_path)
+    config = RunConfig()
+    run = service.create("餐厅文件清单", config)
+    service.store.begin(run)
+
+    def provider(phase, role, payload):
+        return {"contracts": "固定点餐接口", "files": {
+            row["path"]: {key: val for key, val in row.items() if key != "path"} for row in plan_files()
+        }}
+
+    monkeypatch.setattr(models, "mock_reply", provider)
+    runner = ModelRunner(service.store, run, config)
+    first = runner.run("project_plan", "tech", {}, Plan, validate_plan)
+    second = runner.run("project_plan", "tech", {}, Plan, validate_plan)
+    assert first == second and len(service.store.call_log(run)) == 1
+    assert isinstance(json.loads(service.store.cached_phase(run, "project_plan")[0][1])["files"], list)
+
+
+def test_manifest_error_feedback_keeps_the_actionable_validator_message():
+    from pydantic import ValidationError
+
+    from integration.models import validation_detail
+
+    with pytest.raises(ValidationError) as caught:
+        Plan.model_validate({"contracts": "有效契约", "files": None})
+    message = validation_detail(caught.value)
+    assert "files" in message and "JSON 数组" in message and "dependencies" in message

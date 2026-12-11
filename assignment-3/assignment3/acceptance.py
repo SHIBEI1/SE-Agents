@@ -84,10 +84,15 @@ class RuntimeAcceptance(Record):
             entry = command[1]
         return entry.replace("\\", "/").removeprefix("./")
 
-    @field_validator("tests")
+    @field_validator("tests", mode="before")
     @classmethod
-    def normalize_tests(cls, tests: list[str]) -> list[str]:
-        return [path.strip().replace("\\", "/").removeprefix("./") for path in tests]
+    def normalize_tests(cls, tests):
+        if isinstance(tests, str):
+            tests = [tests]
+        if not isinstance(tests, list):
+            return tests
+        return [path.strip().replace("\\", "/").removeprefix("./")
+                if isinstance(path, str) else path for path in tests]
 
 
 def validate_runtime_plan(plan: RuntimeAcceptance, paths: set[str]) -> None:
