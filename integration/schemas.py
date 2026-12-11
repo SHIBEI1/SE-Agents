@@ -69,6 +69,7 @@ class RunConfig(Record):
     max_tokens: int = Field(default=160_000, ge=1)
     max_seconds: int = Field(default=1800, ge=1)
     auto_expand_budget: bool | None = None
+    practical_review: bool | None = None
     max_output_tokens: int = Field(default=4096, ge=256, le=8192)
     concurrency: int = Field(default=2, ge=1, le=4)
     max_draft_revisions: int = Field(default=1, ge=0, le=1)
@@ -92,6 +93,20 @@ class RunConfig(Record):
     min_grade_spread: int = Field(default=2, ge=2, le=4)
     stage_budgets: dict[BudgetPhase, StageBudget] = Field(default_factory=dict)
     weights: dict[str, float] = Field(default_factory=lambda: WEIGHTS.copy())
+
+    @property
+    def uses_practical_review(self) -> bool:
+        if self.practical_review is not None:
+            return self.practical_review
+        return self.mode != "mock" and self.workflow_mode == "full"
+
+    @property
+    def negotiation_limit(self) -> int:
+        return 1 if self.uses_practical_review else self.max_negotiation_rounds
+
+    @property
+    def initial_candidate_limit(self) -> int:
+        return 1 if self.uses_practical_review else self.max_initial_options_per_role
 
     @model_validator(mode="after")
     def validate_weights(self) -> RunConfig:
@@ -547,6 +562,7 @@ class CandidateDeliberation(Record):
 
 
 class Deliberation(Record):
+    practical_review: bool = Field(default=False, exclude_if=lambda value: not value)
     generation: int = Field(default=1, ge=1)
     delegated_decisions: bool = Field(default=False, exclude_if=lambda value: not value)
     frozen_option: str | None = Field(default=None, exclude_if=lambda value: value is None)

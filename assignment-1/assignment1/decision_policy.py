@@ -225,15 +225,63 @@ class HardReview(Record):
     findings: list[HardFinding] = Field(min_length=1, max_length=16)
 
 
+def noncritical_fact_ids(board: Blackboard, option: Option) -> set[str]:
+    assumptions = {item.id for item in option.assumptions if not item.critical and item.status != "refuted"}
+    related = [item for item in board.objections if item.option_id == option.id
+               and item.option_version == option.version]
+    known = assumptions | {
+        item.id for item in related if item.kind == "factual"
+        and item.assumption_id in assumptions and not evidence_for(board, option, item)
+    }
+    # Rewording an unverified fact as a technical objection must not manufacture
+    # independent evidence. Follow only chains grounded in the noncritical facts.
+    while True:
+        additions = set()
+        for item in related:
+            refs = (set(item.basis_ids) | ({item.assumption_id} if item.assumption_id else set())) - {item.id}
+            if refs and refs <= known and not evidence_for(board, option, item):
+                additions.add(item.id)
+        if additions <= known:
+            return known
+        known.update(additions)
+
+
+def optional_claim(board: Blackboard, option: Option, issue: Objection) -> bool:
+    refs = (set(issue.basis_ids) | ({issue.assumption_id} if issue.assumption_id else set())) - {issue.id}
+    return bool(issue.option_id == option.id and issue.option_version == option.version
+                and issue.hard_block_quote and issue.status not in SUCCESSFULLY_CLOSED
+                and refs and refs <= noncritical_fact_ids(board, option)
+                and not evidence_for(board, option, issue))
+
+
+def defer_optional_claims(board: Blackboard, option: Option) -> bool:
+    changed = False
+    for issue in board.objections:
+        if not optional_claim(board, option, issue):
+            continue
+        issue.hard_block_quote = None
+        issue.blocking_level = "P2"
+        issue.decision_owner = "agent"
+        if issue.kind != "factual":
+            move_objection(board, issue, option, "deferred", "program",
+                           "依据仅为当前版本的非关键待验证假设，保留验收记录，不构成已证实的设计缺陷。")
+        changed = True
+    return changed
+
+
 def review_hard_claims(board: Blackboard, option: Option, model) -> None:
+    if board.deliberation.practical_review:
+        defer_optional_claims(board, option)
     issues = [item for item in board.objections if item.option_id == option.id
               and item.option_version == option.version and item.hard_block_quote
               and item.status not in SUCCESSFULLY_CLOSED
-              and (item.blocking_level != "P0" or item.kind == "factual")]
+              and (item.blocking_level != "P0" or item.kind == "factual" or board.deliberation.practical_review)]
     groups = {role: [] for role in ROLES}
     signatures = {}
     for issue in issues:
         evidence = evidence_for(board, option, issue)
+        if issue.blocking_level == "P0" and issue.kind != "factual":
+            continue
         if issue.kind == "factual" and not evidence:
             issue.hard_block_quote = None
             issue.blocking_level = "P1"
@@ -287,7 +335,8 @@ def review_hard_claims(board: Blackboard, option: Option, model) -> None:
                     len(issue.hard_block_quote) >= 4
                     and any(issue.hard_block_quote in value for value in design_text(option))
                 ) or bool(set(issue.basis_ids) & grounding_refs)
-                if finding.failure == "missing_validation":
+                if (finding.failure == "missing_validation"
+                        or (board.deliberation.practical_review and finding.verdict == "uncertain")):
                     issue.hard_block_quote = None
                     issue.blocking_level = "P1" if issue.kind == "factual" else "P2"
                     issue.decision_owner = "agent"

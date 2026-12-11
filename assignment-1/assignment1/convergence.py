@@ -307,7 +307,9 @@ class DeliberationController:
             return result("STAGNATED", "当前版本缺少有效的冻结决策。", option)
         score = next((row["score"] for row in rankings(board, self.config.weights)
                       if row["option_id"] == option.id), None)
-        pending = [*checks, *facts, *(item.id for item in issues if item.kind == "factual")]
+        optional_facts = decision_policy.noncritical_fact_ids(board, option) if ledger.practical_review else set()
+        pending = [*checks, *facts, *(item.id for item in issues
+                                     if item.kind == "factual" and item.id not in optional_facts)]
         if score is None and pending:
             rows = option_assessments(board, option.id)
             if len(rows) == len(ROLES) and all(

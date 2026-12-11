@@ -226,3 +226,26 @@ def test_sqlite_history_from_recommendation_trial_remains_readable(tmp_path):
     assert restored.deliberation.automatic_revisions == {"OPT-001": 1}
     assert describe(restarted, run)["pause"]["current_limit"] == 40000
     assert restarted.store.stage_token_usage(run, "recommendation") == 0
+
+
+def test_automatic_budget_does_not_treat_network_failures_as_progress(tmp_path, monkeypatch):
+    service = Service(tmp_path)
+    run = service.create("接口异常不自动烧预算", RunConfig(auto_expand_budget=True))
+    board = service.store.board(run)
+    board.budget_pause = DeliberationPause(kind="tokens")
+    board.outcome = "partial"
+    service.store.publish(run, 0, "budget", board, finish_partial=True)
+    monkeypatch.setattr(service.store, "call_log", lambda _: [
+        {"status": "unknown", "diagnostic": "连接错误"} for _ in range(3)
+    ])
+    resumed = []
+
+    def unavailable(*args, **kwargs):
+        resumed.append(kwargs)
+        return service.store.run(run)
+
+    monkeypatch.setattr(service, "_execute_once", unavailable)
+    row = service.execute(run)
+    assert row["status"] == "partial" and len(resumed) == 1
+    assert "模型接口连续连接失败" in service.store.board(run).stop_reason
+    assert service.config(run).max_tokens == 160_000

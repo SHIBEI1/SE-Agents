@@ -808,7 +808,10 @@ class Workshop:
     def load(self, state: GraphState, phase: str) -> Blackboard:
         self.store.check_cancel(state["run_id"])
         self.store.set_stage(state["run_id"], phase)
-        return self.store.board(state["run_id"], state["revision"])
+        board = self.store.board(state["run_id"], state["revision"])
+        if board.deliberation:
+            board.deliberation.practical_review = self.model.config.uses_practical_review
+        return board
 
     def commit(self, state: GraphState, phase: str, board: Blackboard, **updates) -> GraphState:
         revision = self.store.publish(state["run_id"], state["revision"], phase, board)
@@ -951,7 +954,7 @@ class Workshop:
                 "basis": question.get("user_decision"),
             }
         board.outcome = board.stop_reason = None
-        if ledger.problem_round >= self.model.config.max_problem_rounds:
+        if self.model.config.uses_practical_review or ledger.problem_round >= self.model.config.max_problem_rounds:
             exploration.apply_confirmed_scope(board, record)
             ledger.convergence = result("CONTINUE", "首版范围已确认，开始探索候选。")
             strategies.register_independent(board)
@@ -1098,7 +1101,7 @@ class Workshop:
             board = self.load(state, "diverge")
             payload = self.divergence_input(board, role)
             if board.deliberation and board.deliberation.problem:
-                payload["candidate_limit"] = self.model.config.max_initial_options_per_role
+                payload["candidate_limit"] = self.model.config.initial_candidate_limit
             self.model.run(
                 "diverge", role, payload, Divergence,
                 lambda reply: phases.validate_divergence(board, reply),
@@ -1116,7 +1119,7 @@ class Workshop:
         for role in ROLES:
             payload = self.divergence_input(board, role)
             if has_problem:
-                payload["candidate_limit"] = self.model.config.max_initial_options_per_role
+                payload["candidate_limit"] = self.model.config.initial_candidate_limit
             reply = self.model.run(
                 "diverge", role, payload, Divergence,
                 lambda value: phases.validate_divergence(board, value),
@@ -1124,7 +1127,7 @@ class Workshop:
             replies[role] = phases.grounded_divergence(board, reply)
         rules.cluster(replies, board)
         if has_problem:
-            exploration.prioritize_independent_options(board, self.model.config.max_initial_options_per_role)
+            exploration.prioritize_independent_options(board, self.model.config.initial_candidate_limit)
         if not board.options and not self.exploration_enabled(state):
             board.outcome, board.stop_reason = "partial", "专家未形成可讨论候选。"
             if board.deliberation:
@@ -1213,7 +1216,10 @@ class Workshop:
     def shortlist(self, state: GraphState) -> GraphState:
         board = self.load(state, "shortlist")
         if board.deliberation and (board.deliberation.problem or self.model.config.evaluation_only):
-            board.shortlist = exploration.review_candidates(board, self.model.config.max_review_candidates)
+            limit = self.model.config.max_review_candidates
+            if self.model.config.uses_practical_review:
+                limit = min(2, limit)
+            board.shortlist = exploration.review_candidates(board, limit)
         elif self.model.config.internal_deliberation or len(board.options) <= 3:
             board.shortlist = [
                 item.id for item in board.options if item.status not in {"rejected", "merged", "superseded"}
@@ -1364,7 +1370,7 @@ class Workshop:
         active = {item.id for item in pending_options(board, only=scope)
                   if candidate_deliberation(board, item).stalled_rounds < self.model.config.max_stalled_rounds}
         planned = negotiation.pending(board, only=active, include_minor=not ledger.negotiation_round)
-        if (planned and ledger.negotiation_round >= self.model.config.max_negotiation_rounds
+        if (planned and ledger.negotiation_round >= self.model.config.negotiation_limit
                 and not state.get("hard_repair")):
             if decision_policy.enabled(board):
                 return self.commit(state, "respond", board, round_in_progress=False,
@@ -1448,6 +1454,10 @@ class Workshop:
     def convergence_check(self, state: GraphState) -> GraphState:
         board = self.load(state, "convergence_check")
         ledger = board.deliberation
+        if ledger.practical_review:
+            changed = [decision_policy.defer_optional_claims(board, option) for option in pending_options(board)]
+            if any(changed):
+                board.outcome = board.stop_reason = None
         scope = set(state.get("review_targets", [])) or None
         pending = negotiation.pending(board, only=scope)
         reviewed = set(state.get("negotiation_targets", pending)) if state.get("round_in_progress") else None
@@ -1457,7 +1467,7 @@ class Workshop:
         ledger.stalled_rounds = min((candidates[ref].stalled_rounds for ref in pending if ref in candidates), default=0)
         work = any(ref in candidates and candidates[ref].stalled_rounds < self.model.config.max_stalled_rounds
                    for ref in pending)
-        rounds_left = ledger.negotiation_round < self.model.config.max_negotiation_rounds
+        rounds_left = ledger.negotiation_round < self.model.config.negotiation_limit
         budget_stop = state.get("negotiation_budget_stop", False)
         revise = work and rounds_left and not budget_stop and not state.get("hard_repair")
         stop = not revise and not ready and bool(candidates)
@@ -1682,7 +1692,7 @@ class Workshop:
                 assessments.sort(key=lambda item: board.shortlist.index(item.option_id))
             return Scorecard(assessments=assessments)
 
-        if compact and "trade_study" in self.model.config.stage_budgets:
+        if compact and "trade_study" in self.model.config.stage_budgets and not self.model.config.uses_practical_review:
             # Settle each call's actual usage before reserving the next role's request.
             board.scores = {role: assess(role) for role in ROLES}
         else:
@@ -1697,7 +1707,11 @@ class Workshop:
         config = self.model.config
         ledger = board.deliberation
         options = {item.id: item for item in rules.shortlisted(board)}
-        for role, ids in trade_study.targets(board, config.max_score_rounds).items():
+        targets = trade_study.targets(board, config.max_score_rounds)
+
+        def reassess(role: Role):
+            ids = targets.get(role, [])
+            replies = []
             for offset in range(0, len(ids), 3):
                 refs = ids[offset:offset + 3]
                 batch = [options[ref] for ref in refs]
@@ -1727,15 +1741,25 @@ class Workshop:
                 except BudgetLimit:
                     if not decision_policy.enabled(board):
                         raise
-                    trade_study.evaluate(board, config)
-                    return self.commit(state, "score_feedback", board, negotiation_budget_stop=True)
+                    return replies, True
                 except ModelInvalidOutput:
                     self.store.activity(
                         state["run_id"],
                         f"{ROLE_NAMES[role]}的补充评分未通过校验，保留对应候选的已校验评分。",
                     )
                     continue
+                replies.append((batch, answer))
+            return replies, False
+
+        results = self.parallel(reassess) if config.uses_practical_review else {
+            role: reassess(role) for role in targets
+        }
+        for role, (replies, _) in results.items():
+            for batch, answer in replies:
                 trade_study.record_reassessment(board, role, batch, answer)
+        if any(stopped for _, stopped in results.values()):
+            trade_study.evaluate(board, config)
+            return self.commit(state, "score_feedback", board, negotiation_budget_stop=True)
         ledger.score_round += 1
         trade_study.evaluate(board, config)
         return self.commit(state, "score_feedback", board)
@@ -2006,7 +2030,8 @@ class Workshop:
         board.signoffs = {}
         board.review_snapshot_hash = snapshot
         ledger.review_bindings = {}
-        for role in ROLES:
+
+        def assess(role: Role):
             dependencies = decision_policy.review_dependencies(board, option, role)
             old = previous.get(role)
             review = prior_signoffs.get(role)
@@ -2027,6 +2052,9 @@ class Workshop:
                     "goals": [{"id": item.id, "text": item.text, "origin": item.origin}
                               for item in exploration.core_goals(board)],
                     "hard_constraints": decision_policy.constraints(board),
+                    "current_assumptions": [item.model_dump() for item in option.assumptions],
+                    "deferred_validation_ids": sorted(decision_policy.noncritical_fact_ids(board, option))
+                    if ledger.practical_review else [],
                     "role_focus": focus[role], "review_snapshot": snapshot,
                     "expected_conditions": expected,
                     "blocking_ids": expected,
@@ -2061,7 +2089,13 @@ class Workshop:
                 role=role, option_id=option.id, option_version=option.version, snapshot=snapshot,
                 dependencies=dependencies, review_digest=digest(review.model_dump()), reused_from=reused,
             )
-            if reused:
+            return review, row
+
+        reviews = self.parallel(assess) if self.model.config.uses_practical_review else {
+            role: assess(role) for role in ROLES
+        }
+        for role, (review, row) in reviews.items():
+            if row.reused_from:
                 ledger.review_reuse.append(row)
             ledger.review_bindings[role] = row
             board.signoffs[role] = review
@@ -2085,6 +2119,7 @@ class Workshop:
 
     def route_signed_blocks(self, state: GraphState, board: Blackboard, option, roles: list[Role]) -> GraphState:
         ledger = board.deliberation
+        reported = {}
         for role in roles:
             review = board.signoffs[role]
             quote = review.design_quote or review.basis_ids[0]
@@ -2094,7 +2129,9 @@ class Workshop:
                 kind="technical", severity="major", reason=review.reason, action=review.repair,
                 basis_ids=review.basis_ids, hard_block_quote=quote,
             )
-            if decision_policy.duplicate_issue(board, candidate, option):
+            existing = decision_policy.duplicate_issue(board, candidate, option)
+            if existing:
+                reported[role] = existing
                 continue
             prior = decision_policy.duplicate_issue(board, candidate, option, ignore_new_basis=True)
             if prior and prior.status in {"adjudicated", "resolved", "deferred"}:
@@ -2109,6 +2146,7 @@ class Workshop:
                 candidate = prior
             else:
                 board.objections.append(candidate)
+            reported[role] = candidate
             decision_policy.triage(board, option, candidate)
             record_event(
                 board, option, author=role, kind="CHALLENGE", relation="attacks",
@@ -2118,6 +2156,37 @@ class Workshop:
         verified = [issue for issue in board.objections if issue.option_id == option.id
                     and issue.option_version == option.version and issue.blocking_level == "P0"
                     and issue.status in {"open", "retained", "awaiting_review"}]
+        # A validation-only concern is not a veto on writing the software. Keep the
+        # original challenge in the event log and carry it into the delivery conditions.
+        if ledger.practical_review and not verified and all(
+            not issue.hard_block_quote and issue.blocking_level != "P0"
+            for issue in reported.values()
+        ):
+            for role, issue in reported.items():
+                review = board.signoffs[role]
+                conditions = [issue.id] if issue.kind == "factual" else []
+                board.signoffs[role] = Signoff(
+                    verdict="conditional" if conditions else "accept_with_reservation",
+                    reason=("独立复核未确认当前设计的阻断缺陷，原意见保留在验收与风险记录：" + review.reason)[:2400],
+                    condition_ids=conditions,
+                )
+            for role, review in board.signoffs.items():
+                ledger.review_bindings[role] = ReviewBinding(
+                    role=role, option_id=option.id, option_version=option.version,
+                    snapshot=board.review_snapshot_hash,
+                    dependencies=decision_policy.review_dependencies(board, option, role),
+                    review_digest=digest(review.model_dump()),
+                )
+            selection = next(item for item in reversed(board.decisions) if item.kind == "select")
+            dissent = [role for role, review in board.signoffs.items() if review.verdict == "dissent"]
+            decision_policy.adjudicate(board, option, selection, roles=dissent, during_signoff=True)
+            traceability.link_adjudications(board, option)
+            verdict = DeliberationController(self.model.config).evaluate(board, option, signed=True)
+            ledger.convergence = verdict
+            board.proposal_review_issues = signoff_blockers(board, option) or (
+                [verdict.reason, *verdict.pending_ids] if verdict.status == "CONDITIONAL" else []
+            )
+            return self.commit(state, "signoff", board, hard_repair=False, revise=False, halt=False)
         if verified and not ledger.hard_review_attempts.get(option.id):
             ledger.hard_review_attempts[option.id] = 1
             ledger.candidate_deliberation.pop(option.id, None)

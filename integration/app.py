@@ -617,6 +617,11 @@ plan_failed = bool(
     board.engineering and run["status"] == "failed"
     and run["stage"] in {"task_decompose", "plan_review"}
 )
+if service.can_recheck_practical(run, board, config):
+    st.info("可以按当前版本重新核对普通待验证条件，无需重新探索整个方案。")
+    if st.button("核对当前方案并继续", key=f"practical-resume-{run_id}"):
+        schedule(run_id)
+
 if plan_failed:
     st.error(zh(run["error"] or "任务计划生成或评审失败。"))
     if st.button("继续任务", key=f"resume-plan-{run_id}"):

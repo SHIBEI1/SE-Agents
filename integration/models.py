@@ -138,6 +138,11 @@ class ModelRunner:
         file_stage = phase == "project_file"
         base = prompts.COMMON.rstrip("，") + "。" if file_stage else prompts.BASE
         system = f"{base}\n{prompts.ROLES[role]}\n{prompts.TASKS[phase]}"
+        if self.config.uses_practical_review and phase not in {
+            "task_execute", "task_review", "project_probe", "project_plan", "project_file",
+            "project_review", "project_runtime_repair",
+        }:
+            system += "\n" + prompts.PRACTICAL_REVIEW
         system += "\nJSON Schema: " + canonical(schema.model_json_schema())
         prompt_hash = digest(system)
         task_prefix = f"{phase}:{role}:{input_hash[:20]}:"

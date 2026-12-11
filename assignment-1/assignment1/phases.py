@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 
 from assignment1 import exploration, negotiation, semantic, strategies
 from assignment1.argumentation import move_objection
@@ -132,13 +133,25 @@ def synthesize(board: Blackboard, model: ModelRunner) -> None:
     try:
         result = model.run(
             "synthesize", allocation.role if allocation else "tech", payload,
-            Synthesis, lambda reply: validate_synthesis(board, reply),
+            Synthesis, None if model.config.uses_practical_review else lambda reply: validate_synthesis(board, reply),
         )
     except ModelInvalidOutput:
         if not advanced:
             raise
         # The original candidates still need to pass feasibility and coverage checks.
         return
+    if model.config.uses_practical_review:
+        accepted = []
+        for proposal in result.fusions:
+            try:
+                validate_synthesis(board, Synthesis(fusions=[*accepted, proposal]))
+            except ValueError as exc:
+                model.store.activity(
+                    model.run_id, f"合并建议未采用，保留已有候选并继续约束与覆盖检查：{exc}",
+                )
+            else:
+                accepted.append(proposal)
+        result = Synthesis(fusions=accepted)
     fuse(board, result, role=allocation.role if allocation else "tech")
 
 
@@ -204,20 +217,34 @@ def assess_feasibility(board: Blackboard, model: ModelRunner) -> None:
         apply_feasibility(board, batch, reply)
 
 
+def independent_calls(model: ModelRunner, jobs, call):
+    """Run independent model work concurrently; apply board changes in caller order."""
+    if model.config.uses_practical_review:
+        with ThreadPoolExecutor(max_workers=model.config.concurrency) as pool:
+            replies = list(pool.map(call, jobs))
+        yield from zip(jobs, replies)
+    else:
+        for job in jobs:
+            yield job, call(job)
+
+
 def respond(
     board: Blackboard, model: ModelRunner, *, only: set[str] | None = None,
 ) -> None:
     pending = negotiation.pending(
         board, include_minor=board.deliberation.negotiation_round == 1, only=only,
     )
-    for option in board.options:
-        if option.status == "rejected" or option.id not in pending:
-            continue
-        issues = pending[option.id]
-        result = model.run(
+    jobs = [(option, pending[option.id]) for option in board.options
+            if option.status != "rejected" and option.id in pending]
+
+    def request(job):
+        option, issues = job
+        return model.run(
             "respond", negotiation.author(board, option), negotiation.context(board, option, issues),
             negotiation.Responses, lambda reply: negotiation.grounded_responses(option, issues, reply),
         )
+
+    for (option, issues), result in independent_calls(model, jobs, request):
         supported = negotiation.grounded_responses(option, issues, result)
         if supported.revision:
             try:
@@ -231,9 +258,10 @@ def respond(
 
 def prepare_revisions(board: Blackboard, model: ModelRunner) -> None:
     ledger = board.deliberation
-    for option in board.options:
-        if option.id in ledger.pending_revisions or option.id not in ledger.pending_revision_requests:
-            continue
+    jobs = [option for option in board.options if option.id not in ledger.pending_revisions
+            and option.id in ledger.pending_revision_requests]
+
+    def request(option):
         requested = ledger.pending_revision_requests[option.id]
         issues = [item for item in board.objections if item.id in requested]
         payload = negotiation.context(board, option, issues)
@@ -254,7 +282,7 @@ def prepare_revisions(board: Blackboard, model: ModelRunner) -> None:
                 exploration.validate_option(board, grounded)
 
         try:
-            answer = model.run(
+            return model.run(
                 "revise_option_design", negotiation.author(board, option),
                 payload, negotiation.RevisionDesign, check,
             )
@@ -262,8 +290,10 @@ def prepare_revisions(board: Blackboard, model: ModelRunner) -> None:
             model.store.activity(
                 model.run_id, f"{option.id} 的修订未通过校验，保留原方案和异议，交由复核判断。{exc}",
             )
-            continue
-        if answer.option:
+            return None
+
+    for option, answer in independent_calls(model, jobs, request):
+        if answer and answer.option:
             ledger.pending_revisions[option.id] = exploration.grounded_option(board, answer.option)
 
 
@@ -287,12 +317,17 @@ def review(board: Blackboard, model: ModelRunner, *, only: set[str] | None = Non
             )
         if issue.status == "awaiting_review":
             groups[(option.id, reviewer)].append(issue)
+    jobs = []
     for (identifier, role), issues in groups.items():
-        option = options[identifier]
         for offset in range(0, len(issues), negotiation.MAX_ISSUES_PER_OPTION):
-            batch = issues[offset:offset + negotiation.MAX_ISSUES_PER_OPTION]
-            result = model.run(
-                "review_revision", role, negotiation.context(board, option, batch, independent_review=True),
-                negotiation.RevisionReview, lambda reply: negotiation.validate_review(board, batch, reply),
-            )
-            negotiation.update_objections(board, option, batch, role, result)
+            jobs.append((options[identifier], role, issues[offset:offset + negotiation.MAX_ISSUES_PER_OPTION]))
+
+    def request(job):
+        option, role, batch = job
+        return model.run(
+            "review_revision", role, negotiation.context(board, option, batch, independent_review=True),
+            negotiation.RevisionReview, lambda reply: negotiation.validate_review(board, batch, reply),
+        )
+
+    for (option, role, batch), result in independent_calls(model, jobs, request):
+        negotiation.update_objections(board, option, batch, role, result)

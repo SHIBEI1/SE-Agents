@@ -9,6 +9,7 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
+from assignment1 import decision_policy
 from assignment1.chat import chat_answer, question_text, structured_reply
 from assignment1.convergence import candidate_deliberation, result, unfinished_ids
 from assignment1.exploration import complete_candidate, core_goals
@@ -277,6 +278,16 @@ class Service:
         )
 
     @staticmethod
+    def can_recheck_practical(run: dict, board: Blackboard, config: RunConfig) -> bool:
+        return bool(
+            config.uses_practical_review and run["status"] == "partial"
+            and run["stage"] in {"convergence_check", "signoff"}
+            and board.deliberation and board.deliberation.delegated_decisions
+            and any(decision_policy.optional_claim(board, option, issue)
+                    for option in board.options for issue in board.objections)
+        )
+
+    @staticmethod
     def can_review_reserve(run: dict, board: Blackboard) -> bool:
         return bool(
             run["status"] == "partial" and run["stage"] == "convergence_check"
@@ -364,7 +375,7 @@ class Service:
         if automatic is None:
             automatic = config.mode != "mock"
         unchanged = 0
-        previous_calls = len(self.store.call_log(run_id))
+        previous_calls = sum(call["status"] == "ok" for call in self.store.call_log(run_id))
         # Historical budget pauses can be resumed through the same entry point.
         row = self.store.run(run_id)
         pause = self.resumable_pause(row, self.store.board(run_id), config)
@@ -380,11 +391,26 @@ class Service:
             pause = self.resumable_pause(row, self.store.board(run_id), config)
             if not pause or pause.kind not in {"calls", "tokens", "seconds"}:
                 return row
-            calls = len(self.store.call_log(run_id))
+            log = self.store.call_log(run_id)
+            failures = []
+            for call in reversed(log):
+                if call["status"] == "ok":
+                    break
+                failures.append(call)
+            if len(failures) >= 3 and all(
+                call["diagnostic"] in {"连接错误", "请求超时"} for call in failures[:3]
+            ):
+                saved = self.store.board(run_id)
+                saved.stop_reason = "模型接口连续连接失败或超时，已停止自动扩容。进度已保存，请待接口恢复后继续。"
+                with self.worker_lock():
+                    self.store.publish(run_id, row["revision"], "budget", saved, finish_partial=True)
+                self.store.activity(run_id, saved.stop_reason)
+                return self.store.run(run_id)
+            calls = sum(call["status"] == "ok" for call in log)
             unchanged = unchanged + 1 if calls == previous_calls else 0
             previous_calls = calls
             if unchanged >= 4:
-                self.store.activity(run_id, "自动恢复未产生新的模型请求，停止重试以避免空转。")
+                self.store.activity(run_id, "自动恢复未产生新的有效模型结果，停止重试以避免空转。")
                 return row
             options = self.automatic_budget_options(row, pause, config)
             if not options:
@@ -461,15 +487,17 @@ class Service:
                 ):
                     raise ValueError("请提高触发停机的上限后继续。")
             reopen_problem = recheck_coverage = reopen_conditional = review_reserve = reopen_signoff = False
+            recheck_practical = False
             if row["status"] == "partial":
                 saved = self.store.board(run_id, row["revision"])
+                recheck_practical = self.can_recheck_practical(row, saved, config)
                 reopen_problem = self.can_reopen_problem(row, saved)
                 recheck_coverage = self.can_recheck_coverage(row, saved)
                 reopen_conditional = self.can_reopen_conditional(row, saved)
                 review_reserve = self.can_review_reserve(row, saved)
                 reopen_signoff = self.can_reopen_signoff(row, saved)
             reopen_proposal = reopen_conditional or reopen_signoff
-            if not (reopen_problem or recheck_coverage or reopen_proposal or review_reserve or pause) and row["status"] not in {
+            if not (recheck_practical or reopen_problem or recheck_coverage or reopen_proposal or review_reserve or pause) and row["status"] not in {
                 "queued", "waiting_input", "failed", "interrupted",
             }:
                 raise ValueError("该运行已结束。")
@@ -483,7 +511,7 @@ class Service:
                 raise ValueError("演示决策仅用于模拟模式。")
             runner = ModelRunner(
                 self.store, run_id, config,
-                resuming=bool(pause or recheck_coverage or reopen_proposal or review_reserve)
+                resuming=bool(pause or recheck_practical or recheck_coverage or reopen_proposal or review_reserve)
                 or row["status"] in {"failed", "interrupted"},
             )
             try:
@@ -508,6 +536,18 @@ class Service:
                                 as_node="convergence_check",
                             )
                             snapshot = graph.get_state(graph_config)
+                    if recheck_practical:
+                        if (answer is not None or chat is not None or self.pending(snapshot) or snapshot.next
+                                or snapshot.values.get("revision") != row["revision"]):
+                            raise ValueError("未找到可重新核对非关键验证条件的检查点。")
+                        graph.update_state(
+                            graph_config, {"halt": False, "revise": False, "hard_repair": False,
+                                           "round_in_progress": False, "review_reserve": False,
+                                           "negotiation_budget_stop": False, "review_targets": []},
+                            as_node="review_revision",
+                        )
+                        snapshot = graph.get_state(graph_config)
+                        review_reserve = reopen_proposal = False
                     if reopen_problem and not snapshot.next and not self.pending(snapshot):
                         if answer is not None or chat is not None or snapshot.values.get("revision") != row["revision"]:
                             raise ValueError("请先重新打开当前任务的范围确认。")
