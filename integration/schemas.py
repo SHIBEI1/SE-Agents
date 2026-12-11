@@ -68,6 +68,7 @@ class RunConfig(Record):
     max_calls: int = Field(default=48, ge=1, le=MAX_MODEL_CALLS)
     max_tokens: int = Field(default=160_000, ge=1)
     max_seconds: int = Field(default=1800, ge=1)
+    project_file_timeout_seconds: int = Field(default=180, ge=30, le=600)
     auto_expand_budget: bool | None = None
     practical_review: bool | None = None
     max_output_tokens: int = Field(default=4096, ge=256, le=8192)

@@ -14,6 +14,7 @@ import time
 import tomllib
 from collections.abc import Callable, Sequence, Set
 from contextlib import ExitStack, suppress
+from html.parser import HTMLParser
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
 from pydantic import ConfigDict, Field, JsonValue, field_validator
@@ -121,6 +122,41 @@ class SourceFile(Record):
     content: str = Field(min_length=1, max_length=FILE_LIMIT)
 
 
+class ProjectRepairError(ModelError):
+    pass
+
+
+class SourceEdit(Record):
+    old: str = Field(min_length=1, max_length=4000)
+    new: str = Field(max_length=8000)
+
+
+class SourcePatch(Record):
+    edits: list[SourceEdit] = Field(min_length=1, max_length=8)
+
+
+def apply_source_patch(original: str, patch: SourcePatch) -> SourceFile:
+    spans = []
+    for index, edit in enumerate(patch.edits):
+        matches = original.count(edit.old)
+        if matches != 1:
+            raise ValueError(
+                f"edits[{index}].old 在原文件出现 {matches} 次，必须恰好一次。"
+                "请逐字复制原文件（包括缩进、引号和换行），并扩展上下文以保证唯一；不要改写 old。"
+            )
+        start = original.index(edit.old)
+        spans.append((start, start + len(edit.old), edit.new))
+    spans.sort()
+    if any(left[1] > right[0] for left, right in zip(spans, spans[1:])):
+        raise ValueError("补丁的修改范围相互重叠，请合并这些修改。")
+    updated = original
+    for start, end, replacement in reversed(spans):
+        updated = updated[:start] + replacement + updated[end:]
+    if updated == original:
+        raise ValueError("补丁未改变文件，请修复所列问题。")
+    return SourceFile(content=updated)
+
+
 class Finding(Record):
     path: Text
     issue: Text
@@ -209,6 +245,31 @@ def validate_source(path: str, source: SourceFile) -> None:
     if not content.strip() or "\x00" in content or len(content.encode("utf-8")) > FILE_LIMIT:
         raise ValueError(f"{path} 为空或超过单文件大小限制，请拆分实现。")
     extension = PurePosixPath(path).suffix.lower()
+    if extension in {".html", ".htm"}:
+        class DocumentCheck(HTMLParser):
+            def __init__(self):
+                super().__init__()
+                self.opened = set()
+                self.closed = set()
+                self.scripts = 0
+
+            def handle_starttag(self, tag, attrs):
+                self.opened.add(tag)
+                if tag == "script":
+                    self.scripts += 1
+
+            def handle_endtag(self, tag):
+                self.closed.add(tag)
+                if tag == "script":
+                    self.scripts -= 1
+
+        document = DocumentCheck()
+        document.feed(content)
+        if "html" in document.opened and not {"body", "html"} <= document.closed:
+            raise ValueError(f"{path} HTML 文档不完整，缺少 </body> 或 </html>。请输出完整紧凑页面，"
+                             "删除大型内嵌第三方库，使用浏览器原生能力；不能交付截断源码。")
+        if document.scripts:
+            raise ValueError(f"{path} 的 script 标签未闭合。请补全脚本，勿内嵌大型第三方库。")
     try:
         if extension == ".py":
             compile(content, path, "exec", dont_inherit=True)
@@ -314,8 +375,14 @@ def generate_files(
             payload["项目内相关源码"] = related_code
         key = prefix + f"file:{digest(payload)}"
         if saved := model.store.cached(model.run_id, key):
-            file_map[entry.path] = json.loads(saved)
-            return
+            try:
+                cached_content = json.loads(saved)
+                validate_source(entry.path, SourceFile(content=cached_content))
+            except ValueError:
+                model.store.activity(model.run_id, f"{entry.path} 的旧缓存不完整，重新生成当前文件。")
+            else:
+                file_map[entry.path] = cached_content
+                return
         stage("project_file")
         started = time.monotonic()
         model.store.activity(
@@ -336,8 +403,25 @@ def generate_files(
                     raise ValueError(f"README 启动处必须有一行 {STARTUP_MARKER}。")
 
         try:
+            if existing is not None and model.config.mode != "mock":
+                patch_payload = {
+                    "用户想法": idea, "用户确认的构建取舍": choices,
+                    "当前文件": entry.model_dump(), "原文件": existing, "修复意见": problems,
+                    "共享契约": plan.contracts, "依赖源码": dependency_code,
+                    "项目内相关源码": related_code,
+                }
+
+                def check_patch(patch: SourcePatch) -> None:
+                    check(apply_source_patch(existing, patch))
+
+                patch = model.run("project_patch", "tech", patch_payload, SourcePatch, check_patch)
+                result = apply_source_patch(existing, patch)
+                check(result)
+            else:
+                result = None
             try:
-                result = model.run("project_file", "tech", payload, SourceFile, check)
+                if result is None:
+                    result = model.run("project_file", "tech", payload, SourceFile, check)
             except ModelOutputTruncated:
                 payload["输出要求"] = (
                     "上次响应超出了输出长度。用紧凑实现完整交付当前文件，目标 4500 字符以内。"
@@ -354,7 +438,8 @@ def generate_files(
             )
             if isinstance(exc, BudgetLimit):
                 raise
-            error_type = BuildModelTimeout if isinstance(exc, BuildModelTimeout) else ModelError
+            error_type = (BuildModelTimeout if isinstance(exc, BuildModelTimeout)
+                          else ProjectRepairError if problems else ModelError)
             raise error_type(f"{action} {entry.path} 失败。{exc}") from exc
         content = result.content
         if entry.path == "README.md" and plan.acceptance:
@@ -442,7 +527,7 @@ def generate_files(
                     generate(entry, by_path[entry.path])
             if file_map != before:
                 notes = [f"{item.path}：{item.issue}" for item in review(2).findings]
-    except BuildModelTimeout:
+    except (BuildModelTimeout, ProjectRepairError):
         raise
     except (ModelError, ValueError) as exc:
         notes.insert(0, f"审查或修复未完成。{exc}")

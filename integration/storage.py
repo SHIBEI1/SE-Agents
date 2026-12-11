@@ -494,7 +494,8 @@ class Store:
                    VALUES(?, ?, ?, ?, ?, ?, 'pending')""",
                 (run_id, task, role, input_hash, prompt_hash, estimate),
             )
-            return int(cursor.lastrowid), min(120, remaining)
+            request_limit = config.project_file_timeout_seconds if task_name == "project_file" else 120
+            return int(cursor.lastrowid), min(request_limit, remaining)
 
     @staticmethod
     def _usage(db: sqlite3.Connection, run_id: str, tasks: tuple[str, ...] = ()) -> sqlite3.Row:
@@ -576,6 +577,10 @@ class Store:
                 (run_id, task),
             ).fetchone()
         return row["payload"] if row else None
+
+    def invalidate_cached(self, run_id: str, task: str, payload: str) -> None:
+        with self.connect(write=True) as db:
+            db.execute("DELETE FROM task_results WHERE run_id=? AND task=? AND payload=?", (run_id, task, payload))
 
     def cache(self, run_id: str, task: str, payload: str) -> None:
         with self.connect(write=True) as db:

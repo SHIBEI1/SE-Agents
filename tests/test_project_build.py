@@ -307,6 +307,7 @@ def test_confirmed_report_builds_project(tmp_path, monkeypatch, existing_directo
     def reply(*, messages, **kwargs):
         system, user = (message["content"] for message in messages)
         payload = json.loads(user.split("\n上次校验问题：", 1)[0])
+        is_patch = '"title":"SourcePatch"' in system
         if "澄清问题与建议默认值" in payload:
             phase = "project_probe"
         elif "当前文件" in payload:
@@ -318,7 +319,10 @@ def test_confirmed_report_builds_project(tmp_path, monkeypatch, existing_directo
         if phase == "project_probe":
             assert payload["已确认报告"] == original.technical_report.sections
         else:
-            assert payload["已确认报告"] == report
+            if is_patch:
+                assert "已确认报告" not in payload
+            else:
+                assert payload["已确认报告"] == report
             if existing_directory:
                 assert "由前台确认后发送" in payload["用户确认的构建取舍"][0]
         if phase == "project_probe":
@@ -381,7 +385,8 @@ def test_confirmed_report_builds_project(tmp_path, monkeypatch, existing_directo
                     "    def test_total(self):\n"
                     "        self.assertEqual(total([300, 650]), 950)\n"
                 )
-            value = {"content": body, "note": "可忽略的附加说明"}
+            value = ({"edits": [{"old": "return prices[0]", "new": "return sum(prices)"}]}
+                     if is_patch else {"content": body, "note": "可忽略的附加说明"})
         else:
             assert phase == "project_review" and "你是质疑者" in system
             review_rounds.append(payload["审查轮次"])
@@ -615,3 +620,81 @@ def test_manifest_error_feedback_keeps_the_actionable_validator_message():
         Plan.model_validate({"contracts": "有效契约", "files": None})
     message = validation_detail(caught.value)
     assert "files" in message and "JSON 数组" in message and "dependencies" in message
+
+
+def test_source_patch_applies_disjoint_edits_without_rewriting_other_code():
+    from assignment3.project import SourcePatch, apply_source_patch
+
+    original = "def total(prices):\n    return prices[0]\n\n# 保留其他功能\nlimit = 5\n"
+    patch = SourcePatch(edits=[{"old": "return prices[0]", "new": "return sum(prices)"},
+                               {"old": "limit = 5", "new": "limit = 10"}])
+    output = apply_source_patch(original, patch)
+    validate_source("app.py", output)
+    assert output.content == original.replace("prices[0]", "sum(prices)").replace("limit = 5", "limit = 10")
+    assert "# 保留其他功能" in output.content
+
+
+@pytest.mark.parametrize("edits", [
+    [{"old": "missing", "new": "fix"}],
+    [{"old": "a", "new": "x"}],
+    [{"old": "abc", "new": "x"}, {"old": "bc", "new": "y"}],
+    [{"old": "abc", "new": "abc"}],
+])
+def test_source_patch_rejects_stale_ambiguous_overlapping_and_noop_edits(edits):
+    from assignment3.project import SourcePatch, apply_source_patch
+
+    with pytest.raises(ValueError):
+        apply_source_patch("abc\na", SourcePatch(edits=edits))
+
+
+def test_source_patch_preserves_syntax_checks():
+    from assignment3.project import SourcePatch, apply_source_patch
+
+    source = apply_source_patch("value = 1\n", SourcePatch(edits=[{"old": "1", "new": "'"}]))
+    with pytest.raises(ValueError, match="语法错误"):
+        validate_source("app.py", source)
+
+
+@pytest.mark.parametrize("content", [
+    "<!DOCTYPE html><html><body><script>function f(){",
+    "<html><body><script>const a=1;</body></html>",
+])
+def test_incomplete_html_is_not_a_successful_source_file(content):
+    with pytest.raises(ValueError, match="不完整|未闭合"):
+        validate_source("index.html", SourceFile(content=content))
+
+
+def test_complete_html_keeps_inline_application_logic():
+    validate_source("index.html", SourceFile(content=
+        "<!doctype html><html><body><button>点餐</button><script>const a=1;</script></body></html>"))
+
+
+def test_old_incomplete_html_cache_is_replaced_and_then_reused(tmp_path, monkeypatch):
+    service = Service(tmp_path)
+    config = RunConfig()
+    run = service.create("旧 HTML 缓存恢复", config)
+    service.store.begin(run)
+    bodies = iter(["<html><body><script>function broken(){", "<html><body>点餐<script>const a=1;</script></body></html>"])
+    monkeypatch.setattr(models, "mock_reply", lambda *args: {"content": next(bodies)})
+    runner = ModelRunner(service.store, run, config, resuming=True)
+    runner.run("project_file", "tech", {}, SourceFile)
+    def check(output):
+        validate_source("index.html", output)
+    repaired = runner.run("project_file", "tech", {}, SourceFile, check)
+    reused = runner.run("project_file", "tech", {}, SourceFile, check)
+    assert repaired == reused and "broken" not in repaired.content
+    assert len(service.store.call_log(run)) == 2
+
+
+def test_file_generation_deadline_is_bounded_by_remaining_task_budget(tmp_path):
+    service = Service(tmp_path)
+    config = RunConfig(max_seconds=300)
+    run = service.create("完整源码请求预算", config)
+    service.store.begin(run)
+    _, timeout = service.store.reserve(run, "project_file:tech:1", "tech", "1", "1", 1, config)
+    assert timeout == 180
+    _, normal = service.store.reserve(run, "project_plan:tech:2", "tech", "2", "2", 1, config)
+    assert normal == 120
+    _, remaining = service.store.reserve(run, "project_file:tech:3", "tech", "3", "3", 1,
+                                         config.model_copy(update={"max_seconds": 10}))
+    assert 0 < remaining <= 10

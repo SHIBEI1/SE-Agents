@@ -56,6 +56,7 @@ STAGES = {
     "project_clarify": "确认实现方向",
     "project_review_clarify": "确认构建中的取舍",
     "project_file": "生成项目文件",
+    "project_patch": "局部修订项目文件",
     "project_review": "审查项目实现",
     "project_verify": "运行项目验收",
     "project_runtime_repair": "定位运行失败并规划修复",
