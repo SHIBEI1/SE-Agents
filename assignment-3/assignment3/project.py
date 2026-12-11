@@ -203,15 +203,17 @@ def generate_test_parts(
     }
     context = {"当前文件": entry.model_dump(), "共享契约": contracts, "依赖源码": compact,
                "用户确认的构建取舍": choices}
+    outline_context = context.copy()
     if repair_context:
-        context["上次测试及失败原因"] = repair_context
+        outline_context["上次测试及失败原因"] = repair_context
+
     def check_outline(value):
         check_javascript(entry.path, value.setup)
         if verify_locally:
             model.store.check_cancel(model.run_id)
             check_test_setup(entry, value.setup, dependencies)
 
-    outline = model.run("project_test_outline", "tech", context, TestFilePlan, check_outline)
+    outline = model.run("project_test_outline", "tech", outline_context, TestFilePlan, check_outline)
 
     def generate(case):
         def check(part):
