@@ -168,7 +168,9 @@ class ModelRunner:
             "revise_option_design", "hard_block_review", "signoff",
         }
         cached = self.store.cached(self.run_id, task)
-        if cached is not None and file_stage and validate:
+        if cached is not None and phase in {
+            "project_file", "project_patch", "project_html_tail", "project_test_outline", "project_test_case",
+        } and validate:
             try:
                 validate(schema.model_validate_json(cached))
             except ValueError:

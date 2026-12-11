@@ -46,12 +46,22 @@ class HttpCheck(Record):
 
 class RuntimeAcceptance(Record):
     runtime: Literal["python", "node"] = "node"
-    surface: Literal["web", "api"]
+    surface: Literal["web", "api", "static"]
     entry: Text
     tests: list[str] = Field(min_length=1, max_length=10)
-    checks: list[HttpCheck] = Field(min_length=2, max_length=16)
+    checks: list[HttpCheck] = Field(default_factory=list, max_length=16)
+
+    @model_validator(mode="after")
+    def required_checks(self):
+        if self.surface != "static" and len(self.checks) < 2:
+            raise ValueError("HTTP 验收至少需要两个检查。")
+        if self.surface == "static" and (self.runtime != "node" or self.checks):
+            raise ValueError("静态网页验收仅运行 Node.js 测试，不使用 HTTP 检查。")
+        return self
 
     def startup_args(self) -> list[str]:
+        if self.surface == "static":
+            raise ValueError("静态网页直接在浏览器打开，没有服务端启动命令。")
         path = PurePosixPath(self.entry)
         module = path.with_suffix("").parts
         if (
@@ -97,7 +107,8 @@ class RuntimeAcceptance(Record):
 
 def validate_runtime_plan(plan: RuntimeAcceptance, paths: set[str]) -> None:
     python = plan.runtime == "python"
-    suffixes = (".py",) if python else (".js", ".cjs", ".mjs")
+    suffixes = ((".html", ".htm") if plan.surface == "static"
+                else (".py",) if python else (".js", ".cjs", ".mjs"))
     language = "Python" if python else "JavaScript"
     if plan.entry not in paths or not plan.entry.endswith(suffixes):
         candidates = "、".join(sorted(paths - set(plan.tests)))
@@ -105,12 +116,15 @@ def validate_runtime_plan(plan: RuntimeAcceptance, paths: set[str]) -> None:
             f"acceptance.entry={plan.entry!r} 必须是 files 中的 {language} 启动文件路径。"
             f"请核对文件清单（{candidates}），填写相对路径。"
         )
-    pattern = r"(?:^|/)test_[^/]+\.py$" if python else r"\.test\.(?:js|cjs|mjs)$"
+    pattern = (r"(?:^|/)test_[^/]+\.py$" if python else
+               r"(?:\.test\.(?:js|cjs|mjs)$|(?:^|/)test_[^/]+\.(?:js|cjs|mjs)$)")
     if any(path not in paths or not re.search(pattern, path) for path in plan.tests):
         naming = "test_*.py" if python else "*.test.js、*.test.cjs 或 *.test.mjs"
         raise ValueError(f"测试须引用文件清单中的 {naming}，且每个文件只列一次。")
     if len(set(plan.tests)) != len(plan.tests):
         raise ValueError("测试文件路径不得重复。")
+    if plan.surface == "static":
+        return
     if any(
         not step.path.startswith("/") or step.path.startswith(("//", "/\\")) for step in plan.checks
     ):
@@ -196,7 +210,7 @@ def verify_project(
     try:
         validate_runtime_plan(plan, set(files))
         if not python:
-            package = json.loads(files["package.json"])
+            package = json.loads(files.get("package.json", "{}") if plan.surface == "static" else files["package.json"])
             if not isinstance(package, dict) or any(
                 package.get(key)
                 for key in (
@@ -273,7 +287,6 @@ def verify_project(
                     *[f"./{path}" for path in plan.tests],
                 ]
             )
-            entry_command = plan.startup_args()
             entry_prefix = [sys.executable, "-X", "utf8", "-S", "-u"] if python else args
             tick = time.monotonic()
             model.store.activity(
@@ -307,8 +320,15 @@ def verify_project(
                 model.run_id, "项目自动化测试通过", time.monotonic() - tick,
                 kind="check", state="passed", subject="自动化测试",
             )
+            if plan.surface == "static":
+                return ProjectAcceptance(
+                    status="passed",
+                    summary="静态网页的 Node.js 自动化测试通过；浏览器交互与实际打印仍需人工验证。",
+                    output="\n\n".join(logs)[-12000:], elapsed=time.monotonic() - started,
+                )
 
             startup = f"按 README 启动：{plan.startup_command()}"
+            entry_command = plan.startup_args()
             model.store.activity(model.run_id, startup, kind="check", state="running", subject="启动")
             logs.append(startup)
             logs.append("验收环境通过 HOST、PORT 和 DB_PATH 指定监听地址、端口和独立数据库。")

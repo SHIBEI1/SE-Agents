@@ -1,4 +1,5 @@
 import json
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -171,6 +172,33 @@ if __name__ == '__main__':
     plan.checks[1].capture["note"] = "$.notes[-1]"
     with pytest.raises(ValueError, match="JSON 字段点路径"):
         validate_runtime_plan(plan, set(files))
+
+
+@pytest.mark.skipif(not shutil.which("node"), reason="requires Node.js")
+@pytest.mark.parametrize("expected_text, expected_status", [("借书", "passed"), ("还书", "failed")])
+def test_static_acceptance_runs_real_tests_without_inventing_http(tmp_path, monkeypatch, expected_text, expected_status):
+    service = Service(tmp_path)
+    config = RunConfig()
+    run = service.create("静态图书馆页面", config)
+    monkeypatch.setenv("MODEL_API_KEY", "must-not-reach-tests")
+    files = {
+        "index.html": "<html><body><button>借书</button></body></html>",
+        "tests/test_library.js": (
+            "const {test} = require('node:test');\n"
+            "const assert = require('node:assert/strict');\n"
+            "const {readFileSync} = require('node:fs');\n"
+            f"test('借书入口', () => assert.ok(readFileSync('index.html','utf8').includes('{expected_text}')));\n"
+            "test('凭据隔离', () => assert.equal(process.env.MODEL_API_KEY, undefined));\n"
+        ),
+    }
+    plan = RuntimeAcceptance(runtime="node", surface="static", entry="index.html", tests=["tests/test_library.js"])
+    result = verify_project(ModelRunner(service.store, run, config), files, plan, enabled=True)
+    if result.status == "not_run":
+        pytest.skip(result.summary)
+    assert result.status == expected_status, result.output
+    assert "not ok" in result.output if expected_status == "failed" else "# pass 2" in result.output
+    assert "HTTP" not in result.summary
+    assert not any(event["subject"] == "启动" for event in service.store.activities(run))
 
 
 @pytest.mark.parametrize("entry", ["./src/server.js", "node src/server.js", r"src\server.js"])
@@ -350,7 +378,7 @@ def test_confirmed_report_builds_project(tmp_path, monkeypatch, existing_directo
             attempts_by_path[path] = attempts_by_path.get(path, 0) + 1
             if path == "app.py":
                 if payload["修复意见"]:
-                    assert payload["原文件"] == "def total(prices):\n    return prices[0]\n"
+                    assert payload["原文件"] == "1: def total(prices):\n2:     return prices[0]"
                     if existing_directory:
                         assert "最早的订单排在前面" in payload["修复意见"][1]
                         if attempts_by_path[path] == 2:
@@ -385,7 +413,7 @@ def test_confirmed_report_builds_project(tmp_path, monkeypatch, existing_directo
                     "    def test_total(self):\n"
                     "        self.assertEqual(total([300, 650]), 950)\n"
                 )
-            value = ({"edits": [{"old": "return prices[0]", "new": "return sum(prices)"}]}
+            value = ({"edits": [{"start_line": 2, "end_line": 2, "new": "    return sum(prices)"}]}
                      if is_patch else {"content": body, "note": "可忽略的附加说明"})
         else:
             assert phase == "project_review" and "你是质疑者" in system
@@ -626,8 +654,8 @@ def test_source_patch_applies_disjoint_edits_without_rewriting_other_code():
     from assignment3.project import SourcePatch, apply_source_patch
 
     original = "def total(prices):\n    return prices[0]\n\n# 保留其他功能\nlimit = 5\n"
-    patch = SourcePatch(edits=[{"old": "return prices[0]", "new": "return sum(prices)"},
-                               {"old": "limit = 5", "new": "limit = 10"}])
+    patch = SourcePatch(edits=[{"start_line": 2, "end_line": 2, "new": "    return sum(prices)"},
+                               {"start_line": 5, "end_line": 5, "new": "limit = 10"}])
     output = apply_source_patch(original, patch)
     validate_source("app.py", output)
     assert output.content == original.replace("prices[0]", "sum(prices)").replace("limit = 5", "limit = 10")
@@ -635,12 +663,14 @@ def test_source_patch_applies_disjoint_edits_without_rewriting_other_code():
 
 
 @pytest.mark.parametrize("edits", [
-    [{"old": "missing", "new": "fix"}],
-    [{"old": "a", "new": "x"}],
-    [{"old": "abc", "new": "x"}, {"old": "bc", "new": "y"}],
-    [{"old": "abc", "new": "abc"}],
+    [{"start_line": 0, "end_line": 1, "new": "fix"}],
+    [{"start_line": 2, "end_line": 3, "new": "x"}],
+    [{"start_line": 2, "end_line": 1, "new": "x"}],
+    [{"start_line": 1, "end_line": 2, "new": "x"}, {"start_line": 2, "end_line": 2, "new": "y"}],
+    [{"start_line": 1, "end_line": 1, "new": "abc"}],
+    [{"start_line": "1", "end_line": 1, "new": "x"}],
 ])
-def test_source_patch_rejects_stale_ambiguous_overlapping_and_noop_edits(edits):
+def test_source_patch_rejects_invalid_overlapping_and_noop_ranges(edits):
     from assignment3.project import SourcePatch, apply_source_patch
 
     with pytest.raises(ValueError):
@@ -650,9 +680,50 @@ def test_source_patch_rejects_stale_ambiguous_overlapping_and_noop_edits(edits):
 def test_source_patch_preserves_syntax_checks():
     from assignment3.project import SourcePatch, apply_source_patch
 
-    source = apply_source_patch("value = 1\n", SourcePatch(edits=[{"old": "1", "new": "'"}]))
+    source = apply_source_patch("value = 1\n", SourcePatch(edits=[{"start_line": 1, "end_line": 1, "new": "value = '"}]))
     with pytest.raises(ValueError, match="语法错误"):
         validate_source("app.py", source)
+
+
+def test_source_patch_keeps_untouched_crlf_and_no_final_newline():
+    from assignment3.project import SourcePatch, apply_source_patch
+
+    source = "first\r\nsecond\r\nthird"
+    patch = SourcePatch(edits=[{"start_line": 2, "end_line": 2, "new": "middle"}])
+    assert apply_source_patch(source, patch).content == "first\r\nmiddle\r\nthird"
+    deletion = SourcePatch(edits=[{"start_line": 2, "end_line": 2, "new": ""}])
+    assert apply_source_patch(source, deletion).content == "first\r\nthird"
+
+
+@pytest.mark.skipif(not shutil.which("node"), reason="requires Node.js")
+@pytest.mark.parametrize("path, body", [
+    ("app.js", "function bad() {"),
+    ("app.html", "<html><body><script>function bad() {</script></body></html>"),
+])
+def test_source_rejects_javascript_truncated_inside_closed_html(path, body):
+    with pytest.raises(ValueError, match="JavaScript 语法错误"):
+        validate_source(path, SourceFile(content=body))
+
+
+def test_invalid_cached_patch_is_regenerated_with_current_validator(tmp_path, monkeypatch):
+    from assignment3.project import SourcePatch, apply_source_patch
+
+    service = Service(tmp_path)
+    config = RunConfig()
+    run = service.create("缓存补丁迁移", config)
+    service.store.begin(run)
+    replies = iter([
+        {"edits": [{"start_line": 99, "end_line": 99, "new": "value = 2"}]},
+        {"edits": [{"start_line": 1, "end_line": 1, "new": "value = 2"}]},
+    ])
+    monkeypatch.setattr(models, "mock_reply", lambda *args: next(replies))
+    runner = ModelRunner(service.store, run, config)
+    payload = {"原文件": "1: value = 1"}
+    runner.run("project_patch", "tech", payload, SourcePatch)
+    result = runner.run("project_patch", "tech", payload, SourcePatch,
+                        lambda patch: apply_source_patch("value = 1\n", patch))
+    assert apply_source_patch("value = 1\n", result).content == "value = 2\n"
+    assert len(service.store.call_log(run)) == 2
 
 
 @pytest.mark.parametrize("content", [
@@ -730,7 +801,7 @@ def test_incomplete_html_recovers_only_the_missing_script_tail(tmp_path):
             elif phase == "project_test_outline":
                 answer = {"setup": "", "cases": [{"name": "smoke", "goal": "测试界面"}]}
             elif phase == "project_test_case":
-                answer = {"content": "// test case"}
+                answer = {"content": "test('smoke',()=>{});"}
             elif phase == "project_file":
                 assert payload["当前文件"]["path"] != "index.html"
                 answer = {"content": "// test\n" if payload["当前文件"]["path"].endswith(".js") else "# 启动说明"}
@@ -796,6 +867,51 @@ def test_chunked_test_generation_resumes_only_the_failed_group(tmp_path, monkeyp
     assert seen.count(("project_test_case", "first")) == 1
     assert seen.count(("project_test_case", "second")) == 2
     assert "test('first'" in source.content and "test('second'" in source.content
+
+
+def test_existing_javascript_tests_are_also_repaired_in_groups(tmp_path):
+    service = Service(tmp_path)
+    run_id = service.create("修复测试环境", RunConfig())
+    calls = []
+
+    class Runner:
+        store = service.store
+        config = SimpleNamespace(mode="api", concurrency=1)
+
+        def __init__(self):
+            self.run_id = run_id
+
+        def run(self, phase, role, payload, schema, validate=None):
+            calls.append((phase, payload))
+            if phase == "project_plan":
+                answer = {"contracts": "借书按钮可点击", "files": [
+                    {"path": path, "purpose": path, "dependencies": deps} for path, deps in [
+                        ("index.html", []), ("tests/test_library.js", ["index.html"]), ("README.md", []),
+                    ]
+                ]}
+            elif phase == "project_test_outline":
+                answer = {"setup": "import {test} from 'node:test';", "cases": [{"name": "借书", "goal": "验证借书"}]}
+            elif phase == "project_test_case":
+                answer = {"content": "test('借书',()=>{});"}
+            elif phase == "project_file":
+                answer = {"content": "<html><body>借书</body></html>" if payload["当前文件"]["path"] == "index.html" else "# 使用"}
+            else:
+                assert phase == "project_review"
+                answer = {"findings": [{"path": "tests/test_library.js", "issue": "DOM 模拟缺少事件接口"}]
+                          if payload["审查轮次"] == 1 else []}
+            result = schema.model_validate(answer)
+            if validate:
+                validate(result)
+            return result
+
+    files, _, _, _ = generate_files(Runner(), "借书系统", "已确认方案", verify_locally=False)
+    outlines = [payload for phase, payload in calls if phase == "project_test_outline"]
+    assert len(outlines) == 2
+    repair = outlines[1]["上次测试及失败原因"]
+    assert repair["修复意见"] == ["DOM 模拟缺少事件接口"]
+    assert "test('借书'" in repair["原测试"]
+    assert not any(phase == "project_patch" for phase, _ in calls)
+    assert "test('借书'" in files["tests/test_library.js"]
 
 
 def test_invalid_test_setup_does_not_start_case_generation(tmp_path, monkeypatch):

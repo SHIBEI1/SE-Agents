@@ -28,6 +28,7 @@ from assignment3.acceptance import (
     validate_runtime_plan,
     verify_project,
 )
+from integration import prompts
 from integration.models import BuildModelTimeout, ModelError, ModelOutputTruncated, ModelRunner
 from integration.schemas import (
     DesignQuestion,
@@ -156,7 +157,10 @@ def check_javascript(path: str, content: str) -> None:
             raise ValueError(f"{path} JavaScript 语法错误：{result.stderr[:1200]}")
 
 
-def generate_test_parts(model: ModelRunner, entry: PlannedFile, dependencies: dict, contracts, choices) -> SourceFile:
+def generate_test_parts(
+    model: ModelRunner, entry: PlannedFile, dependencies: dict, contracts, choices,
+    *, repair_context: dict | None = None,
+) -> SourceFile:
     compact = {
         path: re.sub(r"<style\b[^>]*>.*?</style\s*>", "<!-- 样式省略，交互逻辑保留 -->", source,
                      flags=re.IGNORECASE | re.DOTALL) if path.endswith((".html", ".htm")) else source
@@ -164,11 +168,15 @@ def generate_test_parts(model: ModelRunner, entry: PlannedFile, dependencies: di
     }
     context = {"当前文件": entry.model_dump(), "共享契约": contracts, "依赖源码": compact,
                "用户确认的构建取舍": choices}
+    if repair_context:
+        context["上次测试及失败原因"] = repair_context
     outline = model.run("project_test_outline", "tech", context, TestFilePlan,
                         lambda value: check_javascript(entry.path, value.setup))
 
     def generate(case):
         def check(part):
+            if not re.search(r"\b(?:test|it|describe)\s*\(", part.content):
+                raise ValueError("每组必须包含实际注册的 test()/it()/describe() 测试，不能仅返回辅助函数或说明。")
             check_javascript(entry.path, outline.setup + "\n{\n" + part.content + "\n}\n")
         part = model.run("project_test_case", "tech", {
             **context, "公共准备代码": outline.setup, "本组测试": case.model_dump(),
@@ -207,7 +215,8 @@ class ProjectRepairError(ModelError):
 
 
 class SourceEdit(Record):
-    old: str = Field(min_length=1, max_length=4000)
+    start_line: int = Field(ge=1, strict=True)
+    end_line: int = Field(ge=1, strict=True)
     new: str = Field(max_length=8000)
 
 
@@ -216,16 +225,19 @@ class SourcePatch(Record):
 
 
 def apply_source_patch(original: str, patch: SourcePatch) -> SourceFile:
+    lines = original.splitlines(keepends=True)
     spans = []
     for index, edit in enumerate(patch.edits):
-        matches = original.count(edit.old)
-        if matches != 1:
+        if not 1 <= edit.start_line <= edit.end_line <= len(lines):
             raise ValueError(
-                f"edits[{index}].old 在原文件出现 {matches} 次，必须恰好一次。"
-                "请逐字复制原文件（包括缩进、引号和换行），并扩展上下文以保证唯一；不要改写 old。"
+                f"edits[{index}] 行号无效：须满足 1 <= start_line <= end_line <= {len(lines)}。"
             )
-        start = original.index(edit.old)
-        spans.append((start, start + len(edit.old), edit.new))
+        start = sum(map(len, lines[:edit.start_line - 1]))
+        end = sum(map(len, lines[:edit.end_line]))
+        replacement = edit.new
+        if replacement and lines[edit.end_line - 1].endswith("\n") and not replacement.endswith("\n"):
+            replacement += "\r\n" if lines[edit.end_line - 1].endswith("\r\n") else "\n"
+        spans.append((start, end, replacement))
     spans.sort()
     if any(left[1] > right[0] for left, right in zip(spans, spans[1:])):
         raise ValueError("补丁的修改范围相互重叠，请合并这些修改。")
@@ -305,7 +317,7 @@ def validate_plan(plan: Plan) -> None:
     if "README.md" not in previous_paths:
         raise ValueError("文件计划缺少 README.md。")
     if plan.acceptance:
-        if plan.acceptance.runtime == "node" and "package.json" not in previous_paths:
+        if plan.acceptance.runtime == "node" and plan.acceptance.surface != "static" and "package.json" not in previous_paths:
             raise ValueError("Node.js 验收需要 package.json。")
         validate_runtime_plan(plan.acceptance, previous_paths)
     if not any(
@@ -332,16 +344,30 @@ def validate_source(path: str, source: SourceFile) -> None:
                 self.opened = set()
                 self.closed = set()
                 self.scripts = 0
+                self.inline = []
+                self.current_script = None
 
             def handle_starttag(self, tag, attrs):
                 self.opened.add(tag)
                 if tag == "script":
                     self.scripts += 1
+                    attrs = dict(attrs)
+                    if not attrs.get("src") and attrs.get("type", "").lower() in {
+                        "", "module", "text/javascript", "application/javascript",
+                    }:
+                        self.current_script = []
+
+            def handle_data(self, data):
+                if self.current_script is not None:
+                    self.current_script.append(data)
 
             def handle_endtag(self, tag):
                 self.closed.add(tag)
                 if tag == "script":
                     self.scripts -= 1
+                    if self.current_script is not None:
+                        self.inline.append("".join(self.current_script))
+                        self.current_script = None
 
         document = DocumentCheck()
         document.feed(content)
@@ -350,6 +376,10 @@ def validate_source(path: str, source: SourceFile) -> None:
                              "删除大型内嵌第三方库，使用浏览器原生能力；不能交付截断源码。")
         if document.scripts:
             raise ValueError(f"{path} 的 script 标签未闭合。请补全脚本，勿内嵌大型第三方库。")
+        for index, script in enumerate(document.inline, 1):
+            check_javascript(f"{path} 内联脚本 {index}", script)
+    if extension in {".js", ".mjs", ".cjs"}:
+        check_javascript(path, content)
     try:
         if extension == ".py":
             compile(content, path, "exec", dont_inherit=True)
@@ -421,6 +451,8 @@ def generate_files(
                 model.run_id, entry.purpose, kind="file_plan", state="queued", subject=entry.path,
             )
     entries = {entry.path: entry for entry in plan.files}
+    startup_command = (plan.acceptance.startup_command()
+                       if plan.acceptance and plan.acceptance.surface != "static" else None)
     stdlib_only = verify_locally and plan.acceptance is not None and plan.acceptance.runtime == "python"
     local_modules = {
         PurePosixPath(path).parts[0].removesuffix(".py")
@@ -444,7 +476,7 @@ def generate_files(
             "用户确认的构建取舍": choices,
             "共享契约": plan.contracts,
             "独立验收约定": plan.acceptance.model_dump() if plan.acceptance else None,
-            "README 启动命令": plan.acceptance.startup_command() if plan.acceptance else None,
+            "README 启动命令": startup_command,
             "文件清单": {path: item.purpose for path, item in entries.items()},
             "当前文件": entry.model_dump(),
             "依赖源码": dependency_code,
@@ -463,7 +495,7 @@ def generate_files(
             except ValueError:
                 if isinstance(cached_content, str):
                     html_prefix = incomplete_html_prefix(entry.path, cached_content)
-                model.store.activity(model.run_id, f"{entry.path} 的旧缓存不完整，重新生成当前文件。")
+                model.store.activity(model.run_id, f"{entry.path} 的旧缓存未通过当前校验，重新生成当前文件。")
             else:
                 file_map[entry.path] = cached_content
                 return
@@ -482,7 +514,7 @@ def generate_files(
                 validate_python_imports(entry.path, output.content, local_modules)
             if other_size + len(output.content.encode("utf-8")) > PROJECT_LIMIT:
                 raise ValueError("项目源码超过大小上限。请精简当前文件，同时保持完整功能。")
-            if entry.path == "README.md" and plan.acceptance:
+            if entry.path == "README.md" and startup_command:
                 if output.content.splitlines().count(STARTUP_MARKER) != 1:
                     raise ValueError(f"README 启动处必须有一行 {STARTUP_MARKER}。")
 
@@ -490,8 +522,10 @@ def generate_files(
             js_test = (entry.path.endswith((".js", ".mjs", ".cjs"))
                        and (set(PurePosixPath(entry.path).parts[:-1]) & {"test", "tests", "__tests__"}
                             or ".test." in entry.path))
-            if existing is None and js_test and model.config.mode != "mock":
-                result = generate_test_parts(model, entry, dependency_code, plan.contracts, choices)
+            if js_test and model.config.mode != "mock":
+                repair_context = {"原测试": existing, "修复意见": problems} if existing is not None else None
+                result = generate_test_parts(model, entry, dependency_code, plan.contracts, choices,
+                                             repair_context=repair_context)
             elif html_prefix is not None and model.config.mode != "mock":
                 tail_payload = {
                     "已保留的完整界面": html_prefix, "当前文件": entry.model_dump(),
@@ -506,7 +540,9 @@ def generate_files(
             elif existing is not None and model.config.mode != "mock":
                 patch_payload = {
                     "用户想法": idea, "用户确认的构建取舍": choices,
-                    "当前文件": entry.model_dump(), "原文件": existing, "修复意见": problems,
+                    "当前文件": entry.model_dump(),
+                    "原文件": "\n".join(f"{index}: {line}" for index, line in enumerate(existing.splitlines(), 1)),
+                    "修复意见": problems,
                     "共享契约": plan.contracts, "依赖源码": dependency_code,
                     "项目内相关源码": related_code,
                 }
@@ -542,8 +578,8 @@ def generate_files(
                           else ProjectRepairError if problems else ModelError)
             raise error_type(f"{action} {entry.path} 失败。{exc}") from exc
         content = result.content
-        if entry.path == "README.md" and plan.acceptance:
-            command = plan.acceptance.startup_command()
+        if entry.path == "README.md" and startup_command:
+            command = startup_command
             windows = (
                 "\n\nWindows 下可将 `python3` 换成 `python`，请使用 Python 3.11 或更高版本。"
                 if plan.acceptance.runtime == "python"
@@ -586,7 +622,7 @@ def generate_files(
             "源码": file_map,
             "审查轮次": round_number,
         }
-        key = prefix + f"review:{digest(payload)}"
+        key = prefix + f"review:{digest([payload, prompts.TASKS['project_review']])}"
         if saved := model.store.cached(model.run_id, key):
             return schema.model_validate_json(saved)
         stage("project_review")
@@ -633,12 +669,22 @@ def generate_files(
         notes.insert(0, f"审查或修复未完成。{exc}")
         model.store.activity(model.run_id, notes[0], kind="review", state="failed")
 
+    runtime_plan = plan.acceptance
+    # Old static-page plans have no HTTP contract. Still run their delivered tests
+    # when local verification was requested, without inventing a server or API.
+    if runtime_plan is None:
+        pages = [path for path in file_map if path.endswith((".html", ".htm"))]
+        tests = [path for path in file_map
+                 if re.search(r"(?:\.test\.(?:js|cjs|mjs)$|(?:^|/)test_[^/]+\.(?:js|cjs|mjs)$)", path)]
+        if pages and tests:
+            runtime_plan = RuntimeAcceptance(runtime="node", surface="static", entry=pages[0], tests=tests)
+
     def verify(label: str) -> ProjectAcceptance:
-        key = prefix + f"verify:{digest([label, file_map])}"
+        key = prefix + f"verify:{digest([label, file_map, runtime_plan.model_dump() if runtime_plan else None])}"
         if saved := model.store.cached(model.run_id, key):
             return ProjectAcceptance.model_validate_json(saved)
         stage("project_verify")
-        outcome = verify_project(model, file_map, plan.acceptance, verify_locally)
+        outcome = verify_project(model, file_map, runtime_plan, verify_locally)
         model.store.activity(
             model.run_id, outcome.summary, outcome.elapsed, kind="acceptance",
             state=outcome.status, subject=label,
@@ -654,13 +700,13 @@ def generate_files(
             repair_input = {
                 "共享契约": plan.contracts,
                 "用户确认的构建取舍": list(choices),
-                "验收约定": plan.acceptance.model_dump(),
+                "验收约定": runtime_plan.model_dump(),
                 "文件清单": list(file_map),
                 "源码": file_map,
                 "验收日志": acceptance.output,
-                "固定测试入口": plan.acceptance.tests,
+                "固定测试入口": runtime_plan.tests,
             }
-            key = prefix + f"runtime_repair:{digest(repair_input)}"
+            key = prefix + f"runtime_repair:{digest([repair_input, prompts.TASKS['project_runtime_repair']])}"
             if saved := model.store.cached(model.run_id, key):
                 repair = Review.model_validate_json(saved)
             else:
@@ -673,7 +719,7 @@ def generate_files(
             # Always revisit project tests named in a traceback, including setup errors
             # that the model may otherwise classify as an application defect.
             failure_paths = re.findall(r'(?m)^\s*File "([^"]+)", line \d+', acceptance.output)
-            for path in plan.acceptance.tests:
+            for path in runtime_plan.tests:
                 if (
                     any(name.replace("\\", "/").endswith("/" + path) for name in failure_paths)
                     or f"{path} 没有实际运行的测试用例" in acceptance.output
@@ -702,8 +748,9 @@ def generate_files(
     contract = json.dumps(
         {
             "contracts": plan.contracts,
-            "acceptance": plan.acceptance.model_dump() if plan.acceptance else None,
-            "startup_command": plan.acceptance.startup_command() if plan.acceptance else None,
+            "acceptance": runtime_plan.model_dump() if runtime_plan else None,
+            "startup_command": (runtime_plan.startup_command()
+                                if runtime_plan and runtime_plan.surface != "static" else None),
             "user_decisions": choices,
         },
         ensure_ascii=False,

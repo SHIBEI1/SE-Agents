@@ -55,6 +55,8 @@ se-agents start examples/campus-study.md --workflow full
 
 小型网页和 API 项目默认使用 Python 标准库及 SQLite。构建时可启用本机验收，工作台复用现有 Python 运行项目测试和 HTTP 业务检查。用户明确指定的技术栈仍按需求实现。
 
+纯静态网页项目启用本机验收后，会使用 Node.js 22.18+ 执行交付的 `node:test` 测试，不会额外创建后端服务。测试失败会依据真实日志进行有限次数的修复；浏览器布局和实体打印仍需手动检查。JavaScript 测试按小组生成并单独保存，继续构建可复用已完成的分组。源码修订采用带行号的局部补丁，写入前检查 JavaScript 及 HTML 内联脚本语法。
+
 Windows、macOS 和 Linux 的完整安装和 API 配置步骤见 [使用说明](使用说明.md)。每台电脑在项目目录执行 `uv sync --locked --no-dev` 安装自己的运行环境。
 
 Windows PowerShell 从项目目录运行：
