@@ -157,9 +157,44 @@ def check_javascript(path: str, content: str) -> None:
             raise ValueError(f"{path} JavaScript 语法错误：{result.stderr[:1200]}")
 
 
+def check_test_setup(entry: PlannedFile, setup: str, dependencies: dict[str, str]) -> None:
+    """Load test helpers before spending model calls on dependent test groups."""
+    node = shutil.which("node")
+    if not node:
+        return
+    version = subprocess.check_output([node, "--version"], timeout=5).decode().strip()
+    if tuple(map(int, version.removeprefix("v").split(".")[:2])) < (22, 18):
+        return
+    with tempfile.TemporaryDirectory(prefix="se-agents-test-setup-") as directory:
+        root = Path(directory).resolve()
+        for name, content in {**dependencies, entry.path: setup}.items():
+            check_path(name)
+            path = root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(content, encoding="utf-8")
+        wrapper = (
+            f"const helpers = await import({json.dumps((root / entry.path).as_uri())});\n"
+            "for (const [name, value] of Object.entries(helpers)) {\n"
+            " if (value === undefined) throw new Error(`测试准备导出 ${name} 为 undefined；"
+            "vm 顶层 const/let 必须在同一上下文执行访问表达式取引用，不能通过 context 属性读取。`);\n}"
+        )
+        env = {key: os.environ[key] for key in ("SYSTEMROOT", "WINDIR") if key in os.environ}
+        env.update({key: str(root) for key in ("HOME", "USERPROFILE", "TMP", "TEMP", "TMPDIR")})
+        try:
+            result = subprocess.run(
+                [node, "--permission", f"--allow-fs-read={root}", f"--allow-fs-write={root}",
+                 "--input-type=module", "-e", wrapper],
+                cwd=root, env=env, capture_output=True, text=True, timeout=10,
+            )
+        except subprocess.TimeoutExpired:
+            raise ValueError("测试公共准备执行超过 10 秒；移除持续计时器，确保初始化能够结束。") from None
+        if result.returncode:
+            raise ValueError(f"测试公共准备实际执行失败，请一次补齐 DOM 模拟及 vm 引用：{result.stderr[-2000:]}")
+
+
 def generate_test_parts(
     model: ModelRunner, entry: PlannedFile, dependencies: dict, contracts, choices,
-    *, repair_context: dict | None = None,
+    *, repair_context: dict | None = None, verify_locally: bool = False,
 ) -> SourceFile:
     compact = {
         path: re.sub(r"<style\b[^>]*>.*?</style\s*>", "<!-- 样式省略，交互逻辑保留 -->", source,
@@ -170,8 +205,13 @@ def generate_test_parts(
                "用户确认的构建取舍": choices}
     if repair_context:
         context["上次测试及失败原因"] = repair_context
-    outline = model.run("project_test_outline", "tech", context, TestFilePlan,
-                        lambda value: check_javascript(entry.path, value.setup))
+    def check_outline(value):
+        check_javascript(entry.path, value.setup)
+        if verify_locally:
+            model.store.check_cancel(model.run_id)
+            check_test_setup(entry, value.setup, dependencies)
+
+    outline = model.run("project_test_outline", "tech", context, TestFilePlan, check_outline)
 
     def generate(case):
         def check(part):
@@ -485,6 +525,14 @@ def generate_files(
         }
         if related_code:
             payload["项目内相关源码"] = related_code
+        js_test = (entry.path.endswith((".js", ".mjs", ".cjs"))
+                   and (set(PurePosixPath(entry.path).parts[:-1]) & {"test", "tests", "__tests__"}
+                        or ".test." in entry.path))
+        if js_test:
+            payload["测试生成策略"] = digest([
+                prompts.TASKS["project_test_outline"], prompts.TASKS["project_test_case"],
+                "runtime-setup-v1" if verify_locally else "syntax-setup-v1",
+            ])
         key = prefix + f"file:{digest(payload)}"
         html_prefix = None
         if saved := model.store.cached(model.run_id, key):
@@ -519,13 +567,10 @@ def generate_files(
                     raise ValueError(f"README 启动处必须有一行 {STARTUP_MARKER}。")
 
         try:
-            js_test = (entry.path.endswith((".js", ".mjs", ".cjs"))
-                       and (set(PurePosixPath(entry.path).parts[:-1]) & {"test", "tests", "__tests__"}
-                            or ".test." in entry.path))
             if js_test and model.config.mode != "mock":
                 repair_context = {"原测试": existing, "修复意见": problems} if existing is not None else None
                 result = generate_test_parts(model, entry, dependency_code, plan.contracts, choices,
-                                             repair_context=repair_context)
+                                             repair_context=repair_context, verify_locally=verify_locally)
             elif html_prefix is not None and model.config.mode != "mock":
                 tail_payload = {
                     "已保留的完整界面": html_prefix, "当前文件": entry.model_dump(),

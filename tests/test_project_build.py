@@ -934,3 +934,26 @@ def test_invalid_test_setup_does_not_start_case_generation(tmp_path, monkeypatch
         generate_test_parts(ModelRunner(service.store, run, config),
                             PlannedFile(path="tests/app.test.js", purpose="测试", dependencies=[]), {}, "约定", [])
     assert set(phases) == {"project_test_outline"}
+
+
+@pytest.mark.skipif(not shutil.which("node"), reason="requires Node.js")
+@pytest.mark.parametrize("access, valid", [("ctx.state", False), ("runInContext('state', ctx)", True)])
+def test_setup_execution_catches_undefined_vm_exports_without_credentials(monkeypatch, access, valid):
+    from assignment3.project import PlannedFile, check_test_setup
+
+    version = subprocess.check_output([shutil.which("node"), "--version"]).decode().strip()
+    if tuple(map(int, version.removeprefix("v").split(".")[:2])) < (22, 18):
+        pytest.skip("requires Node.js 22.18+")
+    monkeypatch.setenv("MODEL_API_KEY", "must-not-reach-setup")
+    setup = (
+        "import {createContext,runInContext} from 'node:vm';\n"
+        "if (process.env.MODEL_API_KEY) throw new Error('credential leaked');\n"
+        "const ctx=createContext({}); runInContext('const state={items:[]}',ctx);\n"
+        f"export const state={access};\n"
+    )
+    entry = PlannedFile(path="tests/test_page.js", purpose="页面状态", dependencies=[])
+    if valid:
+        check_test_setup(entry, setup, {})
+    else:
+        with pytest.raises(ValueError, match="导出 state 为 undefined"):
+            check_test_setup(entry, setup, {})
