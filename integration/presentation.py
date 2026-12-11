@@ -58,6 +58,8 @@ STAGES = {
     "project_file": "生成项目文件",
     "project_patch": "局部修订项目文件",
     "project_html_tail": "补齐页面交互逻辑",
+    "project_test_outline": "规划测试分组",
+    "project_test_case": "生成测试分组",
     "project_review": "审查项目实现",
     "project_verify": "运行项目验收",
     "project_runtime_repair": "定位运行失败并规划修复",

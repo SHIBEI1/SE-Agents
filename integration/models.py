@@ -148,7 +148,7 @@ class ModelRunner:
         system = f"{base}\n{prompts.ROLES[role]}\n{prompts.TASKS[phase]}"
         if self.config.uses_practical_review and phase not in {
             "task_execute", "task_review", "project_probe", "project_plan", "project_file",
-            "project_review", "project_runtime_repair", "project_patch", "project_html_tail",
+            "project_review", "project_runtime_repair", "project_patch", "project_html_tail", "project_test_outline", "project_test_case",
         }:
             system += "\n" + prompts.PRACTICAL_REVIEW
         system += "\nJSON Schema: " + canonical(schema.model_json_schema())
@@ -157,7 +157,7 @@ class ModelRunner:
         task = task_prefix + prompt_hash[:12]
         report_stage = phase.startswith("report_")
         repairable_stage = report_stage or file_stage or phase in {
-            "project_plan", "project_probe", "project_review", "project_runtime_repair", "project_patch", "project_html_tail",
+            "project_plan", "project_probe", "project_review", "project_runtime_repair", "project_patch", "project_html_tail", "project_test_outline", "project_test_case",
             "requirements_spec", "engineering_design",
             "task_decompose", "plan_review", "task_execute", "task_review", "internal_resolution",
             "critique", "critique_assumption", "score", "synthesize", "feasibility_gate",
@@ -182,7 +182,7 @@ class ModelRunner:
                 "diverge", "score_feedback", "feedback_impact",
                 "revise_feedback_option", "revise_feedback_wording",
                 "revise_option_design", "hard_block_review", "signoff", "score",
-                "project_plan", "project_patch", "project_html_tail",
+                "project_plan", "project_patch", "project_html_tail", "project_test_outline", "project_test_case",
             }:
                 validate(result)
             return result
@@ -217,6 +217,10 @@ class ModelRunner:
         output_limit = self.config.max_output_tokens
         if phase == "project_patch":
             output_limit = min(output_limit, 3072)
+        if phase == "project_test_outline":
+            output_limit = min(output_limit, 4096)
+        elif phase == "project_test_case":
+            output_limit = min(output_limit, 2048)
         if phase == "review_revision" and self.config.stage_budgets.get("negotiation"):
             output_limit = min(output_limit, 3072, 1024 + 512 * len(payload.get("required_issue_ids", ())))
         for attempt in range(first_attempt, 3):

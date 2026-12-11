@@ -720,13 +720,17 @@ def test_incomplete_html_recovers_only_the_missing_script_tail(tmp_path):
         def __init__(self):
             self.store = service.store
             self.run_id = run
-            self.config = SimpleNamespace(mode="api")
+            self.config = SimpleNamespace(mode="api", concurrency=1)
 
         def run(self, phase, role, payload, schema, validate=None):
             calls.append(phase)
             if phase == "project_html_tail":
                 assert payload["已保留的完整界面"].endswith('<button id="order">点餐</button>')
                 answer = {"tail": '<script>document.getElementById("order").onclick=()=>{};</script></body></html>'}
+            elif phase == "project_test_outline":
+                answer = {"setup": "", "cases": [{"name": "smoke", "goal": "测试界面"}]}
+            elif phase == "project_test_case":
+                answer = {"content": "// test case"}
             elif phase == "project_file":
                 assert payload["当前文件"]["path"] != "index.html"
                 answer = {"content": "// test\n" if payload["当前文件"]["path"].endswith(".js") else "# 启动说明"}
@@ -755,3 +759,62 @@ def test_incomplete_html_recovers_only_the_missing_script_tail(tmp_path):
     assert output["index.html"].endswith("</body></html>")
     assert "!function" not in output["index.html"]
     assert calls.count("project_html_tail") == 1
+
+
+def test_chunked_test_generation_resumes_only_the_failed_group(tmp_path, monkeypatch):
+    from assignment3.project import PlannedFile, generate_test_parts
+
+    from integration.models import BuildModelTimeout
+
+    service = Service(tmp_path)
+    config = RunConfig(concurrency=1)
+    run = service.create("分组测试恢复", config)
+    service.store.begin(run)
+    seen = []
+    unavailable = True
+
+    def provider(phase, role, payload):
+        seen.append((phase, payload.get("本组测试", {}).get("name")))
+        assert "已确认报告" not in payload
+        assert "body{color:red}" not in str(payload)
+        if phase == "project_test_outline":
+            return {"setup": "import {test} from 'node:test'; import assert from 'node:assert/strict';",
+                    "cases": [{"name": name, "goal": "验证实际业务结果"} for name in ["first", "second"]]}
+        if payload["本组测试"]["name"] == "second" and unavailable:
+            raise BuildModelTimeout("模拟分组请求超时")
+        return {"content": f"test('{payload['本组测试']['name']}',()=>assert.equal(1,1));"}
+
+    monkeypatch.setattr(models, "mock_reply", provider)
+    runner = ModelRunner(service.store, run, config, resuming=True)
+    entry = PlannedFile(path="tests/app.test.js", purpose="测试点餐", dependencies=["app.html"])
+    dependencies = {"app.html": '<html><style>body{color:red}</style><body><script>const total=1;</script></body></html>'}
+    with pytest.raises(BuildModelTimeout):
+        generate_test_parts(runner, entry, dependencies, "业务约定", [])
+    unavailable = False
+    source = generate_test_parts(runner, entry, dependencies, "业务约定", [])
+    assert seen.count(("project_test_outline", None)) == 1
+    assert seen.count(("project_test_case", "first")) == 1
+    assert seen.count(("project_test_case", "second")) == 2
+    assert "test('first'" in source.content and "test('second'" in source.content
+
+
+def test_invalid_test_setup_does_not_start_case_generation(tmp_path, monkeypatch):
+    from assignment3.project import PlannedFile, generate_test_parts
+
+    if not __import__('shutil').which('node'):
+        pytest.skip("Node syntax checking unavailable")
+    service = Service(tmp_path)
+    config = RunConfig()
+    run = service.create("测试准备代码校验", config)
+    service.store.begin(run)
+    phases = []
+
+    def provider(phase, role, payload):
+        phases.append(phase)
+        return {"setup": "const x = ;", "cases": [{"name": "a", "goal": "测试"}]}
+
+    monkeypatch.setattr(models, "mock_reply", provider)
+    with pytest.raises(models.ModelInvalidOutput, match="语法错误"):
+        generate_test_parts(ModelRunner(service.store, run, config),
+                            PlannedFile(path="tests/app.test.js", purpose="测试", dependencies=[]), {}, "约定", [])
+    assert set(phases) == {"project_test_outline"}

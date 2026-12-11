@@ -7,12 +7,15 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import stat
+import subprocess
 import sys
 import tempfile
 import time
 import tomllib
 from collections.abc import Callable, Sequence, Set
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, suppress
 from html.parser import HTMLParser
 from pathlib import Path, PurePosixPath, PureWindowsPath
@@ -120,6 +123,65 @@ class SourceFile(Record):
     model_config = ConfigDict(extra="ignore")
 
     content: str = Field(min_length=1, max_length=FILE_LIMIT)
+
+
+class TestCasePlan(Record):
+    name: str = Field(min_length=1, max_length=120)
+    goal: Text
+
+
+class TestFilePlan(Record):
+    setup: str = Field(max_length=8000)
+    cases: list[TestCasePlan] = Field(min_length=1, max_length=8)
+
+    @field_validator("cases")
+    @classmethod
+    def unique_cases(cls, value):
+        if len({item.name for item in value}) != len(value):
+            raise ValueError("测试分组名称不能重复。")
+        return value
+
+
+class TestSourcePart(Record):
+    content: str = Field(min_length=1, max_length=6000)
+
+
+def check_javascript(path: str, content: str) -> None:
+    if node := shutil.which("node"):
+        result = subprocess.run(
+            [node, "--input-type=module", "--check"], input=content,
+            capture_output=True, text=True, timeout=10,
+        )
+        if result.returncode:
+            raise ValueError(f"{path} JavaScript 语法错误：{result.stderr[:1200]}")
+
+
+def generate_test_parts(model: ModelRunner, entry: PlannedFile, dependencies: dict, contracts, choices) -> SourceFile:
+    compact = {
+        path: re.sub(r"<style\b[^>]*>.*?</style\s*>", "<!-- 样式省略，交互逻辑保留 -->", source,
+                     flags=re.IGNORECASE | re.DOTALL) if path.endswith((".html", ".htm")) else source
+        for path, source in dependencies.items()
+    }
+    context = {"当前文件": entry.model_dump(), "共享契约": contracts, "依赖源码": compact,
+               "用户确认的构建取舍": choices}
+    outline = model.run("project_test_outline", "tech", context, TestFilePlan,
+                        lambda value: check_javascript(entry.path, value.setup))
+
+    def generate(case):
+        def check(part):
+            check_javascript(entry.path, outline.setup + "\n{\n" + part.content + "\n}\n")
+        part = model.run("project_test_case", "tech", {
+            **context, "公共准备代码": outline.setup, "本组测试": case.model_dump(),
+        }, TestSourcePart, check)
+        model.store.activity(model.run_id, f"已生成测试分组：{case.name}",
+                             kind="test_part", state="completed", subject=entry.path)
+        return "{\n" + part.content + "\n}"
+
+    with ThreadPoolExecutor(max_workers=model.config.concurrency) as pool:
+        parts = list(pool.map(generate, outline.cases))
+    combined = outline.setup + "\n" + "\n".join(parts) + "\n"
+    check_javascript(entry.path, combined)
+    return SourceFile(content=combined)
 
 
 class HtmlTail(Record):
@@ -425,7 +487,12 @@ def generate_files(
                     raise ValueError(f"README 启动处必须有一行 {STARTUP_MARKER}。")
 
         try:
-            if html_prefix is not None and model.config.mode != "mock":
+            js_test = (entry.path.endswith((".js", ".mjs", ".cjs"))
+                       and (set(PurePosixPath(entry.path).parts[:-1]) & {"test", "tests", "__tests__"}
+                            or ".test." in entry.path))
+            if existing is None and js_test and model.config.mode != "mock":
+                result = generate_test_parts(model, entry, dependency_code, plan.contracts, choices)
+            elif html_prefix is not None and model.config.mode != "mock":
                 tail_payload = {
                     "已保留的完整界面": html_prefix, "当前文件": entry.model_dump(),
                     "共享契约": plan.contracts, "用户想法": idea, "文件清单": list(entries),
