@@ -148,7 +148,7 @@ class ModelRunner:
         system = f"{base}\n{prompts.ROLES[role]}\n{prompts.TASKS[phase]}"
         if self.config.uses_practical_review and phase not in {
             "task_execute", "task_review", "project_probe", "project_plan", "project_file",
-            "project_review", "project_runtime_repair", "project_patch",
+            "project_review", "project_runtime_repair", "project_patch", "project_html_tail",
         }:
             system += "\n" + prompts.PRACTICAL_REVIEW
         system += "\nJSON Schema: " + canonical(schema.model_json_schema())
@@ -157,7 +157,7 @@ class ModelRunner:
         task = task_prefix + prompt_hash[:12]
         report_stage = phase.startswith("report_")
         repairable_stage = report_stage or file_stage or phase in {
-            "project_plan", "project_probe", "project_review", "project_runtime_repair", "project_patch",
+            "project_plan", "project_probe", "project_review", "project_runtime_repair", "project_patch", "project_html_tail",
             "requirements_spec", "engineering_design",
             "task_decompose", "plan_review", "task_execute", "task_review", "internal_resolution",
             "critique", "critique_assumption", "score", "synthesize", "feasibility_gate",
@@ -182,7 +182,7 @@ class ModelRunner:
                 "diverge", "score_feedback", "feedback_impact",
                 "revise_feedback_option", "revise_feedback_wording",
                 "revise_option_design", "hard_block_review", "signoff", "score",
-                "project_plan", "project_patch",
+                "project_plan", "project_patch", "project_html_tail",
             }:
                 validate(result)
             return result

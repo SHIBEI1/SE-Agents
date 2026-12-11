@@ -122,6 +122,24 @@ class SourceFile(Record):
     content: str = Field(min_length=1, max_length=FILE_LIMIT)
 
 
+class HtmlTail(Record):
+    tail: str = Field(min_length=1, max_length=10000)
+
+
+def incomplete_html_prefix(path: str, content: str) -> str | None:
+    if PurePosixPath(path).suffix.lower() not in {".html", ".htm"} or "</html>" in content.casefold():
+        return None
+    scripts = list(re.finditer(r"<script\b[^>]*>", content, re.IGNORECASE))
+    if not scripts or "<body" not in content[:scripts[-1].start()].casefold():
+        return None
+    prefix = content[:scripts[-1].start()]
+    try:
+        validate_source(path, SourceFile(content=prefix + "</body></html>"))
+    except ValueError:
+        return None
+    return prefix
+
+
 class ProjectRepairError(ModelError):
     pass
 
@@ -374,11 +392,15 @@ def generate_files(
         if related_code:
             payload["项目内相关源码"] = related_code
         key = prefix + f"file:{digest(payload)}"
+        html_prefix = None
         if saved := model.store.cached(model.run_id, key):
+            cached_content = None
             try:
                 cached_content = json.loads(saved)
                 validate_source(entry.path, SourceFile(content=cached_content))
             except ValueError:
+                if isinstance(cached_content, str):
+                    html_prefix = incomplete_html_prefix(entry.path, cached_content)
                 model.store.activity(model.run_id, f"{entry.path} 的旧缓存不完整，重新生成当前文件。")
             else:
                 file_map[entry.path] = cached_content
@@ -403,7 +425,18 @@ def generate_files(
                     raise ValueError(f"README 启动处必须有一行 {STARTUP_MARKER}。")
 
         try:
-            if existing is not None and model.config.mode != "mock":
+            if html_prefix is not None and model.config.mode != "mock":
+                tail_payload = {
+                    "已保留的完整界面": html_prefix, "当前文件": entry.model_dump(),
+                    "共享契约": plan.contracts, "用户想法": idea, "文件清单": list(entries),
+                }
+
+                def check_tail(part: HtmlTail) -> None:
+                    check(SourceFile(content=html_prefix + part.tail))
+
+                part = model.run("project_html_tail", "tech", tail_payload, HtmlTail, check_tail)
+                result = SourceFile(content=html_prefix + part.tail)
+            elif existing is not None and model.config.mode != "mock":
                 patch_payload = {
                     "用户想法": idea, "用户确认的构建取舍": choices,
                     "当前文件": entry.model_dump(), "原文件": existing, "修复意见": problems,

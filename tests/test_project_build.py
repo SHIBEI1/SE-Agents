@@ -698,3 +698,60 @@ def test_file_generation_deadline_is_bounded_by_remaining_task_budget(tmp_path):
     _, remaining = service.store.reserve(run, "project_file:tech:3", "tech", "3", "3", 1,
                                          config.model_copy(update={"max_seconds": 10}))
     assert 0 < remaining <= 10
+
+
+def test_incomplete_html_recovers_only_the_missing_script_tail(tmp_path):
+    from assignment3.project import generate_files
+
+    service = Service(tmp_path)
+    run = service.create("点餐", RunConfig())
+    report = "录入菜品并确认订单。"
+    files = [
+        {"path": "index.html", "purpose": "点餐界面", "dependencies": []},
+        {"path": "tests/app.test.js", "purpose": "业务测试", "dependencies": ["index.html"]},
+        {"path": "README.md", "purpose": "启动说明", "dependencies": ["index.html"]},
+    ]
+    plan_input = {"原始想法": "点餐", "已确认报告": report, "用户确认的构建取舍": [], "已启用本机验收": False}
+    prefix = f"build_progress:{digest(plan_input)}:"
+    service.store.cache(run, prefix + "plan", Plan(contracts="原生点餐", files=files).model_dump_json())
+    calls = []
+
+    class Runner:
+        def __init__(self):
+            self.store = service.store
+            self.run_id = run
+            self.config = SimpleNamespace(mode="api")
+
+        def run(self, phase, role, payload, schema, validate=None):
+            calls.append(phase)
+            if phase == "project_html_tail":
+                assert payload["已保留的完整界面"].endswith('<button id="order">点餐</button>')
+                answer = {"tail": '<script>document.getElementById("order").onclick=()=>{};</script></body></html>'}
+            elif phase == "project_file":
+                assert payload["当前文件"]["path"] != "index.html"
+                answer = {"content": "// test\n" if payload["当前文件"]["path"].endswith(".js") else "# 启动说明"}
+            else:
+                answer = {"findings": []}
+            result = schema.model_validate(answer)
+            if validate:
+                validate(result)
+            return result
+
+    # Store the same progress key used by generate_files, simulating an old successful
+    # response whose HTML actually stopped inside an embedded third-party bundle.
+    from integration.schemas import canonical
+    # Capture the requested file payload to derive its progress key without guessing.
+    class SeedRunner(Runner):
+        def run(self, phase, role, payload, schema, validate=None):
+            if phase == "project_file" and payload["当前文件"]["path"] == "index.html":
+                bad = '<html><body><button id="order">点餐</button><script>!function(){'
+                service.store.cache(run, prefix + f"file:{digest(payload)}", canonical(bad))
+                raise RuntimeError("seeded old response")
+            return super().run(phase, role, payload, schema, validate)
+
+    with pytest.raises(RuntimeError, match="seeded"):
+        generate_files(SeedRunner(), "点餐", report, verify_locally=False)
+    output, _, _, _ = generate_files(Runner(), "点餐", report, verify_locally=False)
+    assert output["index.html"].endswith("</body></html>")
+    assert "!function" not in output["index.html"]
+    assert calls.count("project_html_tail") == 1
