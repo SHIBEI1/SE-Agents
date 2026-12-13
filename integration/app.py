@@ -17,6 +17,7 @@ from assignment3.flow_graph import render_workflow_canvas, render_workflow_data
 from dotenv import load_dotenv
 
 from integration.budgets import PHASE_LABELS
+from integration.demo_sessions import load_demo_sessions
 from integration.engineering_ui import render_engineering
 from integration.human import APPROVAL_QUESTIONS, DEVELOPMENT_QUESTIONS
 from integration.models import configured_model
@@ -63,12 +64,18 @@ inject_theme_system()
 
 
 @st.cache_resource
-def get_workspace(data_dir: str):
+def get_workspace(data_dir: str, *, load_examples: bool):
     service = Service(Path(data_dir))
+    if load_examples:
+        load_demo_sessions(service.store)
     return service, ThreadPoolExecutor(max_workers=1)
 
 
-service, pool = get_workspace(os.environ.get("SE_AGENTS_DATA_DIR", str(ROOT / "data")))
+custom_data_dir = os.environ.get("SE_AGENTS_DATA_DIR")
+service, pool = get_workspace(
+    custom_data_dir if custom_data_dir is not None else str(ROOT / "data"),
+    load_examples=custom_data_dir is None,
+)
 
 def remember_new_task_setting(key: str) -> None:
     st.session_state[f"saved-{key}"] = st.session_state[key]

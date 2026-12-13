@@ -20,7 +20,7 @@
 ```bash
 uv sync --locked
 uv run --locked streamlit run integration/app.py --server.address 127.0.0.1 --server.port 8501
-uv run --locked se-agents start examples/campus-study.md --workflow full
+uv run --locked se-agents start idea.md --workflow full
 ```
 
 在工作台点击「新建任务」并发送想法即可进入完整流程。真实模型的配置方式见[项目使用说明](../使用说明.md)。

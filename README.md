@@ -8,9 +8,8 @@ SE-Agents/
 ├── assignment-1/   作业一 · 需求生成（想法 → 多体讨论 → 建设方案 → 需求规格）
 ├── assignment-2/   作业二 · 需求解析（规格 → 任务分解 → 编排器，独立原型）
 ├── assignment-3/   作业三 · 项目实现（确认方案 → 生成项目代码与验收）
-├── integration/    整体整合（LangGraph 工作流、服务、界面与共享模块）
+├── integration/    整体整合（含 demo_data/ 的内置样例会话）
 ├── tests/          测试
-├── examples/       演示输入
 ├── data/           本地数据库（忽略版本控制）
 ├── README.md       项目说明
 └── .gitignore      Git 忽略规则
@@ -29,14 +28,9 @@ SE-Agents/
 - 「执行看板」可派发可启动的非人工任务。执行 Agent 提交文件并经独立静态审查后进入待验收。用户实际运行或检查后提交验收证据，签收才能解锁下游。人工任务使用手动开始、提交与验收。
 - 阻塞只冻结相关依赖链。任务最多派发给 Agent 三次，之后可人工交付。任务卡、交付物、变更事件、确认版本和追溯关系可导出并从 SQLite 恢复。
 
-在聊天框上传 `examples/design-notes.md` 或 `examples/design-chat.md` 可演示带设计规格的任务。
+在聊天框上传自己的 Markdown、TXT 或 JSON 设计规格，可体验带附件的任务。
 页面中的「设计规格」「开发任务与执行编排」会在相应阶段完成后出现。
 确认按钮绑定当前文档的内容指纹，退回修改后必须重新确认。
-
-```bash
-se-agents start examples/design-notes.md --workflow planning --max-parallel 2
-se-agents start examples/campus-study.md --workflow full
-```
 
 运行模型会消耗配置服务商的额度。任务执行页的 Agent 证据和静态审查不代替真实测试，
 人工签收时应提交可核查的运行或走查结果。确认任务编排后，可在「确认方案并构建项目」生成完整项目并选择本机验收。
@@ -73,6 +67,8 @@ macOS / Linux 从项目目录运行：
 
 首次安装依赖时可使用 `uv sync --locked`。
 
+新克隆的工作台首次启动时，左侧「历史任务」会载入四条样例，包括聊天软件的任务编排、二手交易平台的方案与构建记录，以及餐厅点餐系统的构建记录。查看会话、流程图和构建产物无需配置 API Key。样例只载入一次。已在使用的工作区继续保留自己的记录，自定义 `SE_AGENTS_DATA_DIR` 时可使用独立工作区。
+
 1. 打开本地工作台，在聊天框发送软件想法。点击左侧「＋」可以附上设计规格，也可以单独发送规格文件。任务名称可选。
 2. 回答助手提出的关键问题，并确认推荐方案和需求基线。工作台会生成技术报告与设计规格供你审阅。
 3. 确认设计规格后，查看开发任务、依赖图和甘特图。可调整排期或提交意见，再确认任务计划。
@@ -84,8 +80,10 @@ macOS / Linux 从项目目录运行：
 
 ## 命令行
 
+将想法写入 UTF-8 文本文件 `idea.md`，再运行：
+
 ```bash
-./.venv/bin/se-agents start examples/campus-study.md
+./.venv/bin/se-agents start idea.md
 ./.venv/bin/se-agents show <任务编号>
 ./.venv/bin/se-agents reply <任务编号> 你决定
 ./.venv/bin/se-agents export <任务编号> --format markdown

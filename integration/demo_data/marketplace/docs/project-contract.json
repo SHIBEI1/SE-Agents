@@ -1,0 +1,99 @@
+{
+  "acceptance": {
+    "runtime": "python",
+    "surface": "web",
+    "entry": "app.py",
+    "tests": [
+      "tests/test_marketplace.py"
+    ],
+    "checks": [
+      {
+        "label": "打开首页",
+        "method": "GET",
+        "path": "/",
+        "status": 200,
+        "body": null,
+        "headers": {},
+        "fields": {},
+        "capture": {},
+        "html": "二手交易平台"
+      },
+      {
+        "label": "注册账号",
+        "method": "POST",
+        "path": "/register",
+        "status": 302,
+        "body": null,
+        "headers": {},
+        "fields": {},
+        "capture": {},
+        "html": null,
+        "form": {
+          "email": "acceptance@example.invalid",
+          "password": "Example.123"
+        }
+      },
+      {
+        "label": "未激活账号不能登录",
+        "method": "POST",
+        "path": "/login",
+        "status": 401,
+        "body": null,
+        "headers": {},
+        "fields": {},
+        "capture": {},
+        "html": null,
+        "form": {
+          "email": "acceptance@example.invalid",
+          "password": "Example.123"
+        }
+      },
+      {
+        "label": "管理员激活账号",
+        "method": "POST",
+        "path": "/admin/activate",
+        "status": 200,
+        "body": null,
+        "headers": {},
+        "fields": {},
+        "capture": {},
+        "html": "激活成功",
+        "form": {
+          "email": "acceptance@example.invalid",
+          "password": "local-acceptance-password"
+        }
+      },
+      {
+        "label": "激活后登录",
+        "method": "POST",
+        "path": "/login",
+        "status": 302,
+        "body": null,
+        "headers": {},
+        "fields": {},
+        "capture": {},
+        "html": null,
+        "form": {
+          "email": "acceptance@example.invalid",
+          "password": "Example.123"
+        }
+      },
+      {
+        "label": "匿名访问仍需登录才能发布",
+        "method": "GET",
+        "path": "/item/new",
+        "status": 302,
+        "body": null,
+        "headers": {},
+        "fields": {},
+        "capture": {},
+        "html": null
+      }
+    ]
+  },
+  "startup_command": "python3 ./app.py",
+  "implementation_notes": [
+    "管理员手动激活要求管理员凭据",
+    "用真实 HTTP 功能测试替换接口不一致的旧用例"
+  ]
+}

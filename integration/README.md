@@ -22,8 +22,8 @@
 .\.venv\Scripts\python.exe -m streamlit run integration/app.py --server.address 127.0.0.1 --server.port 8501
 
 # 命令行
-.\.venv\Scripts\se-agents.exe start examples/campus-study.md --workflow full
-.\.venv\Scripts\se-agents.exe start examples/design-notes.md --workflow planning --max-parallel 2
+.\.venv\Scripts\se-agents.exe start idea.md --workflow full
+.\.venv\Scripts\se-agents.exe start design.md --workflow planning --max-parallel 2
 ```
 
 ## 验证

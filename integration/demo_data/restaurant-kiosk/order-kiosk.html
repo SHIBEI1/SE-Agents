@@ -1,0 +1,1044 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>餐厅前台点餐系统</title>
+  <style>
+    /* 全局重置与基础 */
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      line-height: 1.5;
+      color: #333;
+      background-color: #f9f9f9;
+      padding: 16px;
+      min-height: 100vh;
+    }
+
+    h1 {
+      text-align: center;
+      margin-bottom: 24px;
+      font-weight: 600;
+      font-size: 1.8rem;
+      color: #2c3e50;
+    }
+
+    /* 桌号输入区 */
+    .input-section {
+      margin-bottom: 28px;
+      text-align: center;
+    }
+
+    .table-input-group {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    #table-input {
+      padding: 12px 16px;
+      font-size: 1.2rem;
+      border: 2px solid #ddd;
+      border-radius: 8px;
+      min-width: 120px;
+      text-align: center;
+      transition: border-color 0.2s;
+      min-height: 48px;
+      min-width: 48px;
+      touch-action: manipulation;
+    }
+
+    #table-input:focus {
+      outline: none;
+      border-color: #3498db;
+      box-shadow: 0 0 0 3px rgba(52, 152, 219, 0.2);
+    }
+
+    #table-input.invalid {
+      border-color: #e74c3c;
+    }
+
+    .table-preview {
+      font-weight: bold;
+      font-size: 1.2rem;
+      color: #27ae60;
+      margin-left: 8px;
+      min-width: 60px;
+    }
+
+    .error-message {
+      color: #e74c3c;
+      font-size: 0.9rem;
+      margin-top: 8px;
+      height: 1.2em;
+    }
+
+    /* 菜品网格 */
+    .dishes-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(140px, 1fr));
+      gap: 16px;
+      margin-bottom: 28px;
+    }
+
+    .dish-card {
+      background: white;
+      border-radius: 10px;
+      padding: 14px 12px;
+      text-align: center;
+      box-shadow: 0 2px 6px rgba(0,0,0,0.08);
+      cursor: pointer;
+      transition: all 0.2s;
+      min-width: 48px;
+      min-height: 48px;
+      touch-action: manipulation;
+      position: relative;
+      overflow: hidden;
+    }
+
+    .dish-card:hover {
+      transform: translateY(-2px);
+      box-shadow: 0 4px 12px rgba(0,0,0,0.12);
+    }
+
+    .dish-icon {
+      font-size: 28px;
+      margin-bottom: 8px;
+      color: #3498db;
+    }
+
+    .dish-name {
+      font-weight: 600;
+      font-size: 0.95rem;
+      margin-bottom: 4px;
+      display: block;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .dish-price {
+      color: #e67e22;
+      font-weight: bold;
+      font-size: 0.9rem;
+    }
+
+    .dish-qty-badge {
+      position: absolute;
+      top: 6px;
+      right: 6px;
+      background: #3498db;
+      color: white;
+      font-size: 0.75rem;
+      width: 22px;
+      height: 22px;
+      border-radius: 50%;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-weight: bold;
+      opacity: 0;
+      transition: opacity 0.2s;
+    }
+
+    .dish-card.added .dish-qty-badge {
+      opacity: 1;
+    }
+
+    /* 预览区 */
+    .preview-section {
+      background: white;
+      border-radius: 10px;
+      padding: 20px;
+      box-shadow: 0 2px 6px rgba(0,0,0,0.08);
+      margin-bottom: 28px;
+      max-height: 300px;
+      overflow-y: auto;
+    }
+
+    .preview-title {
+      font-weight: 600;
+      margin-bottom: 14px;
+      color: #2c3e50;
+      font-size: 1.1rem;
+    }
+
+    .preview-table {
+      font-size: 1.3rem;
+      font-weight: bold;
+      color: #27ae60;
+      margin-bottom: 16px;
+      text-align: center;
+    }
+
+    .preview-items {
+      list-style: none;
+      margin-bottom: 16px;
+    }
+
+    .preview-items li {
+      padding: 6px 0;
+      border-bottom: 1px dashed #eee;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+
+    .preview-items li:last-child {
+      border-bottom: none;
+    }
+
+    .item-desc {
+      font-weight: 500;
+    }
+
+    .item-note {
+      font-size: 0.85rem;
+      color: #7f8c8d;
+      margin-left: 8px;
+      white-space: pre-wrap;
+      word-break: break-word;
+      max-width: 200px;
+    }
+
+    .preview-total {
+      font-weight: bold;
+      text-align: right;
+      margin-top: 12px;
+      color: #2c3e50;
+      font-size: 1.1rem;
+    }
+
+    .preview-timestamp {
+      font-size: 0.9rem;
+      color: #7f8c8d;
+      text-align: right;
+      margin-top: 8px;
+    }
+
+    /* 提交按钮 */
+    #submit-btn {
+      display: block;
+      width: 100%;
+      padding: 14px;
+      font-size: 1.15rem;
+      font-weight: 600;
+      background: #2ecc71;
+      color: white;
+      border: none;
+      border-radius: 8px;
+      cursor: pointer;
+      transition: background 0.2s;
+      min-height: 48px;
+      min-width: 48px;
+      touch-action: manipulation;
+    }
+
+    #submit-btn:hover:not(:disabled) {
+      background: #27ae60;
+    }
+
+    #submit-btn:disabled {
+      background: #bdc3c7;
+      cursor: not-allowed;
+    }
+
+    /* 编辑浮层（隐藏） */
+    .edit-overlay {
+      position: fixed;
+      top: 0;
+      left: 0;
+      width: 100%;
+      height: 100%;
+      background: rgba(0,0,0,0.7);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      z-index: 1000;
+      opacity: 0;
+      visibility: hidden;
+      transition: all 0.3s;
+    }
+
+    .edit-overlay.active {
+      opacity: 1;
+      visibility: visible;
+    }
+
+    .edit-modal {
+      background: white;
+      border-radius: 10px;
+      padding: 22px;
+      width: 90%;
+      max-width: 420px;
+      box-shadow: 0 8px 24px rgba(0,0,0,0.25);
+      transform: scale(0.95);
+      transition: transform 0.3s;
+    }
+
+    .edit-overlay.active .edit-modal {
+      transform: scale(1);
+    }
+
+    .edit-title {
+      font-size: 1.3rem;
+      font-weight: 600;
+      margin-bottom: 18px;
+      text-align: center;
+      color: #2c3e50;
+    }
+
+    .form-group {
+      margin-bottom: 16px;
+    }
+
+    .form-label {
+      display: block;
+      margin-bottom: 6px;
+      font-weight: 500;
+      color: #34495e;
+    }
+
+    .form-control {
+      width: 100%;
+      padding: 10px 12px;
+      font-size: 1rem;
+      border: 1px solid #bdc3c7;
+      border-radius: 6px;
+      min-height: 44px;
+    }
+
+    .btn-group {
+      display: flex;
+      gap: 12px;
+      margin-top: 12px;
+    }
+
+    .btn {
+      flex: 1;
+      padding: 10px;
+      border: none;
+      border-radius: 6px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background 0.2s;
+      min-height: 44px;
+      min-width: 44px;
+      touch-action: manipulation;
+    }
+
+    .btn-cancel {
+      background: #ecf0f1;
+      color: #34495e;
+    }
+
+    .btn-cancel:hover:not(:disabled) {
+      background: #bdc3c7;
+    }
+
+    .btn-confirm {
+      background: #3498db;
+      color: white;
+    }
+
+    .btn-confirm:hover:not(:disabled) {
+      background: #2980b9;
+    }
+
+    /* 二次确认模态框 */
+    .confirm-overlay {
+      position: fixed;
+      top: 0;
+      left: 0;
+      width: 100%;
+      height: 100%;
+      background: rgba(0,0,0,0.6);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      z-index: 1100;
+      opacity: 0;
+      visibility: hidden;
+      transition: all 0.3s;
+    }
+
+    .confirm-overlay.active {
+      opacity: 1;
+      visibility: visible;
+    }
+
+    .confirm-modal {
+      background: white;
+      border-radius: 10px;
+      padding: 24px;
+      width: 90%;
+      max-width: 420px;
+      box-shadow: 0 8px 24px rgba(0,0,0,0.25);
+      transform: scale(0.95);
+      transition: transform 0.3s;
+    }
+
+    .confirm-overlay.active .confirm-modal {
+      transform: scale(1);
+    }
+
+    .confirm-title {
+      font-size: 1.4rem;
+      font-weight: 700;
+      margin-bottom: 16px;
+      color: #2c3e50;
+      text-align: center;
+    }
+
+    .confirm-summary {
+      background: #f8f9fa;
+      padding: 14px;
+      border-radius: 6px;
+      margin-bottom: 20px;
+      font-size: 1.05rem;
+      text-align: center;
+      color: #2c3e50;
+    }
+
+    .confirm-buttons {
+      display: flex;
+      gap: 12px;
+    }
+
+    .btn-confirm-submit {
+      flex: 1;
+      padding: 12px;
+      font-size: 1.1rem;
+      font-weight: 600;
+      background: #2ecc71;
+      color: white;
+      border: none;
+      border-radius: 6px;
+      cursor: pointer;
+      transition: background 0.2s;
+      min-height: 48px;
+      min-width: 48px;
+      touch-action: manipulation;
+    }
+
+    .btn-confirm-submit:hover:not(:disabled) {
+      background: #27ae60;
+    }
+
+    .btn-cancel-submit {
+      flex: 1;
+      padding: 12px;
+      font-size: 1.1rem;
+      font-weight: 600;
+      background: #ecf0f1;
+      color: #34495e;
+      border: none;
+      border-radius: 6px;
+      cursor: pointer;
+      transition: background 0.2s;
+      min-height: 48px;
+      min-width: 48px;
+      touch-action: manipulation;
+    }
+
+    .btn-cancel-submit:hover:not(:disabled) {
+      background: #bdc3c7;
+    }
+
+    .receipt-page:not([hidden]) {
+      margin-top: 24px;
+      padding: 24px;
+      border-radius: 12px;
+      background: white;
+      color: #202030;
+      overflow-wrap: anywhere;
+    }
+
+    .receipt-note { margin: 4px 0 12px; }
+    .receipt-actions { margin-top: 16px; }
+    .receipt-actions button { min-height: 48px; margin-right: 8px; }
+
+    /* 打印专用样式 */
+    @media print {
+      body {
+        padding: 0;
+        background: white;
+      }
+      body > h1,
+      .receipt-actions,
+      .no-print,
+      .dishes-grid,
+      .input-section,
+      .preview-section,
+      #submit-btn,
+      .edit-overlay,
+      .confirm-overlay {
+        display: none !important;
+      }
+      .receipt-page {
+        padding: 24px;
+        font-family: "SimSun", "Noto Serif CJK SC", serif;
+      }
+      .receipt-header {
+        text-align: center;
+        margin-bottom: 24px;
+      }
+      .receipt-table-id {
+        font-size: 2.5rem;
+        font-weight: bold;
+        color: #2c3e50;
+        margin-bottom: 16px;
+      }
+      .receipt-items {
+        margin-bottom: 24px;
+      }
+      .receipt-item {
+        margin-bottom: 10px;
+        line-height: 1.5;
+      }
+      .receipt-note {
+        margin-left: 16px;
+        font-style: italic;
+        color: #7f8c8d;
+      }
+      .receipt-footer {
+        text-align: right;
+        margin-top: 24px;
+        font-size: 1.1rem;
+      }
+      .receipt-timestamp {
+        margin-top: 8px;
+      }
+      @page {
+        margin: 0.5in;
+      }
+      * {
+        -webkit-print-color-adjust: exact;
+        print-color-adjust: exact;
+      }
+      /* 防止分页截断关键行 */
+      .receipt-item,
+      .receipt-table-id,
+      .receipt-footer {
+        page-break-inside: avoid;
+      }
+    }
+
+    /* 响应式增强 */
+    @media (max-width: 600px) {
+      body {
+        padding: 12px;
+      }
+      h1 {
+        font-size: 1.5rem;
+      }
+      .dishes-grid {
+        grid-template-columns: repeat(auto-fill, minmax(120px, 1fr));
+      }
+      .dish-name {
+        font-size: 0.85rem;
+      }
+      .dish-price {
+        font-size: 0.8rem;
+      }
+      #table-input {
+        font-size: 1.1rem;
+        padding: 10px 12px;
+      }
+      .preview-table {
+        font-size: 1.15rem;
+      }
+    }
+
+    /* 触控优化 */
+    @media (hover: none) and (pointer: coarse) {
+      .dish-card {
+        min-height: 56px;
+      }
+      #table-input,
+      #submit-btn,
+      .btn {
+        min-height: 56px;
+      }
+      .form-control {
+        min-height: 52px;
+      }
+    }
+
+    /* 加载状态指示（非必需，但提升体验） */
+    .loading-indicator {
+      display: none;
+      text-align: center;
+      margin: 16px 0;
+      color: #7f8c8d;
+    }
+    .loading-indicator.show {
+      display: block;
+    }
+  </style>
+</head>
+<body>
+  <h1>餐厅前台点餐系统</h1>
+
+  <!-- 桌号输入 -->
+  <section class="input-section">
+    <div class="table-input-group">
+      <input type="text" id="table-input" placeholder="请输入桌号（如 A01 或 3）" autocomplete="off" />
+      <span class="table-preview">—</span>
+    </div>
+    <p class="error-message" id="error-message"></p>
+  </section>
+
+  <!-- 菜品网格 -->
+  <p class="no-print">点击加菜，长按已选菜品编辑数量和备注。键盘可用 F2 编辑。</p>
+  <section class="dishes-grid" id="dishes-grid">
+    <!-- 动态生成 -->
+  </section>
+
+  <!-- 预览区 -->
+  <section class="preview-section">
+    <h2 class="preview-title">当前订单预览</h2>
+    <div class="preview-table" id="preview-table">—</div>
+    <ul class="preview-items" id="preview-items">
+      <!-- 动态填充 -->
+    </ul>
+    <div class="preview-total" id="preview-total">总计：¥0</div>
+    <div class="preview-timestamp" id="preview-timestamp">—</div>
+  </section>
+
+  <!-- 提交按钮 -->
+  <button id="submit-btn" disabled>提交订单</button>
+
+  <!-- 编辑浮层 -->
+  <div class="edit-overlay" id="edit-overlay">
+    <div class="edit-modal">
+      <h3 class="edit-title">编辑菜品</h3>
+      <div class="form-group">
+        <label class="form-label">数量</label>
+        <input type="number" id="edit-qty" class="form-control" min="0" max="999" required value="1" />
+      </div>
+      <div class="form-group">
+        <label class="form-label">备注（可选）</label>
+        <textarea id="edit-note" class="form-control" rows="2" maxlength="120" placeholder="例如：微辣、不加葱"></textarea>
+      </div>
+      <div class="btn-group">
+        <button class="btn btn-cancel" id="btn-edit-cancel">取消</button>
+        <button class="btn btn-confirm" id="btn-edit-save">保存</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 二次确认模态框 -->
+  <div class="confirm-overlay" id="confirm-overlay">
+    <div class="confirm-modal">
+      <h3 class="confirm-title">确认提交订单？</h3>
+      <div class="confirm-summary" id="confirm-summary">桌号：A01，共 2 道菜</div>
+      <div class="confirm-buttons">
+        <button class="btn btn-cancel-submit" id="btn-confirm-cancel">取消</button>
+        <button class="btn btn-confirm-submit" id="btn-confirm-submit">确认</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 凭证页容器（打印用）-->
+  <section class="receipt-page" id="receipt-page" hidden>
+    <div class="receipt-header">
+      <div class="receipt-table-id" id="receipt-table-id">A01</div>
+    </div>
+    <div class="receipt-items" id="receipt-items">
+      <!-- 动态填充 -->
+    </div>
+    <div class="receipt-footer">
+      <div>时间：<span id="receipt-timestamp">2024-05-20 14:30</span></div>
+    </div>
+    <div class="receipt-actions">
+      <button type="button" id="print-receipt">打印凭证</button>
+      <button type="button" id="download-receipt">下载 PDF</button>
+      <p id="receipt-status" role="status"></p>
+    </div>
+  </section>
+
+  <script>
+  // === 全局状态 ===
+  const state = {
+    tableId: '',
+    items: [] // [{id, name, qty, note}]
+  };
+  let receipt = null;
+
+  // === 静态菜品数据（硬编码8道）===
+  const DISHES = [
+    { id: '1', name: '宫保鸡丁', price: 38 },
+    { id: '2', name: '麻婆豆腐', price: 22 },
+    { id: '3', name: '清炒时蔬', price: 18 },
+    { id: '4', name: '红烧肉', price: 42 },
+    { id: '5', name: '鱼香肉丝', price: 36 },
+    { id: '6', name: '酸辣汤', price: 16 },
+    { id: '7', name: '米饭', price: 2 },
+    { id: '8', name: '可乐', price: 8 }
+  ];
+
+  // === DOM 元素引用 ===
+  const $tableInput = document.getElementById('table-input');
+  const $tablePreview = document.querySelector('.table-preview');
+  const $errorMessage = document.getElementById('error-message');
+  const $dishesGrid = document.getElementById('dishes-grid');
+  const $previewTable = document.getElementById('preview-table');
+  const $previewItems = document.getElementById('preview-items');
+  const $previewTotal = document.getElementById('preview-total');
+  const $previewTimestamp = document.getElementById('preview-timestamp');
+  const $submitBtn = document.getElementById('submit-btn');
+  const $editOverlay = document.getElementById('edit-overlay');
+  const $editQty = document.getElementById('edit-qty');
+  const $editNote = document.getElementById('edit-note');
+  const $btnEditCancel = document.getElementById('btn-edit-cancel');
+  const $btnEditSave = document.getElementById('btn-edit-save');
+  const $confirmOverlay = document.getElementById('confirm-overlay');
+  const $confirmSummary = document.getElementById('confirm-summary');
+  const $btnConfirmCancel = document.getElementById('btn-confirm-cancel');
+  const $btnConfirmSubmit = document.getElementById('btn-confirm-submit');
+  const $receiptPage = document.getElementById('receipt-page');
+  const $receiptTableId = document.getElementById('receipt-table-id');
+  const $receiptItems = document.getElementById('receipt-items');
+  const $receiptTimestamp = document.getElementById('receipt-timestamp');
+
+  // === 工具函数 ===
+  function nowISO() {
+    const d = new Date();
+    return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')} ${String(d.getHours()).padStart(2,'0')}:${String(d.getMinutes()).padStart(2,'0')}`;
+  }
+
+  function formatCurrency(n) {
+    return `¥${n.toFixed(2)}`;
+  }
+
+  function normalizeTableId(raw) {
+    const match = raw.trim().match(/^([a-z]*)([0-9]{1,12})$/i);
+    return match ? match[1].toUpperCase() + match[2].padStart(2, '0') : '';
+  }
+
+  // === 渲染菜品网格 ===
+  function renderDishes() {
+    $dishesGrid.innerHTML = '';
+    DISHES.forEach(dish => {
+      const card = document.createElement('button');
+      card.type = 'button';
+      card.className = 'dish-card';
+      card.dataset.id = dish.id;
+      card.innerHTML = `
+        <div class="dish-icon">🥢</div>
+        <span class="dish-name">${dish.name}</span>
+        <div class="dish-price">${formatCurrency(dish.price)}</div>
+        <span class="dish-qty-badge">0</span>
+      `;
+      let timer;
+      let held = false;
+      const cancelHold = () => clearTimeout(timer);
+      card.addEventListener('pointerdown', event => {
+        if (event.button !== 0) return;
+        held = false;
+        cancelHold();
+        timer = setTimeout(() => {
+          held = true;
+          openDishEditor(dish);
+        }, 500);
+      });
+      for (const event of ['pointerup', 'pointercancel', 'pointerleave']) {
+        card.addEventListener(event, cancelHold);
+      }
+      card.addEventListener('contextmenu', event => event.preventDefault());
+      card.addEventListener('keydown', event => {
+        if (event.key === 'F2') {
+          event.preventDefault();
+          openDishEditor(dish);
+        }
+      });
+      card.addEventListener('click', event => {
+        const suppressClick = held && event.detail > 0;
+        held = false;
+        if (!suppressClick) addDish(dish);
+      });
+      $dishesGrid.appendChild(card);
+    });
+  }
+
+  // === 桌号输入处理 ===
+  function updateTablePreview() {
+    state.tableId = normalizeTableId($tableInput.value);
+    $tablePreview.textContent = state.tableId || '—';
+    $tablePreview.style.color = state.tableId ? '#27ae60' : '#95a5a6';
+    $errorMessage.textContent = $tableInput.value && !state.tableId ? '请输入有效桌号' : '';
+    updatePreview();
+  }
+
+  function addDish(dish) {
+    const item = state.items.find(value => value.id === dish.id);
+    if (item) {
+      item.qty = Math.min(999, item.qty + 1);
+    } else {
+      state.items.push({ id: dish.id, name: dish.name, qty: 1, note: '' });
+    }
+    updatePreview();
+  }
+
+  function openDishEditor(dish) {
+    const item = state.items.find(value => value.id === dish.id);
+    if (!item) return;
+    $editQty.value = item.qty;
+    $editNote.value = item.note;
+    $editOverlay.classList.add('active');
+    $editQty.focus();
+    $btnEditSave.onclick = () => {
+      const qty = Number($editQty.value);
+      if ($editQty.value === '' || !Number.isInteger(qty) || qty < 0 || qty > 999) {
+        $editQty.reportValidity();
+        return;
+      }
+      if (qty === 0) {
+        state.items = state.items.filter(value => value.id !== dish.id);
+      } else {
+        item.qty = qty;
+        item.note = $editNote.value.trim();
+      }
+      $editOverlay.classList.remove('active');
+      updatePreview();
+    };
+  }
+
+  // === 更新预览区 ===
+  function updatePreview() {
+    $submitBtn.disabled = !state.tableId || !state.items.length || $confirmOverlay.classList.contains('active');
+    // 更新桌号显示
+    $previewTable.textContent = state.tableId || '—';
+
+    // 清空列表
+    $previewItems.innerHTML = '';
+
+    // 填充项目
+    let total = 0;
+    state.items.forEach(item => {
+      const dish = DISHES.find(d => d.id === item.id);
+      if (!dish) return;
+      const price = dish.price * item.qty;
+      total += price;
+
+      const li = document.createElement('li');
+      li.innerHTML = `
+        <span class="item-desc">${item.name} × ${item.qty}</span>
+        <span class="item-price">${formatCurrency(price)}</span>
+      `;
+      if (item.note) {
+        const noteSpan = document.createElement('span');
+        noteSpan.className = 'item-note';
+        noteSpan.textContent = `（${item.note}）`;
+        li.appendChild(noteSpan);
+      }
+      $previewItems.appendChild(li);
+    });
+
+    // 总计与时间戳
+    $previewTotal.textContent = `总计：${formatCurrency(total)}`;
+    $previewTimestamp.textContent = '—';
+
+    // 同步更新菜品卡片数量 badge
+    DISHES.forEach(dish => {
+      const card = $dishesGrid.querySelector(`[data-id=\"${dish.id}\"]`);
+      if (card) {
+        const qty = state.items.find(i => i.id === dish.id)?.qty || 0;
+        const badge = card.querySelector('.dish-qty-badge');
+        badge.textContent = qty;
+        card.classList.toggle('added', qty > 0);
+      }
+    });
+  }
+
+  // === 提交前二次确认 ===
+  function showConfirmDialog() {
+    if (!state.tableId || !state.items.length || $confirmOverlay.classList.contains('active')) return;
+    const count = state.items.length;
+    const summary = `桌号：${state.tableId}，共 ${count} 道菜`;
+    $confirmSummary.textContent = summary;
+    $confirmOverlay.classList.add('active');
+    updatePreview();
+  }
+
+  // === 生成凭证并打印 ===
+  function generateReceipt() {
+    receipt = { tableId: state.tableId, items: state.items.map(item => ({ ...item })), timestamp: nowISO() };
+    $receiptTableId.textContent = receipt.tableId;
+    $receiptItems.innerHTML = '';
+    receipt.items.forEach(item => {
+      const dish = DISHES.find(d => d.id === item.id);
+      if (!dish) return;
+      const li = document.createElement('div');
+      li.className = 'receipt-item';
+      li.textContent = `${item.name} ×${item.qty}`;
+      if (item.note && item.note.trim() !== '') {
+        const note = document.createElement('div');
+        note.className = 'receipt-note';
+        note.textContent = `备注：${item.note.trim()}`;
+        li.appendChild(note);
+      }
+      $receiptItems.appendChild(li);
+    });
+    $receiptTimestamp.textContent = receipt.timestamp;
+    $receiptPage.hidden = false;
+    document.getElementById('receipt-status').textContent = '';
+    return receipt;
+  }
+
+  function receiptPdf(order) {
+    const canvas = document.createElement('canvas');
+    const ctx = canvas.getContext('2d');
+    const width = 720;
+    const font = '26px system-ui, sans-serif';
+    ctx.font = font;
+    const lines = [
+      '点餐凭证',
+      '桌号：' + order.tableId,
+      ...order.items.flatMap(item => [
+        item.name + ' ×' + item.qty,
+        ...(item.note ? ['备注：' + item.note] : [])
+      ]),
+      '时间：' + order.timestamp
+    ].flatMap(text => {
+      const wrapped = [''];
+      for (const char of text) {
+        const index = wrapped.length - 1;
+        if (ctx.measureText(wrapped[index] + char).width > width - 64) wrapped.push(char);
+        else wrapped[index] += char;
+      }
+      return wrapped;
+    });
+    canvas.width = width;
+    canvas.height = 72 + lines.length * 40;
+    ctx.fillStyle = '#fff';
+    ctx.fillRect(0, 0, width, canvas.height);
+    ctx.fillStyle = '#111';
+    ctx.font = font;
+    lines.forEach((line, index) => ctx.fillText(line, 32, 48 + index * 40));
+
+    // Embed the canvas JPEG as a single PDF image, retaining local CJK glyphs.
+    const jpeg = atob(canvas.toDataURL('image/jpeg', 0.9).split(',')[1]);
+    const pageWidth = 432;
+    const pageHeight = Math.round(canvas.height * pageWidth / width);
+    const draw = 'q ' + pageWidth + ' 0 0 ' + pageHeight + ' 0 0 cm /Im0 Do Q\n';
+    const objects = [
+      '<< /Type /Catalog /Pages 2 0 R >>',
+      '<< /Type /Pages /Count 1 /Kids [3 0 R] >>',
+      '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ' + pageWidth + ' ' + pageHeight +
+        '] /Resources << /XObject << /Im0 4 0 R >> >> /Contents 5 0 R >>',
+      '<< /Type /XObject /Subtype /Image /Width ' + width + ' /Height ' + canvas.height +
+        ' /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ' + jpeg.length +
+        ' >>\nstream\n' + jpeg + '\nendstream',
+      '<< /Length ' + draw.length + ' >>\nstream\n' + draw + 'endstream'
+    ];
+    let pdf = '%PDF-1.4\n';
+    const offsets = [0];
+    objects.forEach((object, index) => {
+      offsets.push(pdf.length);
+      pdf += (index + 1) + ' 0 obj\n' + object + '\nendobj\n';
+    });
+    const start = pdf.length;
+    pdf += 'xref\n0 ' + offsets.length + '\n0000000000 65535 f \n';
+    for (const offset of offsets.slice(1)) pdf += String(offset).padStart(10, '0') + ' 00000 n \n';
+    pdf += 'trailer\n<< /Size ' + offsets.length + ' /Root 1 0 R >>\nstartxref\n' + start + '\n%%EOF\n';
+    return new Blob([Uint8Array.from(pdf, char => char.charCodeAt(0))], { type: 'application/pdf' });
+  }
+
+  function downloadReceipt(order) {
+    if (!order) return;
+    const status = document.getElementById('receipt-status');
+    try {
+      const file = URL.createObjectURL(receiptPdf(order));
+      const link = document.createElement('a');
+      const stamp = order.timestamp.replaceAll('-', '').replace(':', '').replace(' ', '_');
+      link.href = file;
+      link.download = 'ORDER_' + order.tableId + '_' + stamp + '.pdf';
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(file), 30000);
+      status.textContent = '已请求下载 PDF。';
+    } catch {
+      status.textContent = 'PDF 生成失败，凭证已保留，可复制或使用浏览器打印。';
+    }
+  }
+
+  function printReceipt(order) {
+    if (!order) return;
+    let fallback;
+    const beforePrint = () => clearTimeout(fallback);
+    const download = () => {
+      clearTimeout(fallback);
+      window.removeEventListener('beforeprint', beforePrint);
+      if (order === receipt) downloadReceipt(order);
+    };
+    window.addEventListener('beforeprint', beforePrint, { once: true });
+    fallback = setTimeout(download, 3000);
+    try {
+      if (typeof window.print !== 'function' || window.print() === false) download();
+    } catch {
+      download();
+    }
+  }
+
+  function closeConfirmation() {
+    $confirmOverlay.classList.remove('active');
+    updatePreview();
+  }
+
+  // === 主流程入口 ===
+  function init() {
+    // 初始化菜品网格
+    renderDishes();
+
+    // 表单事件
+    $tableInput.addEventListener('input', updateTablePreview);
+    $tableInput.addEventListener('blur', updateTablePreview);
+
+    $submitBtn.addEventListener('click', showConfirmDialog);
+    $btnEditCancel.addEventListener('click', () => $editOverlay.classList.remove('active'));
+    $btnConfirmCancel.addEventListener('click', closeConfirmation);
+    $btnConfirmSubmit.addEventListener('click', () => {
+      if (!$confirmOverlay.classList.contains('active') || !state.tableId || !state.items.length) return;
+      $confirmOverlay.classList.remove('active');
+      const submitted = generateReceipt();
+      state.items = [];
+      $tableInput.value = '';
+      updateTablePreview();
+      printReceipt(submitted);
+    });
+    document.getElementById('print-receipt').addEventListener('click', () => printReceipt(receipt));
+    document.getElementById('download-receipt').addEventListener('click', () => downloadReceipt(receipt));
+
+    // ESC 关闭浮层
+    document.addEventListener('keydown', e => {
+      if (e.key === 'Escape') {
+        if ($editOverlay.classList.contains('active')) {
+          $editOverlay.classList.remove('active');
+        }
+        if ($confirmOverlay.classList.contains('active')) {
+          closeConfirmation();
+        }
+      }
+    });
+
+    // 防止点击背景关闭浮层（仅响应按钮）
+    $editOverlay.addEventListener('click', e => {
+      if (e.target === $editOverlay) $editOverlay.classList.remove('active');
+    });
+    $confirmOverlay.addEventListener('click', e => {
+      if (e.target === $confirmOverlay) closeConfirmation();
+    });
+  }
+
+  // 启动
+  document.addEventListener('DOMContentLoaded', init);
+</script></body></html>

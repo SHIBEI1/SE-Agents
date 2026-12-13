@@ -1,0 +1,17 @@
+{
+  "contracts": "纯前端单页应用，无服务端、无网络请求、无持久化存储；所有资源内联于单HTML文件；模块间通过同步函数调用传递Order对象；凭证生成接口接收Order并同步渲染HTML或降级PDF；状态机输出严格结构化数据：{table_id: string, items: [{id,name,qty,note}], timestamp: 'YYYY-MM-DD HH:MM'}。",
+  "acceptance": {
+    "runtime": "node",
+    "surface": "static",
+    "entry": "order-kiosk.html",
+    "tests": [
+      "tests/test_order_kiosk.js"
+    ],
+    "checks": []
+  },
+  "startup_command": null,
+  "user_decisions": [],
+  "implementation_notes": [
+    "离线 PDF 采用浏览器 Canvas 渲染并封装，不依赖外部资源或运行时安装。已在本机 Chrome 实际验证下载和内容。"
+  ]
+}

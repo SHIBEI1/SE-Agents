@@ -35,7 +35,7 @@
 | `integration/schemas.py`、`planning.py`、`reporting.py` | 兼容的黑板扩展、签署绑定和任务二/三规格交付 |
 | `integration/app.py`、`cli.py`、`human.py`、`presentation.py`、`prompts.py` | 正常入口、角色提示、业务确认交互、签署与部分结果展示 |
 | `tests/test_assignment1_decision_policy.py`、既有回归测试 | 新行为和历史运行的兼容验证 |
-| `examples/compare_convergence.py` | 用相同用例、配置和预算逐版本比较首次推荐 |
+| [对照脚本（历史版本）](https://github.com/SHIBEI1/SE-Agents/blob/eeac093e4a6b983628dcd52799a26209ce3701cc/examples/compare_convergence.py) | 用相同用例、配置和预算逐版本比较首次推荐 |
 
 ## 模拟对照
 
@@ -81,7 +81,7 @@ DeepSeek 初次尝试在需求探索阶段遇到连接错误。取得授权后�
 
 新增用例覆盖模糊自习室想法、技术/功能/价值分歧、相似异议、保留意见、硬约束冲突、预算预留、真正的方向冲突、条件性规格拦截、局部复审、模型超时、结构化输出错误及恢复，以及新硬性证据重开冻结候选。局部里程碑修改的用例只新增两次签署调用，另两份审查由版本依赖和来源快照验证后复用。
 
-对照脚本的两个版本运行示例
+在包含历史对照脚本的检出目录中可以执行以下命令
 
 ```powershell
 python -B examples/compare_convergence.py --checkout 'D:\原始副本' --output data/compare-before
