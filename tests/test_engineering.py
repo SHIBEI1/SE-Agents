@@ -645,6 +645,119 @@ def test_recheck_blocked_plan_keeps_plan_and_requires_separate_approval(
     assert approve(service, run)["status"] == "completed"
 
 
+def test_upstream_conflict_is_repaired_and_reconfirmed(tmp_path, engineering_replies, monkeypatch):
+    from integration import models
+
+    previous = models.mock_reply
+    impossible = "停止服务后，GET /items 返回 HTTP 200"
+    corrected = "服务运行时模拟读取异常，GET /items 返回 HTTP 200 和空列表"
+    reviews = []
+    repairs = []
+
+    def reply(phase, role, payload):
+        result = previous(phase, role, payload) if phase != "plan_repair" else None
+        if phase in {"requirements_spec", "engineering_design"}:
+            result["requirements"][1]["acceptance"] = impossible
+        elif phase == "task_decompose":
+            result["tasks"][2]["done_criteria"] = [impossible]
+        elif phase == "plan_review":
+            reviews.append(role)
+            if "自动修复说明" not in payload:
+                return {"findings": [{"task_id": "T003", "severity": "major",
+                                      "issue": f"R02 的验收条件无法执行。{impossible}",
+                                      "upstream_conflict": True}]}
+            assert payload["设计规格"]["requirements"][1]["acceptance"] == corrected
+            assert payload["任务计划"]["tasks"][2]["done_criteria"] == [corrected]
+            assert impossible not in str(payload["已同步的技术报告"])
+            if len(reviews) == 2:
+                return {"findings": [{"task_id": "T002", "severity": "major",
+                                      "issue": "T002 仍未覆盖读取异常。"}]}
+        elif phase == "plan_repair":
+            assert payload["用户补充说明"] == ""
+            repairs.append(payload["重大评审问题"])
+            if len(repairs) == 2:
+                return {"summary": "补齐读取异常的后端任务。",
+                        "tasks": [{"id": "T002", "done_criteria": [corrected]}]}
+            return {
+                "summary": "在服务运行时验证数据库异常兜底。",
+                "requirements": [{"id": "R02", "quote": impossible, "acceptance": corrected}],
+                "tasks": [{"id": "T003", "done_criteria": [corrected]}],
+                "report_edits": [{
+                    "section": "详细需求与验收标准",
+                    "before": impossible, "after": corrected,
+                }],
+            }
+        elif phase == "report_scope":
+            result["requirements"][1]["acceptance"] = impossible
+        return result
+
+    monkeypatch.setattr(models, "mock_reply", reply)
+    service = Service(tmp_path)
+    run = service.create("校园查询工具", RunConfig(workflow_mode="full"))
+    assert service.execute(run)["status"] == "waiting_input"
+    for kind in ("proposal_confirm", "requirements_confirm", "design_confirm"):
+        assert service.request(run)["kind"] == kind
+        assert approve(service, run)["status"] == "waiting_input"
+
+    assert service.request(run)["kind"] == "requirements_confirm"
+    board = service.store.board(run)
+    assert board.engineering.requirements_approval is None
+    assert board.engineering.design_approval is None
+    assert board.engineering.plan_approval is None
+    assert board.engineering.requirements.requirements == board.engineering.design.requirements
+    assert board.engineering.requirements.requirements[1].acceptance == corrected
+    assert board.deliberation.trace.spec_hash == fingerprint(board.engineering.requirements)
+    assert any(item.kind == "plan_repair" and item.actor == "agent" for item in board.decisions)
+    assert reviews == ["devil", "devil", "devil"]
+    assert [issues[0]["task_id"] for issues in repairs] == ["T003", "T002"]
+    assert engineering_replies.count(("task_decompose", "pm")) == 1
+
+    for kind in ("requirements_confirm", "design_confirm", "plan_confirm"):
+        assert service.request(run)["kind"] == kind
+        result = approve(service, run)
+    assert result["status"] == "completed"
+    assert Service.can_build(result, service.store.board(run))
+
+
+def test_unchanged_repair_stops_until_given_new_information(tmp_path, engineering_replies, monkeypatch):
+    from integration import models
+
+    previous = models.mock_reply
+    repairs = 0
+
+    def reply(phase, role, payload):
+        nonlocal repairs
+        if phase == "plan_repair":
+            repairs += 1
+            if repairs == 1:
+                return {"summary": "没有可验证的更正。"}
+            return {"summary": "补齐凭据校验。",
+                    "tasks": [{"id": "T001", "done_criteria": ["校验凭据并拒绝无效登录"]}]}
+        if phase == "plan_review" and "自动修复说明" not in payload:
+            return {"findings": [{"task_id": "T001", "severity": "major", "issue": "缺少凭据校验"}]}
+        return previous(phase, role, payload)
+
+    monkeypatch.setattr(models, "mock_reply", reply)
+    service = Service(tmp_path)
+    run = service.create("笔记社区", RunConfig(workflow_mode="planning"))
+    service.execute(run)
+    assert approve(service, run)["status"] == "waiting_input"
+    request = service.request(run)
+    assert request["payload"]["approval_blocked"]
+    assert not request["payload"]["repair_available"]
+    with pytest.raises(ValueError, match="没有待自动修复"):
+        answer(service, run, action="repair_plan", snapshot=request["payload"]["snapshot"])
+
+    assert answer(
+        service, run, action="repair_plan", snapshot=request["payload"]["snapshot"],
+        feedback="登录时，输错密码就提示重新输入。",
+    )["status"] == "waiting_input"
+    assert repairs == 2
+    assert not service.request(run)["payload"]["approval_blocked"]
+    assert service.store.board(run).engineering.design_approval
+    assert approve(service, run)["status"] == "completed"
+
+
 def test_static_findings_cannot_unlock_downstream(tmp_path, engineering_replies, monkeypatch):
     from integration import models
 
@@ -730,10 +843,12 @@ def test_upload_design_and_edit_gantt_in_workbench(tmp_path, engineering_replies
     root = Path(__file__).resolve().parents[1]
     service = Service(tmp_path)
     app = AppTest.from_file(str(root / "integration" / "app.py"), default_timeout=30).run()
-    spec = root / "examples" / "design-notes.md"
-    data = spec.read_bytes()
+    data = (
+        "# 笔记社区设计规格\n\n"
+        "用户登录后可以发布和查询笔记。POST /sessions 验证账号。首版使用 SQLite。\n"
+    ).encode()
     upload = BytesIO(data)
-    upload.name = spec.name
+    upload.name = "design-notes.md"
     upload.size = len(data)
     chat_input = st.chat_input
 
@@ -763,7 +878,7 @@ def test_upload_design_and_edit_gantt_in_workbench(tmp_path, engineering_replies
     run = service.store.list_runs()[0]["id"]
     board = service.store.board(run)
     assert board.idea == idea
-    assert board.design_reference.name == spec.name
+    assert board.design_reference.name == upload.name
     assert "POST /sessions" in board.design_reference.text
     assert not board.engineering.source_text
     click("确认产品方向")

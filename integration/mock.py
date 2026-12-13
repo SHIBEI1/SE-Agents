@@ -136,6 +136,8 @@ def mock_reply(task: str, role: str, payload: dict) -> dict:
         or (payload.get("对照实验") and task == "engineering_design")
     ):
         return spec_reply(task, payload)
+    if task == "plan_repair":
+        return {"summary": "模拟模式没有生成可验证的修复。"}
     if task == "feedback_impact":
         feedback = payload["feedback"]
         if any(word in feedback for word in ("措辞", "文案", "错别字", "润色")):

@@ -8,6 +8,7 @@ import streamlit as st
 
 from integration.presentation import CALL_STATUS, STAGES, STATUS
 from integration.schemas import ROLE_NAMES
+from integration.ui_theme import render_metric_strip, render_phase_list, render_section_header
 
 PHASES = (
     ("确认实现方向", ("project_probe", "project_clarify")),
@@ -85,17 +86,37 @@ def render_build_monitor(store, run, board, *, live: bool = False):
         status = STATES["cancel_requested"]
 
     stage = STAGES.get(run["stage"], "准备构建") if run["stage"] != "frame" else "准备构建"
-    st.caption(f"{status} · {stage} · 累计运行 {elapsed:.1f} 秒")
-    st.caption(f"来源报告「{build.source_name}」· 第 {build.source_revision} 版")
+    status_tone = {
+        "completed": "success",
+        "running": "accent",
+        "waiting_input": "warning",
+        "failed": "danger",
+        "partial": "teal",
+    }.get(run["status"], "default")
+    if run["cancel"] and run["status"] == "running":
+        status_tone = "warning"
+    render_section_header(
+        "activity",
+        "构建执行状态",
+        f"来源报告「{build.source_name}」· 第 {build.source_revision} 版",
+        badge=status,
+        tone=status_tone,
+    )
+    completed = sum(file["状态"] in {"已完成", "已写入"} for file in files)
+    file_metric = f"{completed}/{len(files)}" if files else "—"
+    render_metric_strip([
+        ("当前阶段", stage, status_tone),
+        ("累计运行", f"{elapsed:.1f}s", "default"),
+        ("文件进度", file_metric, "teal"),
+    ])
     if files:
-        completed = sum(file["状态"] in {"已完成", "已写入"} for file in files)
-        st.progress(completed / len(files), text=f"当前文件处理 {completed} / {len(files)}")
-    st.table(phases)
+        st.progress(completed / len(files), text=f"文件处理进度 {completed} / {len(files)}")
+    render_phase_list(phases)
     if files:
-        with st.expander("文件进度"):
+        with st.expander("文件进度", icon=":material/folder_open:"):
             st.dataframe(files, hide_index=True, width="stretch")
 
-    with st.expander("构建时间线"):
+    with st.expander("构建时间线", icon=":material/timeline:"):
         if not events:
             st.caption("当前还没有构建事件。")
         visible = events[-20:] if live else events
@@ -136,7 +157,7 @@ def render_build_monitor(store, run, board, *, live: bool = False):
         }
         for row in calls
     ]
-    with st.expander(f"模型请求记录（{len(calls)} 次）"):
+    with st.expander(f"模型请求记录（{len(calls)} 次）", icon=":material/api:"):
         if call_rows:
             st.dataframe(call_rows, hide_index=True, width="stretch")
         else:
@@ -172,5 +193,6 @@ def render_build_monitor(store, run, board, *, live: bool = False):
     }
     st.download_button(
         "下载构建复盘记录", json.dumps(review, ensure_ascii=False, indent=2),
-        file_name=f"build-trace-{run_id}.json", mime="application/json", key=f"build-trace-{run_id}",
+        file_name=f"build-trace-{run_id}.json", mime="application/json",
+        key=f"build-trace-{run_id}", icon=":material/download:", width="stretch",
     )

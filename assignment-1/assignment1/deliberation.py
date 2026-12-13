@@ -431,6 +431,25 @@ def signoff_basis_ids(board: Blackboard, option: Option) -> set[str]:
     return relevant
 
 
+def normalize_practical_signoff(board: Blackboard, reply: Signoff) -> None:
+    """Keep stale objections in the record without treating them as new vetoes."""
+    status = condition_status(board, board.proposal.option_id)
+    reply.condition_ids = list(dict.fromkeys(ref for ref in reply.condition_ids if not status.get(ref)))
+    if reply.verdict == "conditional" and not reply.condition_ids:
+        reply.verdict = "accept_with_reservation"
+    if reply.verdict == "block" and reply.basis_ids and all(status.get(ref) for ref in reply.basis_ids):
+        option = next(item for item in board.options if item.id == board.proposal.option_id)
+        # A title alone does not independently substantiate a new defect.
+        quote = reply.design_quote
+        if quote and quote != option.title and any(quote in text for text in decision_policy.design_text(option)):
+            reply.basis_ids = []
+        else:
+            reply.verdict = "accept_with_reservation"
+            reply.condition_ids = []
+            reply.reason = ("拒签依据仅涉及已处理事项，保留原意见：" + reply.reason)[:2400]
+    validate_signoff(board, reply)
+
+
 def validate_signoff(board: Blackboard, reply: Signoff) -> None:
     status = condition_status(board, board.proposal.option_id)
     if not valid_conditions(reply.condition_ids, status, reply.verdict == "conditional"):

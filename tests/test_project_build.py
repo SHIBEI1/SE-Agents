@@ -45,6 +45,40 @@ def test_build_request_timeout_pauses_without_silent_retries(tmp_path, monkeypat
     assert [row["diagnostic"] for row in service.store.call_log(run)] == ["请求超时"]
 
 
+def test_python_build_resume_changes_request_after_timeout(tmp_path, monkeypatch):
+    service = Service(tmp_path)
+    config = RunConfig()
+    run = service.create("测试构建继续", config)
+    service.store.begin(run)
+    attempts = []
+
+    def provider(phase, role, payload):
+        if phase == "project_plan":
+            return {"contracts": "入口与测试分开", "files": [
+                {"path": "app.py", "purpose": "入口", "dependencies": []},
+                {"path": "tests/test_app.py", "purpose": "测试", "dependencies": ["app.py"]},
+                {"path": "README.md", "purpose": "说明", "dependencies": []},
+            ]}
+        if phase == "project_review":
+            return {"findings": []}
+        path = payload["当前文件"]["path"]
+        if path == "app.py":
+            attempts.append(payload)
+            if len(attempts) == 1:
+                raise APITimeoutError(httpx.Request("POST", "https://example.invalid"))
+        return {"content": "# valid\n"}
+
+    monkeypatch.setattr(models, "mock_reply", provider)
+    with pytest.raises(models.BuildModelTimeout):
+        generate_files(ModelRunner(service.store, run, config), "点餐", "已确认方案", verify_locally=False)
+    files, _, _, _ = generate_files(
+        ModelRunner(service.store, run, config, resuming=True), "点餐", "已确认方案", verify_locally=False,
+    )
+    assert "app.py" in files
+    assert "已确认报告" in attempts[0] and "已确认报告" not in attempts[1]
+    assert attempts[0]["共享契约"] == attempts[1]["共享契约"]
+
+
 def test_project_file_retry_gets_failing_source_line(tmp_path, monkeypatch):
     config = RunConfig()
     service = Service(tmp_path)

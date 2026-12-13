@@ -1,0 +1,57 @@
+[theme]
+baseRadius = "0.625rem"
+buttonRadius = "0.55rem"
+showSidebarBorder = true
+font = "sans-serif"
+headingFont = "sans-serif"
+codeFont = "monospace"
+
+[theme.light]
+primaryColor = "#2563EB"
+backgroundColor = "#F7F8FB"
+secondaryBackgroundColor = "#FFFFFF"
+textColor = "#0F172A"
+borderColor = "#E2E8F0"
+codeBackgroundColor = "#F1F5F9"
+codeTextColor = "#0F172A"
+dataframeBorderColor = "#E2E8F0"
+dataframeHeaderBackgroundColor = "#F1F5F9"
+dataframeHeaderTextColor = "#334155"
+linkColor = "#2563EB"
+greenColor = "#059669"
+orangeColor = "#D97706"
+redColor = "#DC2626"
+blueColor = "#2563EB"
+violetColor = "#4F46E5"
+grayColor = "#64748B"
+
+[theme.light.sidebar]
+backgroundColor = "#EFF2F7"
+secondaryBackgroundColor = "#FFFFFF"
+textColor = "#0F172A"
+borderColor = "#E2E8F0"
+
+[theme.dark]
+primaryColor = "#3B82F6"
+backgroundColor = "#0B0F17"
+secondaryBackgroundColor = "#121926"
+textColor = "#F1F5F9"
+borderColor = "#1F2A3D"
+codeBackgroundColor = "#0F1623"
+codeTextColor = "#E2E8F0"
+dataframeBorderColor = "#1F2A3D"
+dataframeHeaderBackgroundColor = "#162032"
+dataframeHeaderTextColor = "#CBD5E1"
+linkColor = "#60A5FA"
+greenColor = "#10B981"
+orangeColor = "#F59E0B"
+redColor = "#F87171"
+blueColor = "#3B82F6"
+violetColor = "#818CF8"
+grayColor = "#94A3B8"
+
+[theme.dark.sidebar]
+backgroundColor = "#0D121C"
+secondaryBackgroundColor = "#121926"
+textColor = "#F1F5F9"
+borderColor = "#1F2A3D"

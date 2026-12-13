@@ -378,6 +378,10 @@ class Service:
         return RunConfig.model_validate(data), f"{scope}{label}上限由 {old_limit:,} 调整为 {new_limit:,}，已用量保留。"
 
     def execute(self, run_id: str, answer: dict | None = None, **options) -> dict:
+        # The UI supplies chat=None for a plain resume. An absent reply must
+        # not suppress the automatic recovery of an existing budget pause.
+        if options.get("chat") is None:
+            options.pop("chat", None)
         config = self.config(run_id)
         automatic = config.auto_expand_budget
         if automatic is None:

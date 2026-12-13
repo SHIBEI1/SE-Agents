@@ -46,6 +46,7 @@ STAGES = {
     "design_confirm": "确认设计规格",
     "task_decompose": "PM 分解开发任务",
     "plan_review": "独立评审任务计划",
+    "plan_repair": "自动定位并修复计划问题",
     "plan_confirm": "确认任务与编排",
     "orchestrate": "生成执行编排",
     "task_execute": "执行开发任务",

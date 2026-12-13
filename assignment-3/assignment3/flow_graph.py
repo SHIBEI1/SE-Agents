@@ -15,7 +15,7 @@ REPORT_STEPS = (
     "design_probe", "design_clarify", "report_scope", "report_architecture",
     "report_delivery", "report_tests", "report_review", "technical_report",
 )
-PLANNING_STEPS = {"task_decompose", "plan_review", "plan_confirm", "orchestrate"}
+PLANNING_STEPS = {"task_decompose", "plan_review", "plan_repair", "plan_confirm", "orchestrate"}
 STAGE_BY_LABEL = {label: key for key, label in STAGES.items()}
 EXECUTION_STATES = {
     "queued": "pending", "running": "running", "waiting_input": "waiting",
@@ -103,6 +103,7 @@ REWORK_ROUTES = {
     ("problem_gate", "problem_explore"), ("requirements_confirm", "requirements_spec"),
     ("design_confirm", "engineering_design"), ("plan_review", "task_decompose"),
     ("plan_confirm", "task_decompose"), ("convergence_check", "respond"),
+    ("plan_review", "plan_repair"), ("plan_confirm", "plan_repair"),
     ("divergence_gate", "supplement_divergence"), ("signoff", "revise"),
     ("proposal_confirm", "reopen_discussion"), ("proposal_confirm", "review_revision"),
 }

@@ -130,9 +130,11 @@ def validate_runtime_plan(plan: RuntimeAcceptance, paths: set[str]) -> None:
     ):
         raise ValueError("验收请求必须使用以 / 开头的本机应用路径。")
     for step in plan.checks:
+        if step.capture and not 200 <= step.status < 300:
+            raise ValueError(f"{step.label} 的 capture 需要成功的 JSON 响应；跳转不能用 capture 读取 Location。")
         paths_to_check = [*step.fields, *step.capture.values()]
         if any(
-            any(token in field for token in ("[", "]", "(", ")")) or field.startswith("$")
+            not re.fullmatch(r"[\w-]+(?:\.[\w-]+)*", field)
             for field in paths_to_check
         ):
             raise ValueError(

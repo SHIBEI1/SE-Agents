@@ -45,6 +45,7 @@ from integration.planning import (
     DesignSpecification,
     DevelopmentPlan,
     PlanEdit,
+    PlanRepair,
     PlanReview,
     ScheduledTask,
     TaskProgress,
@@ -53,6 +54,7 @@ from integration.planning import (
     fingerprint,
     refresh_ready,
     schedule,
+    unique,
     validate_plan,
 )
 from integration.reporting import export_design_spec, export_markdown
@@ -145,6 +147,7 @@ class Workshop:
             "design_confirm": self.design_confirm,
             "task_decompose": self.task_decompose,
             "plan_review": self.plan_review,
+            "plan_repair": self.plan_repair,
             "plan_confirm": self.plan_confirm,
             "orchestrate": self.orchestrate,
             "design_probe": self.design_probe,
@@ -207,35 +210,47 @@ class Workshop:
             "requirements_confirm",
             lambda state: END if state.get("halt") else (
                 "requirements_spec" if state.get("revise") else
+                "design_confirm" if state.get("plan_action") in {"confirm_requirements", "confirm_design"} else
                 "engineering_design" if self.model.config.evaluation_only else "technical_report"
             ),
-            [END, "requirements_spec", "engineering_design", "technical_report"],
+            [END, "requirements_spec", "design_confirm", "engineering_design", "technical_report"],
         )
         graph.add_edge("engineering_design", "design_confirm")
         graph.add_conditional_edges(
             "design_confirm",
             lambda state: END if state.get("halt") else (
-                "engineering_design" if state.get("revise") else "task_decompose"
+                "engineering_design" if state.get("revise") else
+                "plan_confirm" if state.get("plan_action") in {"confirm_requirements", "confirm_design"} else "task_decompose"
             ),
-            [END, "engineering_design", "task_decompose"],
+            [END, "engineering_design", "plan_confirm", "task_decompose"],
         )
         graph.add_edge("task_decompose", "plan_review")
         graph.add_conditional_edges(
             "plan_review",
             lambda state: END if state.get("halt") else (
-                "task_decompose" if state.get("revise") else
-                "orchestrate" if state.get("plan_action") == "approved" else "plan_confirm"
+                "task_decompose" if state.get("revise") else {
+                    "repair": "plan_repair", "repair_followup": "plan_repair",
+                    "confirm_requirements": "requirements_confirm",
+                    "confirm_design": "design_confirm", "approved": "orchestrate",
+                }.get(state.get("plan_action"), "plan_confirm")
             ),
-            [END, "task_decompose", "plan_confirm", "orchestrate"],
+            [END, "task_decompose", "plan_confirm", "plan_repair", "requirements_confirm",
+             "design_confirm", "orchestrate"],
+        )
+        graph.add_conditional_edges(
+            "plan_repair",
+            lambda state: "plan_review" if state.get("plan_action") == "repaired" else "plan_confirm",
+            ["plan_review", "plan_confirm"],
         )
         graph.add_conditional_edges(
             "plan_confirm",
             lambda state: END if state.get("halt") else (
                 "task_decompose" if state.get("revise") else {
                     "saved": "plan_confirm", "review": "plan_review", "recheck": "plan_review",
+                    "repair": "plan_repair",
                 }.get(state.get("plan_action"), "orchestrate")
             ),
-            [END, "task_decompose", "orchestrate", "plan_confirm", "plan_review"],
+            [END, "task_decompose", "orchestrate", "plan_confirm", "plan_review", "plan_repair"],
         )
         graph.add_edge("orchestrate", END)
         graph.add_edge("project_probe", "project_clarify")
@@ -624,6 +639,13 @@ class Workshop:
         setattr(engineering, field, expected if approved else None)
         if not approved:
             engineering.feedback.append(answer["value"]["feedback"])
+            if state.get("plan_action") in {"confirm_requirements", "confirm_design"}:
+                engineering.design_approval = engineering.plan_approval = None
+                engineering.plan = engineering.plan_review = None
+                engineering.plan_repair_snapshot = None
+                engineering.plan_repair_feedback = ""
+                engineering.plan_revisions = 0
+                engineering.schedule_rows = []
         if (approved and kind == "requirements_confirm" and document.decision_context
                 and document.decision_context.execution_status == "conditional"):
             board.outcome = "partial"
@@ -705,7 +727,7 @@ class Workshop:
         engineering.plan_review = old_review if unchanged else None
         engineering.schedule_rows = []
         board.stop_reason = (
-            "这次修改未改变任务内容，已有评审意见已保留。请调整任务计划或补充具体修改意见。"
+            "这次修改未改变任务内容，已有评审意见已保留。"
             if unchanged and old_review else None
         )
         return self.commit(
@@ -726,6 +748,14 @@ class Workshop:
         unchanged = action == "unchanged" and engineering.plan_review is not None
         if not unchanged:
             payload = {"设计规格": engineering.design.model_dump(), "任务计划": engineering.plan.model_dump()}
+            if engineering.plan_repair_snapshot == self.plan_repair_snapshot(engineering):
+                repair_note = next((item.reason for item in reversed(board.decisions)
+                                    if item.kind == "plan_repair"
+                                    and item.value.get("snapshot") == engineering.plan_repair_snapshot), None)
+                if repair_note:
+                    payload["自动修复说明"] = repair_note
+            if board.technical_report and engineering.design_approval is None:
+                payload["已同步的技术报告"] = board.technical_report.sections
             if action == "recheck":
                 request = board.decisions[-1]
                 payload["复核请求"] = {
@@ -735,18 +765,181 @@ class Workshop:
             engineering.plan_review = self.model.run(
                 "plan_review", "tech" if action == "recheck" else "devil", payload, PlanReview, check,
             )
-        major = any(f.severity == "major" for f in engineering.plan_review.findings)
-        if action == "recheck" and not major:
-            board.stop_reason = None
+        findings = [f for f in engineering.plan_review.findings if f.severity == "major"]
         manual = action == "review"
-        revise = major and not (manual or unchanged or action == "recheck") and engineering.plan_revisions < 2
+        automatic = action not in {"recheck", "repaired"}
+        repair_count = 0
+        for decision in reversed(board.decisions):
+            if decision.kind != "plan_repair":
+                break
+            repair_count += 1
+        followup = action == "repaired" and repair_count == 1
+        can_repair = engineering.plan_repair_snapshot != self.plan_repair_snapshot(engineering)
+        upstream = any(f.upstream_conflict for f in findings)
+        revise = bool(findings and automatic and not (
+            manual or unchanged or upstream
+        ) and engineering.plan_revisions < 2)
         if revise:
             engineering.plan_revisions += 1
-        approved = manual and not major
-        if approved:
-            engineering.plan_approval = fingerprint(engineering.plan)
+        next_action = ""
+        if findings and not revise and ((automatic and can_repair) or followup):
+            next_action = "repair_followup" if followup else "repair"
+        if not findings:
+            board.stop_reason = None
+            baseline = engineering.requirements
+            if baseline and engineering.requirements_approval != fingerprint(baseline):
+                next_action = "confirm_requirements"
+            elif engineering.design_approval != fingerprint(engineering.design):
+                next_action = "confirm_design"
+            elif manual:
+                engineering.plan_approval = fingerprint(engineering.plan)
+                next_action = "approved"
         return self.commit(state, "plan_review", board, halt=False, revise=revise,
-                           plan_action="approved" if approved else "")
+                           plan_action=next_action)
+
+    @staticmethod
+    def plan_repair_snapshot(engineering) -> str:
+        return digest([fingerprint(engineering.design), fingerprint(engineering.plan)])
+
+    def plan_repair(self, state: GraphState) -> GraphState:
+        phase = "plan_repair"
+        board = self.load(state, phase)
+        engineering = board.engineering
+        requirements = engineering.requirements
+        design, plan = engineering.design, engineering.plan
+        report = board.technical_report
+        snapshot = self.plan_repair_snapshot(engineering)
+        latest = board.decisions[-1] if board.decisions else None
+        feedback = (
+            latest.value.get("feedback", "").strip()
+            if latest and latest.kind == "plan_confirm" else engineering.plan_repair_feedback
+        )
+        if (snapshot == engineering.plan_repair_snapshot
+                and state.get("plan_action") != "repair_followup"
+                and (not feedback or feedback == engineering.plan_repair_feedback)):
+            return {"plan_action": "", "revise": False}
+        findings = [item.model_dump() for item in engineering.plan_review.findings if item.severity == "major"]
+        source = context(board)
+        source.pop("已确认需求规格", None)
+
+        def apply(repair, target):
+            target_engineering = target.engineering
+            unique(repair.requirements, "修复需求")
+            originals = {item.id: item for item in design.requirements}
+            changes = {}
+            for item in repair.requirements:
+                old = originals.get(item.id)
+                if old is None:
+                    raise ValueError("只能修复已有需求。")
+                if item.quote not in old.description and item.quote not in old.acceptance:
+                    raise ValueError(f"{item.id} 的原文摘录必须来自原需求或验收标准。")
+                if item.acceptance != old.acceptance or item.description not in {None, old.description}:
+                    changes[item.id] = item
+
+            def update_spec(spec):
+                revised = spec.model_copy(update={
+                    "requirements": [
+                        item.model_copy(update={
+                            "description": changes[item.id].description or item.description,
+                            "acceptance": changes[item.id].acceptance,
+                        }) if item.id in changes else item
+                        for item in spec.requirements
+                    ],
+                })
+                scope_contract.validate_content(target, revised)
+                return revised
+
+            if changes:
+                if requirements:
+                    if requirements.requirements != design.requirements:
+                        raise ValueError("当前规格与需求基线已经不一致，不能自动覆盖。")
+                    target_engineering.requirements = update_spec(requirements)
+                    target_engineering.requirements_approval = None
+                    if target.deliberation:
+                        traceability.verify_baseline_trace(board)
+                        traceability.save_trace(
+                            target, target_engineering.requirements,
+                            traceability.RequirementSources(links=target.deliberation.trace.links),
+                        )
+                target_engineering.design = update_spec(design)
+                target_engineering.design_approval = None
+                if target.deliberation and target.deliberation.trace:
+                    traceability.validate_ruling_links(
+                        target, target_engineering.design, target.deliberation.trace.links,
+                    )
+
+            unique(repair.tasks, "修复任务")
+            edits = {item.id: item for item in repair.tasks}
+            if edits.keys() - {item.id for item in plan.tasks}:
+                raise ValueError("只能修复已有任务。")
+            target_engineering.plan = plan.model_copy(update={
+                "tasks": [
+                    item.model_copy(update=edits[item.id].model_dump(exclude={"id"}, exclude_none=True))
+                    if item.id in edits else item for item in plan.tasks
+                ],
+            })
+            validate_plan(target_engineering.plan, target_engineering.design)
+            if changes and report and not repair.report_edits:
+                raise ValueError("规格更正需要同步技术报告中的需求和测试。")
+            if repair.report_edits:
+                if not report:
+                    raise ValueError("报告补丁必须对应已有报告。")
+                sections = report.sections.copy()
+                for edit in repair.report_edits:
+                    original = report.sections.get(edit.section, "")
+                    if original.count(edit.before) != 1 or sections[edit.section].count(edit.before) != 1:
+                        raise ValueError("报告补丁需引用当前章节中唯一且未被覆盖的原文。")
+                    sections[edit.section] = sections[edit.section].replace(edit.before, edit.after, 1)
+                if sections != report.sections:
+                    target.technical_report = report.model_copy(update={"sections": sections})
+                    target_engineering.design_approval = None
+            return target
+
+        try:
+            repair = self.model.run(
+                phase, "tech",
+                {**source, "规格": design.model_dump(), "任务计划": plan.model_dump(),
+                 "重大评审问题": findings,
+                 "需求基线": [item.model_dump() for item in requirements.requirements] if requirements else [],
+                 "已有技术报告": report.sections if report else {},
+                 "用户补充说明": feedback,
+                 **(traceability.specification_context(board) if board.deliberation
+                    and board.deliberation.problem else {})},
+                PlanRepair, lambda proposal: apply(proposal, board.model_copy(deep=True)),
+            )
+        except ModelInvalidOutput:
+            repair = PlanRepair(summary="自动修复未能生成可验证的更正，已保留当前草案和评审意见。")
+
+        revised = apply(repair, board.model_copy(deep=True))
+        new_snapshot = self.plan_repair_snapshot(revised.engineering)
+        if new_snapshot == snapshot and revised.technical_report == report:
+            engineering.plan_repair_snapshot = snapshot
+            engineering.plan_repair_feedback = feedback
+            board.stop_reason = " ".join(filter(None, [board.stop_reason, repair.summary]))
+            return self.commit(state, phase, board, halt=False, revise=False, plan_action="")
+
+        revised.engineering.plan_repair_snapshot = new_snapshot
+        revised.engineering.plan_repair_feedback = feedback
+        revised.engineering.plan_approval = None
+        revised.engineering.plan_review = None
+        revised.engineering.schedule_rows = []
+        revised.stop_reason = None
+        revised.decisions.append(Decision(
+            id=f"DEC-{len(revised.decisions) + 1:03}", kind=phase, actor="agent", answered_at=time.time(),
+            reason=repair.summary, value={
+                "requirements": [
+                    new.id for old, new in zip(
+                        design.requirements, revised.engineering.design.requirements, strict=True,
+                    ) if old != new
+                ],
+                "tasks": [
+                    new.id for old, new in zip(plan.tasks, revised.engineering.plan.tasks, strict=True)
+                    if old != new
+                ],
+                "snapshot": new_snapshot,
+            },
+        ))
+        return self.commit(state, phase, revised, halt=False, revise=False, plan_action="repaired")
 
     def plan_confirm(self, state: GraphState) -> GraphState:
         board = self.load(state, "plan_confirm")
@@ -758,11 +951,15 @@ class Workshop:
             "snapshot": expected, "document": plan.model_dump(), "needs_risk_ack": False,
             "approval_blocked": bool(review and any(f.severity == "major" for f in review.findings)),
             "review_required": review is None,
+            "repair_available": engineering.plan_repair_snapshot != self.plan_repair_snapshot(engineering),
+            "previous_repair_feedback": engineering.plan_repair_feedback,
         })
         value = answer["value"]
         if value == {"stop": True}:
             return self.user_stop(state, "plan_confirm", board, answer)
         self.log_decision(board, "plan_confirm", answer)
+        if value.get("action") == "repair_plan":
+            return self.commit(state, "plan_confirm", board, halt=False, revise=False, plan_action="repair")
         if value.get("action") == "recheck_plan":
             return self.commit(state, "plan_confirm", board, halt=False, revise=False,
                                plan_action="recheck")
@@ -784,16 +981,23 @@ class Workshop:
             engineering.feedback.append(value["feedback"])
             engineering.plan_revisions = 0
             return self.commit(state, "plan_confirm", board, halt=False, revise=True, plan_action="")
-        if review is not None:
+        baseline = engineering.requirements
+        needs_review = (
+            review is None or engineering.design_approval != fingerprint(engineering.design)
+            or (baseline is not None and engineering.requirements_approval != fingerprint(baseline))
+        )
+        if not needs_review:
             engineering.plan_approval = expected
         return self.commit(state, "plan_confirm", board, halt=False, revise=False,
-                           plan_action="review" if review is None else "approved")
+                           plan_action="review" if needs_review else "approved")
 
     def orchestrate(self, state: GraphState) -> GraphState:
         board = self.load(state, "orchestrate")
         engineering = board.engineering
         if engineering.plan_approval != fingerprint(engineering.plan):
             raise ValueError("当前任务计划尚未确认。")
+        if engineering.design_approval != fingerprint(engineering.design):
+            raise ValueError("当前设计规格尚未确认。")
         engineering.tasks = {task.id: TaskProgress() for task in engineering.plan.tasks}
         engineering.schedule_rows = [
             ScheduledTask.model_validate(row)
@@ -2019,6 +2223,8 @@ class Workshop:
         expected = list(dict.fromkeys([*checks, *facts, *preflight.pending_ids]))
         permitted_conditions = set(expected) | {ref for ref, verified in conditions.items() if verified}
         allowed_basis = sorted(rules.signoff_basis_ids(board, option))
+        if ledger.practical_review:
+            allowed_basis = [ref for ref in allowed_basis if not conditions.get(ref)]
         relevant = [o for o in board.objections if o.option_id == option.id and o.option_version == option.version]
         fact_ids = set(facts) | {
             item.id for item in relevant if item.kind == "factual" and item.status == "awaiting_evidence"
@@ -2074,9 +2280,8 @@ class Workshop:
                         if role in item.value["affected_roles"]
                     ],
                 }
-                review = self.model.run(
-                    "signoff", role, payload, Signoff, lambda reply: rules.validate_signoff(board, reply),
-                )
+                validator = rules.normalize_practical_signoff if ledger.practical_review else rules.validate_signoff
+                review = self.model.run("signoff", role, payload, Signoff, lambda reply: validator(board, reply))
                 if (review.verdict == "block" and review.basis_ids and not review.design_quote
                         and set(review.basis_ids) <= fact_ids):
                     review = review.model_copy(update={
@@ -2086,7 +2291,8 @@ class Workshop:
                     accepted = [ref for ref in review.condition_ids if ref in permitted_conditions]
                     if accepted != review.condition_ids:
                         review = review.model_copy(update={
-                            "verdict": "conditional" if accepted else "dissent",
+                            "verdict": ("conditional" if accepted else
+                                        "accept_with_reservation" if ledger.practical_review else "dissent"),
                             "condition_ids": accepted,
                         })
             row = ReviewBinding(
@@ -2191,8 +2397,7 @@ class Workshop:
                 [verdict.reason, *verdict.pending_ids] if verdict.status == "CONDITIONAL" else []
             )
             return self.commit(state, "signoff", board, hard_repair=False, revise=False, halt=False)
-        if (verified and not ledger.practical_review
-                and not ledger.hard_review_attempts.get(option.id)):
+        if verified and not ledger.hard_review_attempts.get(option.id):
             ledger.hard_review_attempts[option.id] = 1
             ledger.candidate_deliberation.pop(option.id, None)
             for issue in verified:

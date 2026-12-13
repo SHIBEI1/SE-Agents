@@ -159,7 +159,7 @@ class ModelRunner:
         repairable_stage = report_stage or file_stage or phase in {
             "project_plan", "project_probe", "project_review", "project_runtime_repair", "project_patch", "project_html_tail", "project_test_outline", "project_test_case",
             "requirements_spec", "engineering_design",
-            "task_decompose", "plan_review", "task_execute", "task_review", "internal_resolution",
+            "task_decompose", "plan_review", "plan_repair", "task_execute", "task_review", "internal_resolution",
             "critique", "critique_assumption", "score", "synthesize", "feasibility_gate",
             "respond", "review_revision", "requirement_trace",
             "problem_explore", "problem_definition", "semantic_cluster", "supplement_divergence",
@@ -210,6 +210,11 @@ class ModelRunner:
         ):
             raise ModelOutputTruncated(f"{task_label}的输出被截断。")
         first_attempt = 0 if repairable_stage and self.resuming else len(previous)
+        attempt_limit = 3
+        if phase == "signoff" and self.config.uses_practical_review:
+            # Reopening the same snapshot must not repeat corrections already tried.
+            first_attempt = sum(row["status"] == "invalid_output" for row in previous)
+            attempt_limit = 2
         last_diagnostic = previous[-1]["diagnostic"] if previous and repairable_stage else None
         repair = (
             f"\n上次校验问题：{last_diagnostic}。请按要求重新返回完整的 JSON。"
@@ -225,7 +230,9 @@ class ModelRunner:
             output_limit = min(output_limit, 2048)
         if phase == "review_revision" and self.config.stage_budgets.get("negotiation"):
             output_limit = min(output_limit, 3072, 1024 + 512 * len(payload.get("required_issue_ids", ())))
-        for attempt in range(first_attempt, 3):
+        if first_attempt >= attempt_limit and phase == "signoff" and last_diagnostic:
+            raise ModelInvalidOutput(f"{task_label}已停止重复校验：{last_diagnostic}")
+        for attempt in range(first_attempt, attempt_limit):
             content = canonical(payload) + repair
             request_estimate = estimate_input_tokens(system, content, provider=self.config.mode) + output_limit
             call_id, timeout = self.store.reserve(
@@ -302,7 +309,7 @@ class ModelRunner:
                 # Let the user resume from the saved file instead of silently waiting again.
                 if phase.startswith("project_") and (isinstance(exc, APITimeoutError) or status == 408):
                     raise BuildModelTimeout(f"{task_label}调用模型超时，已保存此前的构建进度。") from None
-                if attempt < 2 and (status is None or status in {408, 429} or status >= 500):
+                if attempt + 1 < attempt_limit and (status is None or status in {408, 429} or status >= 500):
                     time.sleep(0.5 * (attempt + 1))
                     continue
                 raise ModelError(f"{task_label}调用模型失败（{label}）。") from None
@@ -315,7 +322,7 @@ class ModelRunner:
                     time.monotonic() - started,
                     diagnostic=detail,
                 )
-                if (repairable_stage or not repair) and attempt < 2:
+                if (repairable_stage or not repair) and attempt + 1 < attempt_limit:
                     repair = f"\n上次校验问题：{detail}。请按要求重新返回完整的 JSON。"
                     if file_stage:
                         repair += ' 将完整文件文本放在 {"content":"..."} 中，勿用说明代替源码。'

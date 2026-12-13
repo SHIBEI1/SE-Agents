@@ -102,10 +102,38 @@ class PlanFinding(PlanningRecord):
     task_id: Reference | None = None
     severity: Literal["major", "minor"]
     issue: Line
+    upstream_conflict: bool = Field(default=False, exclude_if=lambda value: not value)
 
 
 class PlanReview(PlanningRecord):
     findings: list[PlanFinding] = Field(default_factory=list, max_length=16)
+
+
+class RequirementRepair(PlanningRecord):
+    id: Reference
+    quote: Line
+    description: Line | None = None
+    acceptance: Line
+
+
+class TaskRepair(PlanningRecord):
+    id: Reference
+    title: Line | None = None
+    done_criteria: list[Line] = Field(min_length=1, max_length=16)
+    depends_on: list[Reference] | None = None
+
+
+class ReportRepair(PlanningRecord):
+    section: Line
+    before: Line
+    after: Line
+
+
+class PlanRepair(PlanningRecord):
+    summary: Line
+    requirements: list[RequirementRepair] = Field(default_factory=list, max_length=8)
+    tasks: list[TaskRepair] = Field(default_factory=list, max_length=16)
+    report_edits: list[ReportRepair] = Field(default_factory=list, max_length=16)
 
 
 class TaskFile(PlanningRecord):
@@ -168,6 +196,8 @@ class Engineering(PlanningRecord):
     feedback: list[str] = Field(default_factory=list)
     max_parallel: int = Field(default=2, ge=1, le=4)
     plan_revisions: int = 0
+    plan_repair_snapshot: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    plan_repair_feedback: str = Field(default="", exclude_if=lambda value: not value)
     design_review_pending: bool = False
     schedule_rows: list[ScheduledTask] = Field(default_factory=list)
 
@@ -372,17 +402,34 @@ def diagram(engineering: Engineering) -> str:
     rows = schedule(engineering.plan, engineering.max_parallel)
     critical = {row["task_id"] for row in rows if row["critical"]}
     nodes = []
-    colours = {"done": "#d1f0d9", "blocked": "#ffd8d8", "failed": "#ffd8d8",
-               "review": "#ffe7b3", "ready": "#dceeff", "running": "#d7e1ff"}
+    palette = {
+        "done": ("#ECFDF5", "#10B981"),
+        "blocked": ("#FEF2F2", "#EF4444"),
+        "failed": ("#FEF2F2", "#EF4444"),
+        "review": ("#FFFBEB", "#F59E0B"),
+        "ready": ("#EFF6FF", "#3B82F6"),
+        "running": ("#EEF2FF", "#6366F1"),
+    }
     for task in engineering.plan.tasks:
         state = engineering.tasks.get(task.id, TaskProgress()).status
         label = json.dumps(f"{task.id}  {task.title}\n{STATUS_NAMES[state]}", ensure_ascii=False)
-        colour = colours.get(state, "#eeeeee")
-        pen = 3 if task.id in critical else 1
-        nodes.append(f'"{task.id}" [label={label}, fillcolor="{colour}", penwidth={pen}];')
+        fill, border = palette.get(state, ("#F8FAFC", "#94A3B8"))
+        if task.id in critical:
+            border = "#0D9488"
+        pen = 2.6 if task.id in critical else 1.3
+        nodes.append(
+            f'"{task.id}" [label={label}, fillcolor="{fill}", color="{border}", '
+            f'fontcolor="#0F172A", penwidth={pen}];'
+        )
         nodes.extend(f'"{dep}" -> "{task.id}";' for dep in task.depends_on)
-    return ('digraph Tasks { rankdir=LR; node [shape=box, style="rounded,filled", '
-            'fontname="Microsoft YaHei"]; ' + " ".join(nodes) + "}")
+    return (
+        'digraph Tasks { rankdir=LR; bgcolor="transparent"; pad="0.2"; nodesep="0.4"; '
+        'ranksep="0.55"; '
+        'node [shape=box, style="rounded,filled", margin="0.18,0.12", '
+        'fontname="PingFang SC, Microsoft YaHei, sans-serif", fontsize=11]; '
+        'edge [color="#64748B", penwidth=1.4, arrowsize=0.75]; '
+        + " ".join(nodes) + "}"
+    )
 
 
 def timeline_svg(engineering: Engineering) -> str:
@@ -392,31 +439,52 @@ def timeline_svg(engineering: Engineering) -> str:
     rows = schedule(engineering.plan, engineering.max_parallel)
     times = {row["task_id"]: row for row in rows}
     largest = max(row["planned_finish"] for row in rows)
-    height = 58 + len(rows) * 36
-    parts = [f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 {height}" '
-             'width="100%" role="img" aria-label="任务排期甘特图" fill="currentColor">']
+    height = 76 + len(rows) * 38
+    parts = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 {height}" '
+        'width="100%" role="img" aria-label="任务排期甘特图" '
+        'style="font-family:var(--se-font-sans,system-ui,sans-serif)">',
+        '<g font-size="12" fill="var(--se-text-muted, #64748B)">',
+        '<rect x="315" y="6" width="12" height="12" rx="3" fill="var(--se-teal, #0D9488)"/>',
+        '<text x="333" y="16">关键路径</text>',
+        '<rect x="405" y="6" width="12" height="12" rx="3" fill="var(--se-accent, #2563EB)"/>',
+        '<text x="423" y="16">常规任务</text>',
+        "</g>",
+    ]
     for tick in range(6):
         x = 315 + tick * 112
         parts.extend([
-            f'<text x="{x}" y="24" font-size="14">{largest * tick / 5:.3g} h</text>',
-            f'<line x1="{x}" y1="33" x2="{x}" y2="{height - 12}" '
-            'stroke="currentColor" opacity=".16"/>',
+            f'<text x="{x}" y="42" font-size="12" text-anchor="middle" '
+            'fill="var(--se-text-muted, #64748B)">'
+            f'{largest * tick / 5:.3g} h</text>',
+            f'<line x1="{x}" y1="50" x2="{x}" y2="{height - 10}" '
+            'stroke="var(--se-border, #E2E8F0)" stroke-dasharray="3 3"/>',
         ])
     tasks = sorted(engineering.plan.tasks, key=lambda t: (times[t.id]["planned_start"], t.id))
     for index, task in enumerate(tasks):
         row = times[task.id]
         x = 315 + row["planned_start"] / largest * 560
-        width = task.estimate_hours / largest * 560
-        y = 42 + index * 36
-        label = html.escape(f"{task.id} {task.title[:15]}")
-        colour = "#176b56" if row["critical"] else "#5586b5"
+        width = max(6.0, task.estimate_hours / largest * 560)
+        y = 58 + index * 38
+        if index % 2 == 0:
+            parts.append(
+                f'<rect x="0" y="{y - 4}" width="960" height="34" rx="6" '
+                'fill="var(--se-surface-2, #F8FAFC)" opacity="0.65"/>'
+            )
+        label = html.escape(f"{task.id} · {task.title[:14]}")
+        colour = "var(--se-teal, #0D9488)" if row["critical"] else "var(--se-accent, #2563EB)"
         detail = html.escape(
             f'{task.id} {task.title} · {row["planned_start"]:g}–{row["planned_finish"]:g} 小时'
         )
+        dur = f"{task.estimate_hours:g}h"
+        label_x = x + width + 8
         parts.extend([
-            f'<text x="8" y="{y + 18}" font-size="14">{label}</text>',
-            f'<rect x="{x}" y="{y}" width="{width}" height="25" rx="4" fill="{colour}">'
-            f'<title>{detail}</title></rect>',
+            f'<text x="10" y="{y + 18}" font-size="13" font-weight="550" '
+            f'fill="var(--se-text, #0F172A)">{label}</text>',
+            f'<rect x="{x:.1f}" y="{y + 1}" width="{width:.1f}" height="24" rx="6" '
+            f'fill="{colour}" opacity="0.92"><title>{detail}</title></rect>',
+            f'<text x="{label_x:.1f}" y="{y + 18}" font-size="11.5" '
+            f'fill="var(--se-text-muted, #64748B)">{dur}</text>',
         ])
     return "".join(parts) + "</svg>"
 

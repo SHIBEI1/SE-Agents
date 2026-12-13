@@ -604,7 +604,22 @@ def generate_files(
                 result = None
             try:
                 if result is None:
-                    result = model.run("project_file", "tech", payload, SourceFile, check)
+                    attempt_payload = payload
+                    if existing is None and entry.path.endswith(".py") and any(
+                        call["task"].startswith(f"project_file:tech:{digest(payload)[:20]}:")
+                        and call["diagnostic"] == "请求超时"
+                        for call in model.store.call_log(model.run_id)
+                    ):
+                        attempt_payload = dict(payload)
+                        attempt_payload.pop("已确认报告")
+                        attempt_payload["输出要求"] = (
+                            "上次生成当前文件超时。按共享契约、当前文件职责和独立验收约定紧凑实现，"
+                            "目标 5000 字符以内。将其他已规划模块的职责交给对应模块，"
+                            "通过文件清单和共享契约约定接口，不把模板、CSS 或其他模块实现复制到本文件。"
+                            "保留必要授权和输入校验，管理操作必须验证管理员身份。返回完整 JSON 源码。"
+                        )
+                        model.store.activity(model.run_id, f"{entry.path} 上次生成超时，改用精简上下文和模块分工。")
+                    result = model.run("project_file", "tech", attempt_payload, SourceFile, check)
             except ModelOutputTruncated:
                 payload["输出要求"] = (
                     "上次响应超出了输出长度。用紧凑实现完整交付当前文件，目标 4500 字符以内。"

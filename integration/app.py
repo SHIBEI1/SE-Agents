@@ -37,91 +37,29 @@ from integration.reporting import export_json, export_markdown, technical_body
 from integration.schemas import DIMENSIONS, ROLE_NAMES, DesignReference
 from integration.service import Busy, Service
 from integration.task_execution import execute_task
+from integration.ui_theme import (
+    FAVICON_SVG,
+    inject_theme_system,
+    render_metric_strip,
+    render_section_header,
+    render_sidebar_brand,
+    render_sidebar_section_label,
+    render_status_pills,
+    render_task_header,
+    render_theme_switcher,
+    render_welcome_hero,
+)
 from integration.workflow import saved_critiques
 
 ROOT = Path(__file__).resolve().parent.parent
 load_dotenv(ROOT / ".env", encoding="utf-8-sig")
-st.set_page_config(page_title="软件开发工作台", page_icon="⌘", layout="wide")
-st.html("""
-<style>
-[data-testid="stAppDeployButton"], [data-testid="stMainMenu"] {display: none;}
-[data-testid="stHeader"] {background: transparent;}
-[data-testid="stMainBlockContainer"] {max-width: 1040px; padding: 3.5rem 2.5rem 5rem;}
-[data-testid="stSidebar"] {border-right: 1px solid rgba(128,128,128,.16);}
-[data-testid="stSidebar"] [data-testid="stHeading"] h2 {font-size: 1rem; letter-spacing: -.025em;}
-[data-testid="stSidebar"] button[kind="tertiary"] {justify-content: flex-start; text-align: left;}
-[data-testid="stSidebar"] button[kind="tertiary"] p {
-    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-}
-[data-testid="stHeading"] h1 {font-size: clamp(1.8rem, 4vw, 2.65rem); letter-spacing: -.035em;}
-[data-testid="stChatMessage"] {border-radius: 16px; padding: .7rem .85rem;}
-[data-testid="stChatMessage"][aria-label*="你"] {background: rgba(128,128,128,.08);}
-[data-testid="stChatInput"] {border-radius: 18px; box-shadow: 0 2px 8px rgba(0,0,0,.06);}
-[data-testid="stExpander"] details {border-radius: 12px;}
-[data-testid="stTabs"] [role="tab"] {padding-inline: .9rem;}
-/* Keep the button above Streamlit's toolbar. */
-.st-key-build-panel-toggle {
-    position: fixed; top: .65rem; right: 1rem; width: max-content; z-index: 999991;
-}
-main.stMain {
-    --build-panel-width: 100%;
-}
-.st-key-build-panel {
-    box-sizing: border-box;
-    position: fixed; inset: 0 0 0 auto; width: var(--build-panel-width); z-index: 1010;
-    display: flex; flex-direction: column; gap: 0;
-    border-left: 1px solid rgba(128,128,128,.25);
-    background: var(--st-background-color, var(--background-color, Canvas));
-}
-.build-panel-header {
-    display: flex; align-items: center; height: 3.5rem; padding: 0 10rem 0 1.25rem;
-    border-bottom: 1px solid rgba(128,128,128,.18);
-    font-weight: 600;
-}
-.st-key-build-panel > [data-testid="stLayoutWrapper"]:has(> .st-key-build-panel-body) {
-    flex: 1; min-height: 0;
-}
-.st-key-build-panel-body {
-    box-sizing: border-box; height: 100%; min-height: 0;
-    overflow: auto; overscroll-behavior: contain; padding: 1.25rem;
-}
-.st-key-build-panel-body:has(.workflow-canvas) {padding: .45rem .5rem .5rem; gap: 0;}
-.st-key-build-panel-body :is([data-testid="stLayoutWrapper"], [data-testid="stVerticalBlock"],
-                            [data-testid="stTabs"], [data-testid="stElementContainer"],
-                            [data-testid="stHtml"], [role="tabpanel"],
-                            div:has(> [role="tablist"])):has(.workflow-canvas) {
-    display: flex; flex-direction: column; flex: 1; min-height: 0;
-}
-.st-key-build-panel-body [role="tabpanel"]:has(.workflow-canvas) [data-testid="stVerticalBlock"] {
-    gap: 0;
-}
-.st-key-build-panel-body [role="tabpanel"][hidden] {display: none;}
-.st-key-build-panel-body [role="tablist"] {flex: 0 0 auto;}
-.st-key-build-panel-body [data-testid="stElementContainer"]:has([data-workflow-snapshot]) {
-    display: none;
-}
-.build-panel-resize {display: none;}
-@media (min-width: 980px) {
-    main.stMain {
-        --build-panel-width: clamp(18rem, var(--build-panel-preferred, 40vw),
-            var(--build-panel-maximum, calc(100vw - 40rem)));
-    }
-    main.stMain:has(.st-key-build-panel) {padding-right: var(--build-panel-width);}
-    .build-panel-resize {
-        display: block; position: fixed; inset: 0 calc(var(--build-panel-width) - 5px) 0 auto;
-        width: 10px; z-index: 999991; cursor: ew-resize; touch-action: none;
-    }
-    .build-panel-resize:is(:hover, :focus-visible, [data-dragging]) {
-        background: linear-gradient(90deg, transparent 4px, var(--st-primary-color, #547899) 4px,
-            var(--st-primary-color, #547899) 6px, transparent 6px);
-    }
-    html:has(.build-panel-resize[data-dragging]) {user-select: none; cursor: ew-resize;}
-}
-@media (max-width: 680px) {
-    [data-testid="stMainBlockContainer"] {padding: 3rem 1rem 4rem;}
-}
-</style>
-""")
+st.set_page_config(
+    page_title="SE-Agents · 软件开发工作台",
+    page_icon=FAVICON_SVG,
+    layout="wide",
+    initial_sidebar_state=296,
+)
+inject_theme_system()
 
 
 @st.cache_resource
@@ -137,7 +75,7 @@ def remember_new_task_setting(key: str) -> None:
 
 
 def new_task_settings() -> tuple[str, int, bool]:
-    with st.expander("更多设置"):
+    with st.expander("更多设置", icon=":material/tune:"):
         name = st.text_input("任务名称（选填）", max_chars=60)
         parallel = st.number_input(
             "最大并行任务数", min_value=1, max_value=4,
@@ -266,7 +204,12 @@ def activity_panel(run: dict, *, live: bool = False) -> None:
     def remember_activity_state() -> None:
         st.session_state[saved] = st.session_state[key]
 
-    panel = st.expander("活动记录", key=key, on_change=remember_activity_state)
+    panel = st.expander(
+        "活动记录",
+        key=key,
+        on_change=remember_activity_state,
+        icon=":material/timeline:",
+    )
     if not panel.open:
         return
     with panel:
@@ -307,7 +250,9 @@ def running(run_id: str) -> None:
         render_engineering(service, run_id, board, schedule_task, live=True)
     if st.button(
         "停止构建" if board.project_build else "停止任务",
-        key=f"cancel-{run_id}", disabled=bool(run["cancel"]),
+        key=f"cancel-{run_id}",
+        disabled=bool(run["cancel"]),
+        icon=":material/stop_circle:",
     ):
         service.store.request_cancel(run_id)
         st.rerun()
@@ -334,7 +279,7 @@ def confirm_delete(run_id: str, name: str) -> None:
 def task_controls(run_id: str, run: dict) -> None:
     if run["status"] == "running":
         return
-    with st.expander("管理任务"):
+    with st.expander("管理任务", icon=":material/settings:"):
         with st.form(f"rename-{run_id}"):
             name = st.text_input("任务名称", value=run["name"], max_chars=60)
             submitted = st.form_submit_button("保存名称")
@@ -384,10 +329,8 @@ def read_design_reference(upload) -> DesignReference | None:
 
 
 def new_chat(name: str, parallel: int, autonomous_intake: bool) -> None:
-    st.title("软件工程工作流")
-    st.write("用户想法 → 项目方案 → 技术编排 → 项目构建")
-    st.caption("点击输入框左侧的「＋」可附上已有设计规格，支持 Markdown、TXT 和 JSON。")
     config = None
+    model_error = None
     try:
         config = configured_model()
         config = config.model_copy(update={
@@ -397,9 +340,10 @@ def new_chat(name: str, parallel: int, autonomous_intake: bool) -> None:
             "autonomous_intake": bool(autonomous_intake),
         })
     except ValueError as exc:
-        st.warning(str(exc))
-    if config:
-        st.caption(f"当前模型为 {config.model}。发送后将调用模型。")
+        model_error = str(exc)
+    render_welcome_hero(config.model if config else None)
+    if model_error:
+        st.warning(model_error)
     submission = st.chat_input(
         "输入软件想法，可附上设计规格", key="new_idea", max_chars=10000,
         accept_file=True, file_type=["txt", "md", "json"], max_upload_size=1,
@@ -419,7 +363,7 @@ def details(run_id: str, board, config, calls: list[dict]) -> None:
     if board.deliberation:
         render_discussion(board, config, calls, f"discussion-{run_id}")
         return
-    with st.expander("候选与评分"):
+    with st.expander("候选与评分", icon=":material/analytics:"):
         if board.scores:
             st.table(ranking_rows(rules.rankings(board, config.weights)))
         for option in board.options:
@@ -445,7 +389,7 @@ def details(run_id: str, board, config, calls: list[dict]) -> None:
                         )
                         st.caption(f"{ROLE_NAMES[role]} · {STANCE[row.stance]} · {grades}")
                         st.caption(zh(row.rationale))
-    with st.expander("分歧与证据"):
+    with st.expander("分歧与证据", icon=":material/fact_check:"):
         if not board.critiques:
             saved = (
                 saved_critiques(service.store, run_id, rules.critique_input(board))
@@ -480,7 +424,7 @@ def details(run_id: str, board, config, calls: list[dict]) -> None:
             st.caption(zh(evidence.excerpt))
         if not board.evidence:
             st.caption("暂无用户补充的核查材料。")
-    with st.expander("过程记录"):
+    with st.expander("过程记录", icon=":material/history:"):
         stages = [STAGES.get(row["stage"], "任务更新") for row in service.store.revisions(run_id)]
         st.caption(" → ".join(stages))
         if board.deliberation and (verdict := board.deliberation.convergence):
@@ -521,10 +465,28 @@ if future is not None and future.done():
         st.error("任务未能继续，请稍后恢复。")
 active = st.session_state.get("work") is not None
 
+def _task_icon(task: dict, selected: str | None) -> str:
+    if task["id"] == selected:
+        return ":material/folder_open:"
+    return {
+        "running": ":material/sync:",
+        "waiting_input": ":material/pending_actions:",
+        "completed": ":material/check_circle:",
+        "partial": ":material/published_with_changes:",
+        "failed": ":material/error_outline:",
+    }.get(task.get("status", ""), ":material/chat_bubble_outline:")
+
+
 with st.sidebar:
-    st.header("⌘ 软件开发工作台")
+    render_sidebar_brand()
     history = {row["id"]: row for row in service.store.list_runs()}
-    if st.button("新建任务", icon=":material/edit_square:", width="stretch", disabled=active):
+    if st.button(
+        "新建任务",
+        icon=":material/add:",
+        type="primary",
+        width="stretch",
+        disabled=active,
+    ):
         st.session_state.next_task = None
         st.rerun()
     if "next_task" in st.session_state:
@@ -532,8 +494,8 @@ with st.sidebar:
     if st.session_state.get("task_selection") not in history:
         st.session_state.task_selection = None
     selected = st.session_state.task_selection
-    st.caption("任务")
-    search = st.text_input("搜索任务", placeholder="搜索任务", label_visibility="collapsed")
+    render_sidebar_section_label("历史任务", len(history))
+    search = st.text_input("搜索任务", placeholder="搜索任务名称...", label_visibility="collapsed")
     for task_id, task in history.items():
         if search.strip().casefold() not in task["name"].casefold():
             continue
@@ -543,14 +505,13 @@ with st.sidebar:
             width="stretch",
             disabled=active,
             type="secondary" if task_id == selected else "tertiary",
-            icon=":material/folder_open:"
-            if task_id == selected
-            else ":material/chat_bubble_outline:",
+            icon=_task_icon(task, selected),
         ):
             st.session_state.next_task = task_id
             st.rerun()
     if selected is None:
         name, parallel, autonomous_intake = new_task_settings()
+    render_theme_switcher()
 
 if notice := st.session_state.pop("notice", None):
     st.success(notice)
@@ -570,9 +531,8 @@ run = service.store.run(run_id)
 board = service.store.board(run_id, run["revision"])
 config = service.config(run_id)
 build_panel(run, board, live=active or run["status"] == "running")
-st.title(run["name"])
 status = "构建中" if board.project_build and run["status"] == "running" else STATUS[run["status"]]
-st.caption(f"{status} · {'历史模拟记录' if config.mode == 'mock' else config.model}")
+render_task_header(run, board, config, status)
 if not active:
     task_controls(run_id, run)
 transcript = service.store.chat_messages(run_id)
@@ -580,11 +540,11 @@ thread = st.container(border=False, key=f"thread-{run_id}")
 with thread:
     message("user", board.idea)
     if board.design_reference:
-        with st.expander("原始设计规格附件"):
+        with st.expander("原始设计规格附件", icon=":material/attach_file:"):
             st.text(board.design_reference.name)
             st.code(board.design_reference.text, wrap_lines=True)
     if board.decisions and (not transcript or board.project_build):
-        with st.expander("此前的决定"):
+        with st.expander("此前的决定", icon=":material/history:"):
             for decision in board.decisions:
                 st.write(f"{STAGES[decision.kind]} · {decision_text(decision)}")
     for entry in transcript:
@@ -615,7 +575,7 @@ if board.engineering is None and not config.technical_mode and st.button(
 
 plan_failed = bool(
     board.engineering and run["status"] == "failed"
-    and run["stage"] in {"task_decompose", "plan_review"}
+    and run["stage"] in {"task_decompose", "plan_review", "plan_repair"}
 )
 if service.can_recheck_practical(run, board, config):
     st.info("可以按当前版本重新核对普通待验证条件，无需重新探索整个方案。")
@@ -641,9 +601,18 @@ if request:
         if proposal_question:
             option = next(item for item in board.options if item.id == board.proposal.option_id)
             st.subheader("推荐建设方案")
-            st.markdown(f"**{option.title}**")
+            render_section_header(
+                "deliberate",
+                option.title,
+                "综合评分、约束筛查与多角色复核后推荐的首选建设方向",
+                badge="推荐建设方案",
+                tone="teal",
+            )
             if deferred := request["payload"].get("deferred_confirmations"):
-                with st.expander(f"智能体替你做的默认假设（{len(deferred)} 项，请确认或修改）"):
+                with st.expander(
+                    f"智能体替你做的默认假设（{len(deferred)} 项，请确认或修改）",
+                    icon=":material/auto_fix_high:",
+                ):
                     for item in deferred:
                         label = "范围" if item.get("kind") == "scope" else "风险"
                         st.markdown(f"- **{label}**：{item.get('question', '')}")
@@ -657,7 +626,21 @@ if request:
                     "产品目标", "核心场景", "范围与非目标", "核心功能", "验收标准", "实施前待验证条件",
                 }):
                     st.markdown(zh(content))
-            with st.expander("各角色的复核结论"):
+            if board.signoffs:
+                signoff_tone = {
+                    "approve": "success",
+                    "accept_with_reservation": "teal",
+                    "conditional": "warning",
+                    "dissent": "warning",
+                    "block": "danger",
+                    "reject": "danger",
+                }
+                render_status_pills([
+                    (ROLE_NAMES[role], SIGNOFF[signoff.verdict],
+                     signoff_tone.get(signoff.verdict, "default"))
+                    for role, signoff in board.signoffs.items()
+                ])
+            with st.expander("各角色的复核结论", icon=":material/verified_user:"):
                 for role, signoff in board.signoffs.items():
                     st.write(f"{ROLE_NAMES[role]} · {SIGNOFF[signoff.verdict]} · {zh(signoff.reason)}")
             if evidence_targets := request["payload"].get("evidence_targets"):
@@ -692,8 +675,13 @@ if request:
             confirmation_labels["requirements_confirm"] = "确认规格并保留待验证条件"
         with (approval_slot or st.container()), st.form(f"approval-{request['id']}"):
             can_recheck = request["kind"] == "plan_confirm" and request["payload"].get("approval_blocked")
+            can_repair = can_recheck and request["payload"].get("repair_available", True)
+            if can_repair:
+                st.caption("可以直接让 Agent 根据评审意见修复，修改意见留空即可。")
+            elif can_recheck:
+                st.caption("如需补充，请描述你希望用户怎样使用。Agent 会根据新说明尝试修复。")
             feedback = st.text_area(
-                "修改意见或复核重点，退回时必填" if can_recheck else "修改意见，退回时必填",
+                "使用需求或补充说明（选填）" if can_recheck else "修改意见，退回时必填",
                 max_chars=2400,
             )
             feedback_options = request["payload"].get("feedback_options", {})
@@ -716,22 +704,39 @@ if request:
             risk_ack = st.checkbox("我已查看遗留问题与风险") if (
                 request["payload"].get("needs_risk_ack")
             ) else False
-            actions = st.columns(3 if can_recheck else 2)
+            actions = st.columns(4 if can_repair else 3 if can_recheck else 2)
             confirm, reject = actions[:2]
             approved = confirm.form_submit_button(
                 confirmation_labels.get(request["kind"], "确认当前版本并继续"),
                 type="primary",
+                icon=":material/check_circle:",
                 disabled=bool(request["payload"].get("approval_blocked")),
             )
-            rejected = reject.form_submit_button("调整方向或补充需求" if proposal_question else "退回修改")
-            rechecked = can_recheck and actions[2].form_submit_button("复核当前计划")
-        if rechecked:
+            rejected = reject.form_submit_button(
+                "调整方向或补充需求" if proposal_question else
+                ("补充说明并修复" if can_recheck else "退回修改"),
+                icon=":material/edit_note:",
+            )
+            rechecked = can_recheck and actions[2].form_submit_button(
+                "复核当前计划",
+                icon=":material/fact_check:",
+            )
+            repair_requested = can_repair and actions[3].form_submit_button(
+                "让 Agent 自动修复",
+                icon=":material/auto_fix_high:",
+            )
+        if repair_requested or (rejected and can_recheck and feedback.strip()):
+            schedule_approval(run_id, request, {
+                "action": "repair_plan", "snapshot": request["payload"]["snapshot"],
+                "feedback": feedback.strip(),
+            }, feedback.strip() or "根据评审意见检查需求、设计和任务，并修复技术矛盾")
+        elif rechecked:
             schedule_approval(run_id, request, {
                 "action": "recheck_plan", "snapshot": request["payload"]["snapshot"],
             }, feedback.strip() or "对照已确认规格、任务原文和依赖重新核对评审意见")
         elif approved or rejected:
             if rejected and not feedback.strip():
-                st.error("请填写修改意见。")
+                st.error("请补充你期望的使用方式。" if can_recheck else "请填写修改意见。")
             elif approved and request["payload"].get("needs_risk_ack") and not risk_ack:
                 st.error("请先查看并确认遗留风险。")
             else:
@@ -752,11 +757,31 @@ if request:
         questions = request["payload"]["questions"]
         with thread:
             if len(questions) == 1:
-                for index, option in enumerate(questions[0].get("options", []), 1):
-                    if st.button(option, key=f"choice-{request['id']}-{index}"):
-                        schedule(run_id, (request["id"], f"选 {index}"))
+                opts = questions[0].get("options", [])
+                if len(opts) >= 2:
+                    cols = st.columns(2)
+                    for index, option in enumerate(opts, 1):
+                        if cols[(index - 1) % 2].button(
+                            option,
+                            key=f"choice-{request['id']}-{index}",
+                            icon=":material/arrow_forward:",
+                            width="stretch",
+                        ):
+                            schedule(run_id, (request["id"], f"选 {index}"))
+                else:
+                    for index, option in enumerate(opts, 1):
+                        if st.button(
+                            option,
+                            key=f"choice-{request['id']}-{index}",
+                            icon=":material/arrow_forward:",
+                        ):
+                            schedule(run_id, (request["id"], f"选 {index}"))
             label = "采用建议范围并继续" if request["payload"].get("problem_clarification") else "你决定"
-            if st.button(label, key=f"delegate-{request['id']}"):
+            if st.button(
+                label,
+                key=f"delegate-{request['id']}",
+                icon=":material/auto_awesome:",
+            ):
                 schedule(run_id, (request["id"], "你决定"))
     placeholder = (
         "填写首版目标和范围"
@@ -855,8 +880,33 @@ calls = service.store.call_log(run_id)
 if not board.project_build:
     activity_panel(run)
 if build := board.project_build:
+    result = board.project_result
+    badge_text = "构建记录"
+    badge_tone = "accent"
+    acceptance_val = "未运行"
+    acceptance_tone = "default"
+    if result and result.acceptance:
+        badge_map = {"passed": "验收通过", "failed": "验收失败", "not_run": "验收未运行"}
+        tone_map = {"passed": "success", "failed": "danger", "not_run": "warning"}
+        acceptance_val = badge_map[result.acceptance.status]
+        acceptance_tone = tone_map[result.acceptance.status]
+        badge_text = acceptance_val
+        badge_tone = acceptance_tone
+    render_section_header(
+        "build",
+        "项目构建产物",
+        f"来源「{build.source_name}」· 第 {build.source_revision} 版",
+        badge=badge_text,
+        tone=badge_tone,
+    )
+    if result:
+        render_metric_strip([
+            ("输出文件", str(len(result.files)), "accent"),
+            ("本机验收", acceptance_val, acceptance_tone),
+            ("审查提示", str(len(result.review_notes)), "warning" if result.review_notes else "success"),
+        ])
     st.code(build.directory, language=None)
-    if result := board.project_result:
+    if result:
         files_tab, checks_tab = st.tabs(["项目文件", "验收结果"])
         with checks_tab:
             st.caption("打开项目里的 README.md，按说明配置、启动和运行测试。")
@@ -900,7 +950,11 @@ if build := board.project_build:
                     }
                     st.code(content.decode("utf-8"), language=syntax.get(path.suffix))
                     st.download_button(
-                        "下载此文件", content, file_name=path.name, mime="text/plain"
+                        "下载此文件",
+                        content,
+                        file_name=path.name,
+                        mime="text/plain",
+                        icon=":material/download:",
                     )
 elif board.technical_report and board.engineering is None:
     with thread, st.chat_message("开发助手", avatar=":material/terminal:"):
@@ -935,7 +989,7 @@ elif board.proposal:
                     )
 
 if service.can_build(run, board):
-    with st.expander("确认方案并构建项目"):
+    with st.expander("确认方案并构建项目", icon=":material/rocket_launch:"):
         if run["status"] == "partial":
             st.warning("这版报告标为待复核草案。请先查看其中的待处理事项。")
         with st.form(f"build-{run_id}"):
@@ -947,7 +1001,11 @@ if service.can_build(run, board):
                 "只在信任生成内容时启用，本机运行仍可能访问网络和本机文件。",
             )
             approved = st.checkbox("我已审阅并确认这版技术方案")
-            if st.form_submit_button("开始构建项目", type="primary"):
+            if st.form_submit_button(
+                "开始构建项目",
+                type="primary",
+                icon=":material/rocket_launch:",
+            ):
                 if not approved:
                     st.error("请先确认这版技术方案。")
                 else:
@@ -976,12 +1034,16 @@ if not board.project_build and (
         file_name=f"{filename}－{report_title}.md",
         mime="text/markdown",
         type="primary",
+        icon=":material/download:",
+        width="stretch",
     )
     data.download_button(
         "导出数据",
         export_json(board, config, run, calls),
         file_name=f"{filename}－分析数据.json",
         mime="application/json",
+        icon=":material/data_object:",
+        width="stretch",
     )
 if not board.project_build and (
     board.options or board.deliberation or (board.engineering is None and (board.decisions or board.technical_report))

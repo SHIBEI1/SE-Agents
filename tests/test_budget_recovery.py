@@ -245,7 +245,7 @@ def test_automatic_budget_does_not_treat_network_failures_as_progress(tmp_path, 
         return service.store.run(run)
 
     monkeypatch.setattr(service, "_execute_once", unavailable)
-    row = service.execute(run)
+    row = service.execute(run, chat=None)
     assert row["status"] == "partial" and len(resumed) == 1
     assert "模型接口连续连接失败" in service.store.board(run).stop_reason
     assert service.config(run).max_tokens == 160_000

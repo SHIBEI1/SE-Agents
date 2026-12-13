@@ -7,6 +7,46 @@ from integration.mock import OPTIONS, mock_reply
 from integration.service import Service
 
 
+def test_practical_signoff_keeps_stale_refusal_as_reservation(tmp_path, monkeypatch):
+    attempts = []
+
+    def provider(phase, role, payload):
+        if phase == "signoff" and role == "tech":
+            verified = next(ref for ref, passed in payload["conditions"].items() if passed)
+            assert verified not in payload["allowed_block_basis_ids"]
+            attempts.append(verified)
+            return {"verdict": "block", "reason": "旧评审要求再检查该条件。",
+                    "basis_ids": [verified], "repair": "检查旧条件。"}
+        if phase == "signoff":
+            return {"verdict": "approve", "reason": "首版可实施。"}
+        return mock_reply(phase, role, payload)
+
+    monkeypatch.setattr("integration.models.mock_reply", provider)
+    service = Service(tmp_path)
+    run, row = start(service, practical_review=True)
+    assert row["status"] == "waiting_input"
+    assert not service.request(run)["payload"].get("approval_blocked")
+    assert len(attempts) == 1
+    assert service.store.board(run).signoffs["tech"].verdict == "accept_with_reservation"
+
+
+def test_practical_signoff_retries_invalid_output_only_once_across_resume(tmp_path, monkeypatch):
+    def provider(phase, role, payload):
+        if phase == "signoff" and role == "tech":
+            return {"verdict": "block", "reason": "可能有风险。"}
+        return mock_reply(phase, role, payload)
+
+    monkeypatch.setattr("integration.models.mock_reply", provider)
+    service = Service(tmp_path)
+    run, row = start(service, practical_review=True)
+    assert row["status"] == "failed"
+    row = service.execute(run)
+    assert row["status"] == "failed"
+    assert "停止重复校验" in row["error"]
+    calls = [row for row in service.store.call_log(run) if row["task"].startswith("signoff:tech:")]
+    assert [row["status"] for row in calls] == ["invalid_output", "invalid_output"]
+
+
 @pytest.mark.parametrize("scenario", ["rejected", "unmet_nonfact", "conditional"])
 def test_proposal_confirmation_separates_refusal_from_verifiable_conditions(tmp_path, monkeypatch, scenario):
     def provider(phase, role, payload):

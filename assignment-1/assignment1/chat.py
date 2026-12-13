@@ -76,7 +76,9 @@ def question_text(request: dict) -> str:
     if kind == "proposal_confirm":
         return "已汇总一个推荐方案。你可以确认产品方向、调整方向或补充实际需求。"
     if kind == "plan_confirm" and payload.get("approval_blocked"):
-        return "计划还有重大评审问题。请查看评审意见，调整排期或填写意见退回 PM 重新拆分。"
+        if payload.get("repair_available", True):
+            return "任务计划发现了需要解决的问题。点击「让 Agent 自动修复」即可，无需填写技术意见。"
+        return "当前版本仍有待解决问题，已保存修复记录和评审意见。可补充你期望的使用行为，或复核当前计划。"
     if kind == "plan_confirm" and payload.get("review_required"):
         return "已保存排期草案。确认时，质疑者会先复核这版计划。"
     if kind in APPROVAL_QUESTIONS:
@@ -261,7 +263,7 @@ def structured_reply(answer: dict) -> str:
     value = answer["value"]
     if value == {"stop": True}:
         return "结束并保留结果。"
-    if value.get("action") == "edit_plan":
+    if value.get("action") in {"edit_plan", "recheck_plan", "repair_plan"}:
         return answer["reason"]
     if value.get("action") == "provide_evidence":
         issues = "、".join(value.get("issue_ids") or [value["issue_id"]])

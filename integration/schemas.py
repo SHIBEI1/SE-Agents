@@ -465,7 +465,7 @@ class Decision(Record):
     kind: Literal[
         "frame", "shortlist", "resolve", "select", "stop", "design_clarify",
         "project_clarify", "project_review_clarify",
-        "proposal_confirm", "requirements_confirm", "design_confirm", "plan_confirm", "adjudicate",
+        "proposal_confirm", "requirements_confirm", "design_confirm", "plan_confirm", "plan_repair", "adjudicate",
     ]
     value: dict
     reason: Text

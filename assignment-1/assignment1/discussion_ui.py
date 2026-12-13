@@ -13,6 +13,11 @@ from integration.presentation import (
     ranking_rows,
 )
 from integration.schemas import DIMENSIONS, ROLE_NAMES, Blackboard, RunConfig
+from integration.ui_theme import (
+    render_metric_strip,
+    render_section_header,
+    render_status_pills,
+)
 
 ORIGINS = {"user": "用户原话", "inference": "推断", "hypothesis": "待验证假设"}
 OPTION_STATUS = {
@@ -96,10 +101,21 @@ def candidate_view(board: Blackboard, key: str) -> None:
     st.markdown("#### 候选方案")
     claims = {item.id: item for item in board.claims}
     for option in board.options:
+        status_tone = {
+            "selected": "success",
+            "active": "accent",
+            "conditional": "warning",
+            "merged": "teal",
+            "rejected": "danger",
+            "superseded": "default",
+        }.get(option.status, "default")
         with st.container(border=True):
             st.markdown(f"**{option.id}@v{option.version} · {option.title}**")
             roles = dict.fromkeys(ACTORS[claims[ref].author] for ref in option.claim_ids if ref in claims)
-            st.caption(f"{OPTION_STATUS[option.status]} · {text_list(roles)}")
+            render_status_pills([
+                ("状态", OPTION_STATUS[option.status], status_tone),
+                ("贡献角色", text_list(roles), "default"),
+            ])
             st.write(option.approach)
             st.write(f"优点　{text_list(option.benefits or [option.value])}")
             st.write(f"限制与风险　{text_list([option.limitations, *option.inherited_limitations])}")
@@ -250,12 +266,24 @@ def trace_view(board: Blackboard) -> None:
 def render_discussion(board: Blackboard, config: RunConfig, calls: list[dict], key: str) -> None:
     ledger = board.deliberation
     st.subheader("设计论证")
+    major_count = sum(1 for item in board.objections if item.severity == "major")
+    verdict_badge = ""
+    verdict_tone = "teal"
+    subtitle = "多角色发散探索、异议审查与设计决策追踪"
     if ledger.convergence:
         verdict = ledger.convergence
-        label = "等待人工确认" if verdict.status == "HUMAN_REQUIRED" else verdict.status
-        st.write(f"{label} · {verdict.reason}")
-        if verdict.pending_ids:
-            st.caption(f"待处理 {text_list(verdict.pending_ids)}")
+        verdict_badge = "等待人工确认" if verdict.status == "HUMAN_REQUIRED" else verdict.status
+        verdict_tone = "warning" if verdict.status == "HUMAN_REQUIRED" else "teal"
+        subtitle = verdict.reason
+    render_section_header("deliberate", "多角色设计论证", subtitle, badge=verdict_badge, tone=verdict_tone)
+    if ledger.convergence and ledger.convergence.pending_ids:
+        st.caption(f"待处理 {text_list(ledger.convergence.pending_ids)}")
+    render_metric_strip([
+        ("候选方案", str(len(board.options)), "accent"),
+        ("重大异议", str(major_count), "warning" if major_count else "success"),
+        ("设计决策", str(len(ledger.design_decisions)), "teal"),
+        ("模型请求", str(len(calls)), "default"),
+    ])
     problem, candidates, arguments, trade, trace = st.tabs(
         ["问题与矩阵", "候选与版本", "观点与异议", "权衡与决策", "需求追踪"],
     )
@@ -269,13 +297,16 @@ def render_discussion(board: Blackboard, config: RunConfig, calls: list[dict], k
         trade_view(board, config, key)
     with trace:
         trace_view(board)
-    with st.expander("阶段预算与模型用量"):
+    with st.expander("阶段预算与模型用量", icon=":material/monitoring:"):
+        budget_rows = []
         for phase, limit in config.stage_budgets.items():
             group = [row for row in calls if TASK_PHASE.get(row["task"].partition(":")[0]) == phase]
             known_tokens = sum(row["tokens"] or 0 for row in group)
             unknown = sum(row["tokens"] is None for row in group)
-            st.write(
-                f"{PHASE_LABELS[phase]} · {len(group)}/{limit.max_calls or '—'} 次 · "
-                f"已记录 {known_tokens}/{limit.max_tokens or '—'} 词元"
-                + (f" · {unknown} 次用量待记录" if unknown else "")
-            )
+            budget_rows.append({
+                "阶段": PHASE_LABELS[phase],
+                "请求次数": f"{len(group)} / {limit.max_calls or '—'}",
+                "已记录词元": f"{known_tokens:,} / {limit.max_tokens or '—'}"
+                + (f"（{unknown} 次待记录）" if unknown else ""),
+            })
+        table(budget_rows, "暂无阶段用量记录。")
