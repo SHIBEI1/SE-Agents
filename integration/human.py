@@ -5,6 +5,7 @@ from integration.schemas import Frame, canonical
 
 DEVELOPMENT_QUESTIONS = {"design_clarify", "project_clarify", "project_review_clarify"}
 APPROVAL_QUESTIONS = {"proposal_confirm", "requirements_confirm", "design_confirm", "plan_confirm"}
+FUNNEL_QUESTIONS = {"funnel_directions", "funnel_tradeoff"}
 
 
 def validate_answer(request: dict, answer: dict) -> None:
@@ -84,9 +85,35 @@ def validate_answer(request: dict, answer: dict) -> None:
             or not set(options) <= available
         ):
             raise ValueError("请选择 1–3 个不同的有效候选。")
+    elif kind == "funnel_directions":
+        # 第一轮方向筛选：用户从发散出的方向里选 1-3 个继续深入，其余归档。
+        choices = value.get("option_ids")
+        available = {item["id"] for item in payload["options"]}
+        if (
+            not isinstance(choices, list)
+            or not 1 <= len(choices) <= 3
+            or any(not isinstance(item, str) for item in choices)
+            or len(set(choices)) != len(choices)
+            or not set(choices) <= available
+        ):
+            raise ValueError("请选择 1–3 个不同的有效方向继续讨论。")
+        if not isinstance(value.get("keep_recommended", True), bool):
+            raise ValueError("推荐标记须为布尔值。")
     elif kind == "select":
         if value.get("option_id") not in [item["option_id"] for item in payload["rankings"]]:
             raise ValueError("请选择评分阶段中的有效候选。")
+    elif kind == "funnel_tradeoff":
+        # 第三轮取舍确认：AI 已给出推荐，用户可采纳、改选或给出自己的范围意见。
+        choice = value.get("choice")
+        if choice not in ("accept", "alternative", "custom"):
+            raise ValueError("请选择采纳推荐、替代方案或自行给出意见。")
+        if choice == "alternative" and value.get("option_id") not in payload.get("alternatives", []):
+            raise ValueError("请选择有效的替代方案。")
+        if choice == "custom" and (
+            not isinstance(value.get("custom_decision"), str)
+            or not 4 <= len(value["custom_decision"].strip()) <= 2400
+        ):
+            raise ValueError("请填写 4–2400 字符的范围意见。")
     elif kind == "resolve":
         if payload["issue"]["kind"] == "value":
             choice = value.get("choice")

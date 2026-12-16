@@ -67,6 +67,15 @@ def auto_answer(request: dict) -> dict:
         options = payload["options"][:3]
         return {"option_ids": [item["id"] for item in options]}
 
+    if kind == "funnel_directions":
+        # 漏斗第一轮：采纳 AI 推荐方向（演示决策者不推翻推荐）。
+        picks = payload.get("recommended_ids") or [item["id"] for item in payload["options"][:2]]
+        return {"option_ids": picks[:3], "keep_recommended": True}
+
+    if kind == "funnel_tradeoff":
+        # 漏斗第三轮：采纳推荐，冻结范围。
+        return {"choice": "accept"}
+
     if kind in {"design_clarify", "project_clarify", "project_review_clarify"}:
         return {"reply": "按课程原型范围处理，你决定具体技术细节。"}
 

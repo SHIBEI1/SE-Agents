@@ -2,7 +2,12 @@ from __future__ import annotations
 
 import re
 
-from integration.human import APPROVAL_QUESTIONS, DEVELOPMENT_QUESTIONS, validate_answer
+from integration.human import (
+    APPROVAL_QUESTIONS,
+    DEVELOPMENT_QUESTIONS,
+    FUNNEL_QUESTIONS,
+    validate_answer,
+)
 from integration.models import ModelError, ModelRunner
 from integration.presentation import EVIDENCE, zh
 from integration.schemas import FrameNotes
@@ -112,6 +117,30 @@ def question_text(request: dict) -> str:
             f"还需要确认**{labels}**。例如「{sample}」。\n\n"
             "这些内容也可以在比较方向时再定。回复「先分析」即可继续。"
         )
+    if kind == "funnel_directions":
+        lines = ["**第一步：筛选产品方向**", "", "请从下面 1–3 个方向里选出你想继续深入的，其余会被归档。"]
+        for index, item in enumerate(payload["options"], 1):
+            brief = [f"{index}. **{zh(item['title'])}**", f"   - 定位：{zh(item.get('approach', ''))}"]
+            if item.get("value"):
+                brief.append(f"   - 解决什么：{zh(item['value'])}")
+            if item.get("features"):
+                brief.append(f"   - 主要功能：{'、'.join(zh(f) for f in item['features'][:4])}")
+            if item.get("estimated_cost"):
+                brief.append(f"   - 初步成本：{zh(item['estimated_cost'])}")
+            if item.get("limitations"):
+                brief.append(f"   - 初步风险：{zh(item['limitations'])}")
+            lines.append("\n".join(brief))
+        lines.append("\n回复「选 1 和 2」这样的编号即可，也可以只选一个。")
+        return "\n\n".join(lines)
+    if kind == "funnel_tradeoff":
+        lines = ["**第三步：确认关键取舍**", "", "方案已收敛到单一方向，请确认首版功能范围。"]
+        locked = payload.get("locked_decisions", [])
+        if locked:
+            lines.append("已锁定的决策：" + "；".join(zh(item) for item in locked))
+        if payload.get("recommendation"):
+            lines.append(f"\nAI 推荐：{zh(payload['recommendation'])}")
+        lines.append("\n回复「确认」采纳推荐，或说明你希望调整的范围（技术实现细节不需要你决定）。")
+        return "\n\n".join(lines)
     if kind in {"shortlist", "select"}:
         options = payload.get("options", []) if kind == "shortlist" else payload["rankings"]
         if kind == "shortlist":
@@ -124,7 +153,7 @@ def question_text(request: dict) -> str:
             if kind == "select":
                 score = item["score"]
                 label += f" · {score:.2f} 分" if score is not None else " · 资料不足"
-                if payload["blocking"].get(item["option_id"]):
+                if payload.get("blocking", {}).get(item["option_id"]):
                     label += " · 有待核查事项"
             lines.append(f"{index}. {label}")
         return "\n\n".join(lines)
@@ -225,6 +254,18 @@ def chat_answer(request: dict, text: str, replies: list[str], model: ModelRunner
         if missing and not defer:
             raise ValueError(f"可以继续补充{'、'.join(missing)}，也可以回复「先分析」。")
         value = {**UNDECIDED, **fields}
+    elif kind in FUNNEL_QUESTIONS:
+        if kind == "funnel_directions":
+            choices = option_choices(text, payload["options"], multiple=True)
+            if not 1 <= len(choices) <= 3:
+                raise ValueError("请回复要保留的 1–3 个方向编号，例如「选 1 和 2」。")
+            value = {"option_ids": choices, "keep_recommended": True}
+        else:
+            plain = text.rstrip("。！!")
+            if plain in {"确认", "同意", "通过", "采用推荐"}:
+                value = {"choice": "accept"}
+            else:
+                value = {"choice": "custom", "custom_decision": text[:2400]}
     elif kind in {"shortlist", "select"}:
         multiple = kind == "shortlist"
         items = payload["options"] if multiple else payload["rankings"]

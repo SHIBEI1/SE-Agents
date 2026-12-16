@@ -61,6 +61,11 @@ def demo(service: Service, blocked: bool) -> str:
             value = {"verdict": "defer"}
         elif request["kind"] == "select":
             value = {"option_id": "OPT-002" if blocked else "OPT-001"}
+        elif request["kind"] == "funnel_directions":
+            picks = [item["id"] for item in request["payload"]["options"][:2]]
+            value = {"option_ids": picks or ["OPT-001"], "keep_recommended": True}
+        elif request["kind"] == "funnel_tradeoff":
+            value = {"choice": "accept"}
         else:
             raise RuntimeError("模拟样例遇到未知人工步骤。")
         service.execute(
@@ -90,6 +95,10 @@ def main() -> None:
     start.add_argument(
         "--no-autonomous-intake", action="store_true",
         help="保留前置人工澄清：范围歧义会先打断用户，而不是采用默认假设留待末端确认。",
+    )
+    start.add_argument(
+        "--no-human-funnel", action="store_true",
+        help="关闭人工引导漏斗：不在方向筛选/方案选择/取舍确认三处引入人工决策。",
     )
     for name in ("show", "cancel"):
         commands.add_parser(name).add_argument("run_id")
@@ -122,6 +131,7 @@ def main() -> None:
                 "chat_mode": args.workflow == "full", "max_calls": 100, "max_tokens": 800_000,
                 "max_output_tokens": 8192,
                 "autonomous_intake": args.workflow == "full" and not args.no_autonomous_intake,
+                "human_funnel": args.workflow == "full" and not args.no_human_funnel,
             })
             run_id = service.create(read_idea(args.file), config)
             service.execute(run_id)

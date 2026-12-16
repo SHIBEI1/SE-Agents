@@ -58,6 +58,10 @@ class RunConfig(Record):
     # 而是采用合理默认并记录为待确认项，在末端的唯一一次确认里集中展示。
     # 默认关闭以保留既有“前置人工澄清”语义；完整流程入口显式开启。
     autonomous_intake: bool = False
+    # 人工引导漏斗：在方向筛选(shortlist)、方案选择(select)、取舍确认(decision_gate)
+    # 三个关键节点引入人工决策，并把已确认的范围/决策锁定，后续讨论不得自动推翻。
+    # 与 autonomous_intake 正交：漏斗管“在哪些点让人拍板”，自主入口管“前置澄清是否打断”。
+    human_funnel: bool = False
     decision_policy: bool = Field(default=False, exclude_if=lambda value: not value)
     validation_reserve_calls: int = Field(default=4, ge=0, le=16)
     validation_reserve_fraction: float = Field(default=0.15, ge=0, le=0.5)
@@ -545,6 +549,22 @@ class CandidateDeliberation(Record):
     scoring_eligible: bool = False
 
 
+class FunnelState(Record):
+    """人工引导漏斗的收敛状态：记录每轮人工缩小后的决策空间。
+
+    active_candidates 每轮必须单调收缩（是上一轮的子集）；被淘汰的候选不再进入讨论。
+    locked_decisions 是人工已确认的产品方向/功能范围，后续讨论不得自动推翻。
+    """
+
+    round: int = Field(default=0, ge=0, le=3)
+    active_candidates: list[str] = Field(default_factory=list)
+    eliminated_candidates: list[str] = Field(default_factory=list)
+    locked_decisions: list[str] = Field(default_factory=list)
+    open_questions: list[str] = Field(default_factory=list)
+    allow_new_candidates: bool = False
+    decision_refs: list[str] = Field(default_factory=list)
+
+
 class Deliberation(Record):
     generation: int = Field(default=1, ge=1)
     delegated_decisions: bool = Field(default=False, exclude_if=lambda value: not value)
@@ -592,6 +612,8 @@ class Deliberation(Record):
     objection_history: list[Objection] = Field(default_factory=list)
     # 自主需求入口采用默认假设/默认接受风险时登记在这里，供末端唯一一次确认集中展示。
     deferred_confirmations: list[dict] = Field(default_factory=list, exclude_if=lambda value: not value)
+    # 人工引导漏斗的收敛状态（human_funnel 开启时逐轮写入）。
+    funnel_state: FunnelState | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class Proposal(Record):

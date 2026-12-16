@@ -69,6 +69,7 @@ from integration.schemas import (
     DraftRevision,
     Evidence,
     Frame,
+    FunnelState,
     Objection,
     ObjectionTransition,
     ReviewBinding,
@@ -1166,8 +1167,74 @@ class Workshop:
         phases.supplement(board, self.model)
         return self.commit(state, "supplement_divergence", board, exploration_step="supplement")
 
+    @staticmethod
+    def _option_brief(item) -> dict:
+        """方案方向摘要：给人工筛选看的是产品方向，不是技术实现细节。"""
+        return {
+            "id": item.id,
+            "title": item.title,
+            "approach": item.approach,
+            "value": item.value,
+            "features": list(item.features)[:5],
+            "limitations": item.limitations,
+            "estimated_cost": item.estimated_cost,
+            "validation_plan": item.validation_plan,
+        }
+
+    def funnel_directions(self, state: GraphState, board: Blackboard) -> GraphState:
+        """漏斗第一轮：人工从发散方向中筛选，把讨论空间从 N 收缩到 1-3。"""
+        candidates = [item for item in board.options
+                      if item.status not in {"rejected", "merged", "superseded"}]
+        options = [self._option_brief(item) for item in candidates]
+        answer = self.ask(state, "funnel_directions", "round-1", {
+            "options": options,
+            "recommended_ids": [item.id for item in candidates[:2]],
+            "round": 1,
+        })
+        if answer["value"] == {"stop": True}:
+            return self.user_stop(state, "shortlist", board, answer)
+        selected = list(answer["value"]["option_ids"])
+        selected_ids = set(selected)
+        eliminated = [item.id for item in candidates if item.id not in selected_ids]
+        board.shortlist = selected
+        decision = self.log_decision(board, "shortlist", {
+            **answer,
+            "value": {**answer["value"], "option_ids": selected, "round": 1},
+        })
+        ledger = board.deliberation
+        ledger.funnel_state = FunnelState(
+            round=1, active_candidates=selected, eliminated_candidates=eliminated,
+            locked_decisions=[f"保留方向：{item.title}" for item in candidates if item.id in selected_ids],
+            decision_refs=[decision.id],
+        )
+        return self.commit(state, "shortlist", board)
+
+    def _lock_funnel_choice(self, board: Blackboard, selected, record, rankings: list[dict], *, round_no: int) -> None:
+        """冻结人工选定的方案，并把本轮选择写入漏斗状态（范围单调收缩）。"""
+        ledger = board.deliberation
+        ledger.frozen_option = selected.id
+        ledger.frozen_version = selected.version
+        state = ledger.funnel_state or FunnelState()
+        state.round = max(state.round, round_no)
+        if selected.id not in state.active_candidates:
+            # 第一轮未入选、但在第二轮被人工选回：记录为人工重新开放，允许。
+            state.eliminated_candidates = [i for i in state.eliminated_candidates if i != selected.id]
+        state.active_candidates = [selected.id]
+        state.eliminated_candidates = [
+            i for i in state.eliminated_candidates if i != selected.id
+        ] + [row["option_id"] for row in rankings if row["option_id"] != selected.id
+             and row["option_id"] not in state.eliminated_candidates]
+        state.locked_decisions.append(f"选定方案：{selected.title}")
+        state.decision_refs.append(record.id)
+        ledger.funnel_state = state
+
     def shortlist(self, state: GraphState) -> GraphState:
         board = self.load(state, "shortlist")
+        if board.deliberation and self.model.config.human_funnel and not self.model.config.evaluation_only:
+            # 漏斗第一轮：人工筛选产品方向。发散出的方案只展示方向摘要（定位/场景/主要
+            # 功能/初步成本与风险/推荐理由），由用户选出 2-3 个继续深入，其余归档。
+            # 这一层在 internal_deliberation 之前，确保 full 模式下人也真正参与方向决策。
+            return self.funnel_directions(state, board)
         if board.deliberation and (board.deliberation.problem or self.model.config.evaluation_only):
             board.shortlist = exploration.review_candidates(board, self.model.config.max_review_candidates)
         elif self.model.config.internal_deliberation or len(board.options) <= 3:
@@ -1656,15 +1723,35 @@ class Workshop:
         board = self.load(state, "select")
         if board.deliberation:
             controller = DeliberationController(self.model.config)
-            selected = controller.recommend(board)
-            if selected is None:
+            ai_selected = controller.recommend(board)
+            if ai_selected is None:
                 board.outcome, board.stop_reason = "partial", "没有通过硬约束筛查的候选。"
                 board.deliberation.convergence = result("INFEASIBLE", board.stop_reason)
                 return self.commit(state, "select", board, halt=True)
-            row = next(
-                item for item in rules.rankings(board, self.model.config.weights)
-                if item["option_id"] == selected.id
-            )
+            rankings = rules.rankings(board, self.model.config.weights)
+            # 漏斗第二轮：把 AI 推荐作为默认，交给人做最终方案选择。
+            # 用户可改选其他排序候选；一旦选定即冻结，后续只完善、不再竞争。
+            if self.model.config.human_funnel and not self.model.config.evaluation_only:
+                answer = self.ask(state, "select", "round-2", {
+                    "rankings": rankings,
+                    "recommended_id": ai_selected.id,
+                    "round": 2,
+                })
+                if answer["value"] == {"stop": True}:
+                    return self.user_stop(state, "select", board, answer)
+                chosen_id = answer["value"]["option_id"]
+                selected = next(
+                    item for item in board.options if item.id == chosen_id
+                    and item.status not in {"rejected", "merged", "superseded"}
+                )
+                record = self.log_decision(board, "select", {
+                    **answer,
+                    "value": {**answer["value"], "option_version": selected.version},
+                })
+                self._lock_funnel_choice(board, selected, record, rankings, round_no=2)
+                return self.commit(state, "select", board, halt=False)
+            selected = ai_selected
+            row = next(item for item in rankings if item["option_id"] == selected.id)
             score = row["score"] if row["score"] is not None else "资料不足"
             if decision_policy.enabled(board):
                 board.deliberation.frozen_option = selected.id
@@ -1715,6 +1802,28 @@ class Workshop:
         self.log_decision(board, "select", answer)
         return self.commit(state, "select", board)
 
+    def _record_funnel_tradeoff(self, board: Blackboard, answer: dict) -> None:
+        """登记第三轮取舍确认，并把人的范围意见写入锁定决策。"""
+        value = answer["value"]
+        choice = value.get("choice")
+        reply = (
+            value["custom_decision"].strip() if choice == "custom"
+            else f"采纳推荐：{value.get('option_id', '首版聚焦已选方向')}"
+        )
+        decision = self.log_decision(board, "design_clarify", {
+            **answer,
+            # 下游技术报告会读取 design_clarify 的 value["reply"]，这里补上人的范围意见。
+            "value": {**value, "round": 3, "reply": reply},
+        })
+        ledger = board.deliberation
+        funnel = ledger.funnel_state
+        funnel.round = 3
+        funnel.decision_refs.append(decision.id)
+        if choice == "custom":
+            funnel.locked_decisions.append(f"用户范围意见：{value['custom_decision'].strip()}")
+        elif choice == "alternative":
+            funnel.locked_decisions.append(f"用户替代方案：{value['option_id']}")
+
     def waive_risk_by_default(
         self, state: GraphState, board: Blackboard, option, issue
     ) -> None:
@@ -1741,6 +1850,26 @@ class Workshop:
         selection = next(item for item in reversed(board.decisions) if item.kind == "select")
         option = next(item for item in board.options if item.id == selection.value["option_id"])
         controller = DeliberationController(self.model.config)
+        # 漏斗第三轮：确认关键设计取舍，冻结首版功能与范围。只在 round<3 时提问，
+        # interrupt 恢复后 round 已置 3，不会重复打断。之后进入可行性审查与文档生成。
+        ledger = board.deliberation
+        if (
+            self.model.config.human_funnel
+            and not self.model.config.evaluation_only
+            and ledger.funnel_state
+            and ledger.funnel_state.round < 3
+        ):
+            answer = self.ask(state, "funnel_tradeoff", "round-3", {
+                "round": 3,
+                "selected_option": self._option_brief(option),
+                "locked_decisions": list(ledger.funnel_state.locked_decisions),
+                "tradeoffs": [item.title for item in ledger.design_decisions][:6],
+                "alternatives": [],
+                "recommendation": "采纳当前推荐：首版聚焦已选方向，未纳入的建议进入后续验证。",
+            })
+            if answer["value"] == {"stop": True}:
+                return self.user_stop(state, "decision_gate", board, answer)
+            self._record_funnel_tradeoff(board, answer)
         if decision_policy.enabled(board):
             candidate = candidate_deliberation(board, option)
             if candidate.scoring_eligible:
