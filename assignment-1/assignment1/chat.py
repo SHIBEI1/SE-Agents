@@ -78,6 +78,13 @@ def frame_notes(text: str, model: ModelRunner) -> dict[str, str]:
 
 def question_text(request: dict) -> str:
     kind, payload = request["kind"], request["payload"]
+    if kind == "funnel_assumption":
+        instructions = ("请填写依据来源和摘要，提交后复核。"
+                        if payload["needs_evidence"] else "回复「确认」或「修改为 新内容」。")
+        return (f"**核对假设 {payload['step']} / {payload['total']}**\n\n"
+                f"{payload['statement']}\n\n{payload['hint']}\n\n{instructions}")
+    if kind == "requirements_confirm" and payload.get("review_count"):
+        return "请审阅需求规格。你可以逐条核对假设，或直接确认当前规格。"
     if kind == "funnel_reopen":
         from assignment1.funnel import REOPEN_CAUSES
 
@@ -244,6 +251,21 @@ def chat_answer(request: dict, text: str, replies: list[str], model: ModelRunner
     kind, payload = request["kind"], request["payload"]
     if text.rstrip("。！!") in {"结束并保留结果", "结束任务"}:
         value = {"stop": True}
+    elif kind == "funnel_assumption":
+        value = {"ref": payload["ref"], "snapshot": payload["snapshot"], "action": "confirm"}
+        reply = text
+        if payload["needs_evidence"]:
+            pieces = re.split(r"[；;]", text, maxsplit=2)
+            if len(pieces) != 3:
+                raise ValueError("请按「确认；依据来源；摘要」或「修改为 新内容；依据来源；摘要」回复。")
+            reply, value["source"], value["excerpt"] = pieces
+        if reply.strip().rstrip("。！!") != "确认":
+            match = re.fullmatch(r"修改为[：:\s]*(.+)", reply.strip(), re.S)
+            if not match:
+                raise ValueError("请回复「确认」或「修改为 新内容」。")
+            value.update(action="edit", statement=match[1].strip())
+    elif kind in APPROVAL_QUESTIONS and payload.get("review_count") and text in {"逐条核对", "核对假设"}:
+        value = {"action": "review_assumptions", "snapshot": payload["snapshot"]}
     elif kind == "funnel_reopen":
         if text not in {"批准", "拒绝"}:
             raise ValueError("请明确回复批准或拒绝。")
@@ -353,6 +375,8 @@ def structured_reply(answer: dict) -> str:
     value = answer["value"]
     if value == {"stop": True}:
         return "结束并保留结果。"
+    if value.get("action") in {"confirm", "edit", "review_assumptions"}:
+        return ("修改为 " + value["statement"]) if value.get("statement") else answer["reason"]
     if value.get("action") in {"edit_plan", "recheck_plan", "repair_plan"}:
         return answer["reason"]
     if value.get("action") == "provide_evidence":

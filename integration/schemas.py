@@ -488,6 +488,7 @@ class Decision(Record):
         "frame", "shortlist", "resolve", "select", "stop", "design_clarify",
         "project_clarify", "project_review_clarify",
         "proposal_confirm", "requirements_confirm", "design_confirm", "plan_confirm", "plan_repair", "adjudicate", "funnel_tradeoff", "funnel_reopen",
+        "funnel_assumption",
     ]
     value: dict
     reason: Text

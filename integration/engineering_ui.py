@@ -4,6 +4,7 @@ import io
 import zipfile
 
 import streamlit as st
+from assignment1.assumption_review import reviewed_texts
 
 from integration.human import validate_answer
 from integration.planning import (
@@ -34,7 +35,7 @@ ACTIONS = {
 }
 
 
-def spec_view(spec):
+def spec_view(spec, reviewed=None):
     st.markdown(f"#### {spec.title}")
     st.write(spec.overview)
     st.dataframe(
@@ -55,8 +56,11 @@ def spec_view(spec):
             )
         for item in spec.constraints:
             st.write(f"约束：{item}")
-        for item in spec.assumptions:
-            st.warning(f"待验证假设：{item}")
+    for i, item in enumerate(spec.assumptions, 1):
+        if reviewed and reviewed.get(f"SPEC-{i}") == item:
+            st.success(f"已核对表述 · {item}")
+        else:
+            st.warning(f"待验证假设 · {item}")
 
 
 def edit_task_plan(service, run_id, engineering, request):
@@ -133,7 +137,7 @@ def render_engineering(service, run_id, board, dispatch_task, *, live=False, req
             expanded=engineering.design is None,
             icon=":material/checklist:",
         ):
-            spec_view(engineering.requirements)
+            spec_view(engineering.requirements, reviewed_texts(board, engineering.requirements))
             render_status_pills([
                 ("需求基线", "已确认" if req_confirmed else "待确认",
                  "success" if req_confirmed else "warning"),
@@ -189,7 +193,7 @@ def render_engineering(service, run_id, board, dispatch_task, *, live=False, req
                     width="stretch",
                 )
         with st.expander("设计规格", expanded=engineering.plan is None, icon=":material/architecture:"):
-            spec_view(spec)
+            spec_view(spec, reviewed_texts(board, spec))
     if board.technical_report:
         if not live:
             st.download_button(

@@ -25,6 +25,8 @@ STAGES = {
     "scope_refine": "细化单一方案",
     "funnel_directions": "筛选产品方向",
     "funnel_tradeoff": "确认首版范围",
+    "funnel_assumption": "逐条核对待验证假设",
+    "recover_requirements": "复查已保存的需求规格",
     "funnel_reopen": "复核范围变更",
     "score_feedback": "复核有分歧的评分",
     "feedback_impact": "判断退回意见涉及的范围",

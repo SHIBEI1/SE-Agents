@@ -7,6 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Annotated, TypedDict, TypeVar
 
 from assignment1 import (
+    assumption_review,
     decision_policy,
     exploration,
     funnel,
@@ -112,6 +113,10 @@ class GraphState(TypedDict, total=False):
     review_reserve: bool
     change: dict
     return_stage: str
+    assumption_queue: list[dict]
+    assumption_index: int
+    recovering_spec: bool
+    checking_facts: bool
 
 
 class ProjectDecisionStopped(Exception):
@@ -148,6 +153,8 @@ class Workshop:
         stages = {
             "reopen_entry": lambda state: {},
             "funnel_reopen": self.funnel_reopen,
+            "funnel_assumption": self.funnel_assumption,
+            "recover_requirements": self.recover_requirements,
             "requirements_spec": self.requirements_spec,
             "requirements_confirm": self.requirements_confirm,
             "engineering_design": self.engineering_design,
@@ -214,17 +221,34 @@ class Workshop:
             ["engineering_design", END],
         )
         graph.add_conditional_edges(
-            "requirements_spec", lambda state: END if state.get("halt") else "requirements_confirm",
-            [END, "requirements_confirm"],
+            "requirements_spec",
+            lambda state: "recover_requirements" if state.get("recovering_spec") else (
+                END if state.get("halt") else "requirements_confirm"
+            ),
+            [END, "recover_requirements", "requirements_confirm"],
+        )
+        graph.add_conditional_edges(
+            "recover_requirements", lambda state: END if state.get("halt") else (
+                "funnel_assumption" if state.get("assumption_queue") else "requirements_confirm"
+            ),
+            [END, "funnel_assumption", "requirements_confirm"],
+        )
+        graph.add_conditional_edges(
+            "funnel_assumption", lambda state: END if state.get("halt") else (
+                "funnel_assumption" if state.get("assumption_queue") else
+                "review_revision" if state.get("checking_facts") else "requirements_confirm"
+            ),
+            [END, "funnel_assumption", "review_revision", "requirements_confirm"],
         )
         graph.add_conditional_edges(
             "requirements_confirm",
             lambda state: END if state.get("halt") else (
+                "funnel_assumption" if state.get("assumption_queue") else
                 "requirements_spec" if state.get("revise") else
                 "design_confirm" if state.get("plan_action") in {"confirm_requirements", "confirm_design"} else
                 "engineering_design" if self.model.config.evaluation_only else "technical_report"
             ),
-            [END, "requirements_spec", "design_confirm", "engineering_design", "technical_report"],
+            [END, "funnel_assumption", "requirements_spec", "design_confirm", "engineering_design", "technical_report"],
         )
         graph.add_conditional_edges(
             "engineering_design", lambda state: END if state.get("halt") else "design_confirm",
@@ -363,10 +387,10 @@ class Workshop:
             [END, "scope_refine", "decision_gate", "draft"],
         )
         graph.add_conditional_edges(
-            "score", self.after_scoring, [END, "score_feedback", "select"],
+            "score", self.after_scoring, [END, "score_feedback", "select", "decision_gate"],
         )
         graph.add_conditional_edges(
-            "score_feedback", self.after_scoring, [END, "score_feedback", "select"],
+            "score_feedback", self.after_scoring, [END, "score_feedback", "select", "decision_gate"],
         )
         for start, destination in (
             ("shortlist", "critique"),
@@ -389,10 +413,11 @@ class Workshop:
         graph.add_conditional_edges(
             "proposal_confirm",
             lambda state: END if state.get("halt") else (
+                "funnel_assumption" if state.get("assumption_queue") else
                 "review_revision" if state.get("evidence_submitted") else
                 "reopen_discussion" if state.get("revise") else "requirements_spec"
             ),
-            [END, "review_revision", "reopen_discussion", "requirements_spec"],
+            [END, "funnel_assumption", "review_revision", "reopen_discussion", "requirements_spec"],
         )
         graph.add_conditional_edges(
             "reopen_discussion", lambda state: state.get("feedback_route", "frame"),
@@ -438,6 +463,8 @@ class Workshop:
     def after_scoring(self, state: GraphState) -> str:
         if state.get("halt"):
             return END
+        if state.get("checking_facts"):
+            return "decision_gate"
         if self.exploration_enabled(state):
             board = self.store.board(state["run_id"], state["revision"])
             if not state.get("negotiation_budget_stop") and trade_study.targets(
@@ -461,7 +488,10 @@ class Workshop:
             verdict = board.deliberation.convergence
             if decision_policy.enabled(board) and verdict.status not in {"CONVERGED", "ADJUDICATED", "CONDITIONAL"}:
                 blockers = blockers or [verdict.reason]
-        if funnel.state(board) and not blockers and not board.proposal_review_issues:
+        facts = assumption_review.facts(board)
+        if state.get("reopened_conditional") and facts:
+            return self.start_assumption_review(state, board, "proposal_confirm", facts)
+        if funnel.state(board) and not facts and not blockers and not board.proposal_review_issues:
             answer = self.automatic({"approve": True, "snapshot": snapshot}, "已冻结范围且通过多角色签署")
         else:
             answer = self.ask(state, "proposal_confirm", snapshot[:12], {
@@ -470,7 +500,7 @@ class Workshop:
                 "approval_blocked": bool(blockers),
                 "approval_blocking_reasons": blockers,
                 "scope_frozen": bool(funnel.state(board)),
-                "evidence_targets": targets,
+                "evidence_targets": targets, "review_count": len(facts),
                 "deferred_confirmations": (
                     list(board.deliberation.deferred_confirmations) if board.deliberation else []
                 ),
@@ -480,6 +510,8 @@ class Workshop:
             })
         if answer["value"] == {"stop": True}:
             return self.user_stop(state, "proposal_confirm", board, answer)
+        if answer["value"].get("action") == "review_assumptions":
+            return self.start_assumption_review(state, board, "proposal_confirm", facts)
         if state.get("reopened_conditional"):
             board.outcome = board.stop_reason = None
             board.engineering.requirements_approval = None
@@ -652,6 +684,44 @@ class Workshop:
             exploration_step="", feedback_route="frame", review_targets=[],
         )
 
+    def recover_requirements(self, state):
+        board = self.load(state, "recover_requirements")
+        try:
+            assumption_review.restore_draft(board, self.model.config)
+        except ValueError as exc:
+            return {**self.scope_stop(state, board, "requirements_spec", exc), "recovering_spec": False}
+        return self.start_assumption_review(state, board, "recover_requirements",
+                                            assumption_review.draft_items(board))
+
+    def start_assumption_review(self, state, board, phase, items):
+        board.outcome = board.stop_reason = None
+        board.engineering.requirements_approval = None
+        return self.commit(state, phase, board, assumption_queue=items, assumption_index=0,
+                           recovering_spec=False, reopened_conditional=False, halt=False, revise=False)
+
+    def funnel_assumption(self, state):
+        board = self.load(state, "funnel_assumption")
+        queue, index = state["assumption_queue"], state["assumption_index"]
+        item = queue[index]
+        payload = assumption_review.payload(board, item, index + 1, len(queue))
+        answer = self.ask(state, "funnel_assumption", item["ref"], payload)
+        if answer["value"] == {"stop": True}:
+            return self.user_stop(state, "funnel_assumption", board, answer)
+        record = self.log_decision(board, "funnel_assumption", answer)
+        assumption_review.apply(board, item, record)
+        if index + 1 < len(queue):
+            return self.commit(state, "funnel_assumption", board, assumption_index=index + 1)
+        if payload["needs_evidence"]:
+            decision_policy.archive_reviews(board)
+            for adr in board.deliberation.design_decisions:
+                adr.status = "superseded"
+            board.deliberation.trace = board.proposal = board.technical_report = None
+            board.engineering = type(board.engineering)(max_parallel=board.engineering.max_parallel)
+            return self.commit(state, "funnel_assumption", board, assumption_queue=[], checking_facts=True,
+                               review_targets=[payload["option_id"]], negotiation_budget_stop=False,
+                               round_in_progress=False, hard_repair=False)
+        return self.commit(state, "funnel_assumption", board, assumption_queue=[], checking_facts=False)
+
     def scope_stop(self, state, board, phase, error):
         board.outcome = "partial"
         board.stop_reason = f"冻结范围校验未通过，已保留当前草稿。{error}"[:2300]
@@ -705,15 +775,28 @@ class Workshop:
         engineering = board.engineering
         expected = fingerprint(document)
         risk = kind == "design_confirm" and engineering.design_review_pending
-        if funnel.state(board) and not risk and not state.get("plan_action"):
+        items = []
+        if kind == "requirements_confirm" and funnel.state(board):
+            funnel.validate_spec(board, document)
+            traceability.verify_baseline_trace(board)
+            if not state.get("plan_action"):
+                items = assumption_review.facts(board) or assumption_review.draft_items(board)
+            require_review = bool(items or document.decision_context.execution_status == "conditional"
+                        or any(d.kind == "funnel_assumption" for d in board.decisions))
+        else:
+            require_review = risk
+        if funnel.state(board) and not require_review and not state.get("plan_action"):
             answer = self.automatic({"approve": True, "snapshot": expected}, "冻结范围校验通过")
         else:
             answer = self.ask(state, kind, expected[:12], {
-                "snapshot": expected, "document": document.model_dump(), "needs_risk_ack": risk,
-                "approval_blocked": False,
+                "snapshot": expected, "document": document.model_dump(),
+                "needs_risk_ack": risk,
+                "approval_blocked": False, "review_count": len(items),
             })
         if answer["value"] == {"stop": True}:
             return self.user_stop(state, kind, board, answer)
+        if answer["value"].get("action") == "review_assumptions":
+            return self.start_assumption_review(state, board, kind, items)
         self.log_decision(board, kind, answer)
         approved = answer["value"]["approve"]
         field = {"requirements_confirm": "requirements_approval",
@@ -775,6 +858,8 @@ class Workshop:
                                            "engineering_design")
                 funnel.validate_spec(board, spec, final=False)
                 check(spec)
+                if assumption_review.reviewed_texts(board, baseline):
+                    spec.assumptions = baseline.assumptions.copy()
                 engineering.design = spec
             except ValueError as exc:
                 return self.scope_stop(state, board, "engineering_design", exc)
@@ -2326,7 +2411,7 @@ class Workshop:
                 board.outcome, board.stop_reason = "partial", verdict.reason
             if verdict.status == "CONDITIONAL":
                 option.status = "conditional"
-            return self.commit(state, "decision_gate", board, halt=stop)
+            return self.commit(state, "decision_gate", board, halt=stop, checking_facts=False)
         verdict = controller.evaluate(board, option, signed=False)
         if verdict.status == "HUMAN_REQUIRED" and "USER-GOAL" not in verdict.pending_ids:
             for issue in board.objections:

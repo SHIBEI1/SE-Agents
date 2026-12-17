@@ -20,7 +20,7 @@ from dotenv import load_dotenv
 from integration.budgets import PHASE_LABELS
 from integration.demo_sessions import load_demo_sessions
 from integration.engineering_ui import render_engineering
-from integration.human import APPROVAL_QUESTIONS, DEVELOPMENT_QUESTIONS
+from integration.human import APPROVAL_QUESTIONS, DEVELOPMENT_QUESTIONS, validate_answer
 from integration.models import configured_model
 from integration.presentation import (
     CALL_STATUS,
@@ -603,7 +603,7 @@ if plan_failed:
     if st.button("继续任务", key=f"resume-plan-{run_id}"):
         schedule(run_id)
 
-request = service.request(run_id) if config.mode != "mock" else None
+request = service.request(run_id) if config.mode != "mock" or config.uses_funnel else None
 approval_slot = render_engineering(service, run_id, board, schedule_task, request=request)
 
 if (f := funnel.state(board)) and f.scope_frozen:
@@ -642,6 +642,32 @@ if request:
     ):
         with thread:
             message("assistant", question_text(request))
+    if request["kind"] == "funnel_assumption":
+        current = request["payload"]
+        with st.form(f"assumption-{request['id']}"):
+            st.subheader(f"核对假设 {current['step']} / {current['total']}")
+            st.progress((current["step"] - 1) / current["total"])
+            statement = st.text_area("当前假设，可直接修改", value=current["statement"],
+                                     max_chars=max(1200, len(current["statement"])), key=f"text-{request['id']}")
+            st.caption(current["hint"])
+            if current["needs_evidence"]:
+                source = st.text_input("依据来源", max_chars=1200, key=f"source-{request['id']}")
+                excerpt = st.text_area("依据摘要", max_chars=1200, key=f"excerpt-{request['id']}")
+            else:
+                st.caption("确认的是需求表述。实际测试和授权仍需单独核实。")
+            if st.form_submit_button("确认本条并继续", type="primary"):
+                value = {"action": "confirm", "ref": current["ref"], "snapshot": current["snapshot"]}
+                if statement.strip() != current["statement"]:
+                    value.update(action="edit", statement=statement.strip())
+                if current["needs_evidence"]:
+                    value.update(source=source.strip(), excerpt=excerpt.strip())
+                reason = "修改并确认本条假设" if value["action"] == "edit" else "确认本条假设"
+                try:
+                    validate_answer(request, {"request_id": request["id"], "value": value, "reason": reason})
+                except ValueError as exc:
+                    st.error(str(exc))
+                else:
+                    schedule_approval(run_id, request, value, reason)
     if request["kind"] == "funnel_reopen":
         for label in ("批准", "拒绝"):
             if st.button(label, key=f"{request['id']}-{label}"):
@@ -712,7 +738,19 @@ if request:
                                 "issue_ids": issue_ids, "verdict": verdicts[verdict],
                                 "source": source, "excerpt": excerpt,
                             }, "补充所选事实异议的核查材料")
+        if count := request["payload"].get("review_count"):
+            label = "重新核对假设" if (
+                request["kind"] == "requirements_confirm" and any(
+                    d.kind == "funnel_assumption" and d.value["ref"].startswith("SPEC-")
+                    for d in board.decisions
+                )
+            ) else "逐条核对待验证假设"
+            if st.button(f"{label}（{count} 项）", key=f"verify-{request['id']}"):
+                schedule_approval(run_id, request, {
+                    "action": "review_assumptions", "snapshot": request["payload"]["snapshot"],
+                }, "逐条核对待验证假设")
         confirmation_labels = {
+            "requirements_confirm": "确认需求规格并继续" if funnel.state(board) else "确认当前版本并继续",
             "proposal_confirm": "确认产品方向",
             "design_confirm": "确认设计规格并拆任务",
             "plan_confirm": (
@@ -934,7 +972,12 @@ if config.mode != "mock" and (pause := service.resumable_pause(run, board, confi
                     st.caption("已累计的用量和轮次继续计入对应的上限。")
                     if st.form_submit_button("更新上限并继续", type="primary"):
                         schedule_budget_resume(run_id, run["revision"], int(new_limit))
-elif (config.mode != "mock" and (can_reopen_conditional := getattr(service, "can_reopen_conditional", None))
+elif service.can_recover_requirements(run, board):
+    with thread:
+        st.info("已保存首版范围和需求草稿。可以重新校验原稿，再逐条核对假设。")
+        if st.button("复查草稿并核对假设", key=f"recover-spec-{run_id}", type="primary"):
+            schedule(run_id)
+elif ((config.mode != "mock" or config.uses_funnel) and (can_reopen_conditional := getattr(service, "can_reopen_conditional", None))
       and can_reopen_conditional(run, board)):
     with thread:
         st.info("产品方向和规格已保存。以下条件待验证，实施暂缓。")

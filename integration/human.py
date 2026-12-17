@@ -65,6 +65,37 @@ def validate_answer(request: dict, answer: dict) -> None:
         ):
             raise ValueError("请填写核查结论、可核对的来源和内容摘要。")
         return
+    if kind == "funnel_assumption":
+        from assignment1.funnel import validate_scope_text
+
+        if value.get("ref") != payload["ref"] or value.get("snapshot") != payload["snapshot"]:
+            raise ValueError("假设或规格已更新，请核对当前条目。")
+        action = value.get("action")
+        allowed = {"action", "ref", "snapshot"}
+        if action == "edit":
+            allowed.add("statement")
+            text = value.get("statement")
+            if not isinstance(text, str) or not 1 <= len(text.strip()) <= 1200:
+                raise ValueError("请填写修正后的假设，最多 1200 字。")
+            if text.strip() == payload["statement"]:
+                raise ValueError("内容未变化，可以直接确认原文。")
+            validate_scope_text(payload["scope"], payload["hard_constraints"], [("修正内容", text)])
+        elif action != "confirm":
+            raise ValueError("请确认或修改当前假设。")
+        if payload["needs_evidence"]:
+            allowed.update({"source", "excerpt"})
+            if any(not isinstance(value.get(k), str) or not 1 <= len(value[k].strip()) <= 1200
+                   for k in ("source", "excerpt")):
+                raise ValueError("请提供可以核对的依据来源和摘要。")
+        if set(value) != allowed:
+            raise ValueError("只能处理当前假设，不能同时改变已冻结范围。")
+        return
+    if kind in {"proposal_confirm", "requirements_confirm"} and value.get("action") == "review_assumptions":
+        if not payload.get("review_count") or value != {
+            "action": "review_assumptions", "snapshot": payload["snapshot"],
+        }:
+            raise ValueError("当前版本没有可核对的假设。")
+        return
     if kind == "funnel_reopen":
         if type(value.get("approve")) is not bool or set(value) != {"approve"}:
             raise ValueError("必须明确批准或拒绝当前范围变更")

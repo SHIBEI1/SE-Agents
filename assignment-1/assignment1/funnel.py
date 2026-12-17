@@ -392,10 +392,32 @@ def freeze(board, decision, result):
     snapshot(board, decision, "frozen")
 
 
+def outside_scope_mention(part, label):
+    """Negation applies to its own list, never to a later positive action."""
+    text = normalized(part)
+    term = normalized(label)
+    for match in re.finditer(re.escape(term), text):
+        prefix = text[:match.start()]
+        actions = list(re.finditer(
+            r"(?:不|不得|禁止|无需)(?:再|直接|额外|强制)?(?:新增|引入|包含|纳入|支持|提供|实现|开发|启用|含|做)|禁止|不得|无需|"
+            r"排除|延期|推迟|后续版本|暂缓|新增|引入|纳入|支持|提供|实现|开发|启用|必须|改为|但是|而是",
+            prefix,
+        ))
+        if actions and actions[-1][0].startswith(("不", "禁止", "无需", "排除", "延期", "推迟", "后续版本", "暂缓")):
+            continue
+        if re.match(r"(?:功能)?(?:暂不|不纳入|不支持|不提供|不实现|不新增|延期|推迟|排除)", text[match.end():]):
+            continue
+        return True
+    return False
+
+
 def validate_text(board, surfaces):
-    f = state(board)
+    validate_scope_text(features(state(board)), constraints(board), surfaces)
+
+
+def validate_scope_text(scope, hard_constraints, surfaces):
     for location, text in surfaces:
-        for ref, rule in constraints(board).items():
+        for ref, rule in hard_constraints.items():
             # Numeric caps with an explicit unit. Match the same subject only.
             bound = re.search(
                 r"([\w]{2,8})(不得超过|不超过|至多|最多|≤|至少|不少于|≥)\s*(\d+(?:\.\d+)?)\s*([a-zA-Z]+|毫秒|秒|分钟|小时|人|个|次|天|周)",
@@ -413,14 +435,11 @@ def validate_text(board, surfaces):
                 lower = op in {"至少", "不少于", "≥"}
                 if float(found[1]) < float(value) if lower else float(found[1]) > float(value):
                     raise ValueError(f"{location} 违反硬约束 {ref} {rule}")
-        for label in [*f.excluded_features, *f.deferred_features]:
+        for label in scope["excluded_features"] + scope["deferred_features"]:
             if feature_id(label) in text:
                 raise ValueError(f"{location} 引用非首版功能编号 {feature_id(label)}")
             for part in re.split(r"[。；;！？!?，,\n]", text):
-                if normalized(label) in normalized(part) and not re.search(
-                    r"禁止|不含|不纳入|不支持|不提供|排除|延期|后续版本|不实现|无需|不得|不包含",
-                    part,
-                ):
+                if outside_scope_mention(part, label):
                     raise ValueError(f"{location} 引入非首版功能 {label}")
 
 
