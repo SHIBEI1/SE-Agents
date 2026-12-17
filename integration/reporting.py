@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from assignment1 import deliberation as rules
 
+from integration import acceptance
 from integration.planning import DesignSpecification, export_plan
 from integration.presentation import (
     EVIDENCE,
@@ -148,7 +149,9 @@ def export_technical_report(board: Blackboard, name: str) -> str:
 
 def export_markdown(board: Blackboard, config: RunConfig, run: dict, calls: list[dict]) -> str:
     if board.engineering and board.engineering.plan and not board.project_build:
-        return export_plan(board.engineering) + "\n"
+        return export_plan(board.engineering) + "\n\n" + acceptance.render_markdown(
+            board.engineering
+        ) + "\n"
     if board.technical_report:
         return export_technical_report(board, run["name"])
     if board.engineering and board.engineering.design:

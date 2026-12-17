@@ -6,6 +6,7 @@ import zipfile
 import streamlit as st
 from assignment1.assumption_review import reviewed_texts
 
+from integration import acceptance
 from integration.human import validate_answer
 from integration.planning import (
     STATUS_NAMES,
@@ -279,15 +280,39 @@ def render_engineering(service, run_id, board, dispatch_task, *, live=False, req
         else:
             render_board(service, run_id, board, dispatch_task, live)
     with export_tab:
-        for requirement in engineering.design.requirements:
-            implementing = [t.id for t in engineering.plan.tasks
-                            if requirement.id in t.requirement_ids]
-            st.write(f"{requirement.id}　{requirement.description}　对应 {'、'.join(implementing)}")
+        acceptance_view = acceptance.matrix(engineering)
+        st.markdown("**需求—设计—任务—测试验收矩阵**")
+        if acceptance_view["planned"]:
+            st.caption(
+                "验收任务（测试或人工验收）全部通过才算该需求已验收；"
+                "仅生成代码不算验收完成。"
+            )
+            st.dataframe(
+                [{"需求": f"{row['requirement_id']} {row['description']}",
+                  "优先级": row["priority"], "模块": "、".join(row["modules"]) or "无",
+                  "开发任务": "、".join(row["development_tasks"]) or "无",
+                  "验收任务": "；".join(
+                      f"{item['id']}（{item['status_label']}）"
+                      for item in row["verification_tasks"]) or "无",
+                  "验收状态": row["state_label"],
+                  "验收证据": "；".join(row["evidence"]) or "无"}
+                 for row in acceptance_view["rows"]],
+                hide_index=True, width="stretch",
+            )
+            summary = acceptance_view["summary"]
+            st.caption("验收进度：" + "；".join(
+                f"{acceptance.STATE_LABELS[key]} {summary[key]}"
+                for key in acceptance.STATE_LABELS if summary[key]
+            ) + f"（共 {summary['total']} 条需求）。")
+            for gap in acceptance_view["gaps"]:
+                st.warning(gap)
+        else:
+            st.info(acceptance_view["gaps"][0])
         current = engineering.model_copy(
             update={"schedule_rows": [ScheduledTask.model_validate(row) for row in rows]}
         )
         has_deliverables = any(p.output for p in engineering.tasks.values())
-        ex_cols = st.columns(3 if has_deliverables else 2)
+        ex_cols = st.columns(4 if has_deliverables else 3)
         ex_cols[0].download_button(
             "下载任务计划 JSON", current.model_dump_json(indent=2),
             file_name="development-plan.json", mime="application/json",
@@ -298,6 +323,11 @@ def render_engineering(service, run_id, board, dispatch_task, *, live=False, req
             mime="text/markdown", key=f"plan-md-{run_id}",
             icon=":material/description:", width="stretch",
         )
+        ex_cols[2].download_button(
+            "下载需求验收矩阵", acceptance.render_markdown(engineering),
+            file_name="acceptance-matrix.md", mime="text/markdown",
+            key=f"acceptance-md-{run_id}", icon=":material/fact_check:", width="stretch",
+        )
         if has_deliverables:
             archive = io.BytesIO()
             with zipfile.ZipFile(archive, "w") as z:
@@ -305,7 +335,7 @@ def render_engineering(service, run_id, board, dispatch_task, *, live=False, req
                     if progress.output:
                         for item in progress.output.files:
                             z.writestr(f"{task_id}/{item.path}", item.content)
-            ex_cols[2].download_button(
+            ex_cols[3].download_button(
                 "下载分任务交付物", archive.getvalue(), file_name="task-deliverables.zip",
                 mime="application/zip", key=f"deliverables-{run_id}",
                 icon=":material/folder_zip:", width="stretch",
