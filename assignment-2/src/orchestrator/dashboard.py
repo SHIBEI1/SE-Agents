@@ -4,14 +4,14 @@ import html
 import json
 import sqlite3
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from threading import Lock, Thread
 from pathlib import Path
-from urllib.parse import parse_qs, urlsplit, urlencode
+from threading import Lock, Thread
+from urllib.parse import parse_qs, urlencode, urlsplit
 
+from .agent_executor import execute_agent
 from .engine import Orchestrator, TaskStatus
 from .executor import execute
-from .agent_executor import execute_agent
-from .plan import load_plan, PlanError
+from .plan import PlanError, load_plan
 
 
 def serve(plan_path, db_path, port=8510, *, show_summary=False):

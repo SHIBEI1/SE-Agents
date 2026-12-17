@@ -6,7 +6,6 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
-
 from orchestrator.engine import Orchestrator, TaskStatus
 from orchestrator.executor import execute
 from orchestrator.plan import PlanError, load_plan

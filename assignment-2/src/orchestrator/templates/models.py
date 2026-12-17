@@ -1,6 +1,6 @@
 """Bookstore data model for the first implementation task."""
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 
 def positive(value: int) -> bool:

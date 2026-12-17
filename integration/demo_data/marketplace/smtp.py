@@ -2,8 +2,8 @@ import os
 import smtplib
 import socket
 import time
-from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
+from email.mime.text import MIMEText
 from urllib.parse import quote
 
 # SMTP configuration from environment

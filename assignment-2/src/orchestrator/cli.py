@@ -7,10 +7,7 @@ import json
 import sys
 from pathlib import Path
 
-from . import Orchestrator, PlanError, TaskStatus, load_plan
-from .plan import validate_plan
-
-
+from . import Orchestrator, PlanError, load_plan
 from .agent import ModelRequestError, decompose
 from .agent_executor import execute_agent
 from .assembly import assemble
@@ -21,6 +18,7 @@ from .contracts import (
     validate_handoff_manifest,
 )
 from .executor import execute
+from .plan import validate_plan
 from .quality import quality_decompose
 
 
