@@ -34,6 +34,10 @@ def describe(service: Service, run_id: str) -> dict:
         "request": service.request(run_id),
     }
     config = service.config(run_id)
+    if config.uses_funnel:
+        description["metrics"] = service.store.stage_metrics(run_id)
+        if f := board.deliberation.funnel_state:
+            description["snapshots"] = [x.model_dump() for x in f.stage_snapshots]
     if pause := service.resumable_pause(row, board, config):
         verdict = board.deliberation.convergence if board.deliberation else None
         description["pause"] = {**pause.model_dump(), "pending_ids": verdict.pending_ids if verdict else []}
@@ -62,8 +66,7 @@ def demo(service: Service, blocked: bool) -> str:
         elif request["kind"] == "select":
             value = {"option_id": "OPT-002" if blocked else "OPT-001"}
         elif request["kind"] == "funnel_directions":
-            picks = [item["id"] for item in request["payload"]["options"][:2]]
-            value = {"option_ids": picks or ["OPT-001"], "keep_recommended": True}
+            value = {"option_ids": request["payload"]["recommended_ids"], "keep_recommended": True}
         elif request["kind"] == "funnel_tradeoff":
             value = {"choice": "accept"}
         else:
@@ -106,6 +109,9 @@ def main() -> None:
     resume.add_argument("run_id")
     resume.add_argument("--revision", type=int, help="show 显示的停机版本")
     resume.add_argument("--limit", type=int, help="触发停机的阶段或任务的新累计上限")
+    change = commands.add_parser("reopen", help="申请单项范围变更，另行回复批准或拒绝")
+    change.add_argument("run_id")
+    change.add_argument("file", type=Path)
     answer = commands.add_parser("answer")
     answer.add_argument("run_id")
     answer.add_argument("file", type=Path, help="包含 request_id、value、reason 的 JSON")
@@ -144,6 +150,8 @@ def main() -> None:
                 raise ValueError("历史模拟任务只供查看。请使用真实模型新建技术报告任务。")
             if args.command == "resume":
                 service.execute(run_id, budget_revision=args.revision, resume_limit=args.limit)
+            elif args.command == "reopen":
+                service.execute(run_id, reopen=json.loads(args.file.read_text(encoding="utf-8")))
             elif args.command == "answer":
                 service.execute(run_id, json.loads(args.file.read_text(encoding="utf-8")))
             elif args.command == "reply":

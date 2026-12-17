@@ -24,6 +24,13 @@ def validate_answer(request: dict, answer: dict) -> None:
         return
     kind = request["kind"]
     payload = request["payload"]
+    if kind in FUNNEL_QUESTIONS or (kind == "select" and payload.get("round") == 2):
+        for key in ("custom_decision", "preferences"):
+            if key in value and (not isinstance(value[key], str) or len(value[key]) > 2400):
+                raise ValueError("补充意见须为最多 2400 字符的文本")
+        if kind != "funnel_tradeoff" and (value.get("required_features") or value.get("deferred_features")
+                                         or (kind == "select" and value.get("excluded_features"))):
+            raise ValueError("请在首版取舍时提交功能调整")
     if kind == "plan_confirm" and value.get("action") in ("edit_plan", "recheck_plan", "repair_plan"):
         if value.get("snapshot") != payload["snapshot"]:
             raise ValueError("任务计划已更新，请刷新后重试。")
@@ -58,7 +65,13 @@ def validate_answer(request: dict, answer: dict) -> None:
         ):
             raise ValueError("请填写核查结论、可核对的来源和内容摘要。")
         return
+    if kind == "funnel_reopen":
+        if type(value.get("approve")) is not bool or set(value) != {"approve"}:
+            raise ValueError("必须明确批准或拒绝当前范围变更")
+        return
     if kind in APPROVAL_QUESTIONS:
+        if kind == "proposal_confirm" and payload.get("scope_frozen") and not value.get("approve"):
+            raise ValueError("已冻结方案请通过变更申请调整")
         if type(value.get("approve")) is not bool or value.get("snapshot") != payload["snapshot"]:
             raise ValueError("确认必须对应当前规格或任务计划版本。")
         if value["approve"] and payload.get("approval_blocked"):
@@ -116,6 +129,15 @@ def validate_answer(request: dict, answer: dict) -> None:
             or not set(choices) <= available
         ):
             raise ValueError("请选择 1–3 个不同的有效方向继续讨论。")
+        from assignment1.funnel import check_lists
+
+        check_lists(value)
+        excluded = value.get("excluded_ids", [])
+        if (not isinstance(excluded, list) or not all(isinstance(x, str) for x in excluded)
+                or set(excluded) - available or set(choices) & set(excluded)):
+            raise ValueError("方向排除项无效或与保留项冲突")
+        if not isinstance(value.get("preferences", ""), str):
+            raise ValueError("偏好应为文本")
         if not isinstance(value.get("keep_recommended", True), bool):
             raise ValueError("推荐标记须为布尔值。")
     elif kind == "select":
@@ -128,6 +150,10 @@ def validate_answer(request: dict, answer: dict) -> None:
             raise ValueError("请选择采纳推荐、替代方案或自行给出意见。")
         if choice == "alternative" and value.get("option_id") not in payload.get("alternatives", []):
             raise ValueError("请选择有效的替代方案。")
+        if "required" in payload:
+            from assignment1.funnel import resolve_scope
+
+            resolve_scope(payload, value)
         if choice == "custom" and (
             not isinstance(value.get("custom_decision"), str)
             or not 4 <= len(value["custom_decision"].strip()) <= 2400

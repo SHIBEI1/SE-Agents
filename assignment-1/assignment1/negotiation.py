@@ -275,7 +275,19 @@ def apply_revision(
     board: Blackboard, old: Option, seed: OptionSeed, changes: str, sources: list[str],
 ) -> None:
     ledger = board.deliberation
+    if f := ledger.funnel_state:
+        if old.id not in f.active_candidates or old.id in f.eliminated_candidates or old not in board.options:
+            raise ValueError("不能修订已淘汰方向或旧版本")
+        # Preserve identity and user-facing positioning even when agents rewrite the proposal.
+        seed = seed.model_copy(update={
+            k: getattr(old, k) for k in ("title", "audience", "scenario", "value", "exploration_choices")
+        })
+        if f.scope_frozen:
+            seed = seed.model_copy(update={"features": old.features})
+        ledger.automatic_revisions[old.id] = ledger.automatic_revisions.get(old.id, 0) + 1
     version = old.version + 1
+    if ledger.funnel_state and ledger.frozen_option == old.id:
+        ledger.frozen_version = version
     ledger.option_history.append(old.model_copy(update={
         "status": "superseded", "elimination_reason": f"由 {old.id}@v{version} 替换",
     }, deep=True))
@@ -314,6 +326,11 @@ def apply_revision(
         board.objections.remove(issue)
     for issue in board.objections:
         if issue.option_id != new.id:
+            continue
+        if ledger.funnel_state and issue.status in {"resolved", "deferred", "adjudicated"} and not (
+            set(issue.target_ids) & set(sources) or issue.id in sources or issue.hard_block_quote
+        ):
+            issue.option_version = version
             continue
         issue.decision_id = None
         if issue.status in {"awaiting_review", "awaiting_evidence", "escalated", "open"}:

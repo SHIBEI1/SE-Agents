@@ -10,6 +10,7 @@ from pathlib import Path
 
 import streamlit as st
 from assignment1 import deliberation as rules
+from assignment1 import funnel
 from assignment1.chat import question_text
 from assignment1.discussion_ui import render_discussion
 from assignment3.build_ui import render_build_monitor
@@ -605,12 +606,46 @@ if plan_failed:
 request = service.request(run_id) if config.mode != "mock" else None
 approval_slot = render_engineering(service, run_id, board, schedule_task, request=request)
 
+if (f := funnel.state(board)) and f.scope_frozen:
+    with st.expander("已冻结范围与变更申请"):
+        st.write("首版功能　" + "、".join(f.required_features))
+        st.caption("关联决策　" + "、".join(f.decision_refs))
+        st.write("明确排除　" + ("、".join(f.excluded_features) or "无"))
+        st.write("以后版本　" + ("、".join(f.deferred_features) or "无"))
+        if (len(f.reopen_history) < config.max_reopens and not board.deliberation.pause
+                and (run["status"] == "partial" or (request and request["kind"] in APPROVAL_QUESTIONS))):
+            targets = {"required_features": "纳入首版", "deferred_features": "推迟", "excluded_features": "排除"}
+            alternatives = funnel.reopen_targets(board)
+            if alternatives:
+                targets["direction"] = "改选已评审的方向"
+            target = st.selectbox("最小变更范围", list(targets), format_func=targets.get)
+            with st.form(f"change-{run_id}-{run['revision']}"):
+                name = (st.selectbox("改选方向", list(alternatives), format_func=alternatives.get)
+                        if target == "direction" else st.text_input("单项功能名称", max_chars=120))
+                cause = st.selectbox("变更原因", list(funnel.REOPEN_CAUSES), format_func=funnel.REOPEN_CAUSES.get)
+                evidence = st.text_area("变更依据或用户新要求", max_chars=1200)
+                if st.form_submit_button("提交变更申请"):
+                    change = dict(revision=run["revision"], name=name, target=target, cause=cause, evidence=evidence)
+                    try:
+                        funnel.change_request(board, change, config.max_reopens)
+                    except ValueError as exc:
+                        st.error(str(exc))
+                    else:
+                        st.session_state.active_task = st.session_state.next_task = run_id
+                        st.session_state.pending_chat = None
+                        st.session_state.work = pool.submit(service.execute, run_id, reopen=change)
+                        st.rerun()
+
 if request:
     if not any(
         row["kind"] == "question" and row["request_id"] == request["id"] for row in transcript
     ):
         with thread:
             message("assistant", question_text(request))
+    if request["kind"] == "funnel_reopen":
+        for label in ("批准", "拒绝"):
+            if st.button(label, key=f"{request['id']}-{label}"):
+                schedule(run_id, (request["id"], label))
     if request["kind"] in APPROVAL_QUESTIONS:
         proposal_question = request["kind"] == "proposal_confirm"
         if proposal_question:
@@ -731,6 +766,7 @@ if request:
                 "调整方向或补充需求" if proposal_question else
                 ("补充说明并修复" if can_recheck else "退回修改"),
                 icon=":material/edit_note:",
+                disabled=bool(proposal_question and request["payload"].get("scope_frozen")),
             )
             rechecked = can_recheck and actions[2].form_submit_button(
                 "复核当前计划",
@@ -768,6 +804,57 @@ if request:
         if board.options or board.deliberation:
             details(run_id, board, config, service.store.call_log(run_id))
         st.stop()
+    if request["kind"] in {"funnel_directions", "funnel_tradeoff"} or (
+        request["kind"] == "select" and request["payload"].get("round") == 2
+    ):
+        kind, payload = request["kind"], request["payload"]
+        with st.form(f"funnel-{request['id']}"):
+            if kind == "funnel_directions":
+                names = {x["id"]: x["title"] for x in payload["options"]}
+                picks = st.multiselect("保留的方向", list(names), default=payload["recommended_ids"],
+                                       format_func=names.get, max_selections=3)
+                excluded = st.multiselect("明确排除的方向", list(names), format_func=names.get)
+                value = {"option_ids": picks, "excluded_ids": excluded}
+            elif kind == "select":
+                names = {x["option_id"]: x["title"] for x in payload["rankings"]}
+                value = {"option_id": st.radio("唯一方向", list(names), format_func=names.get,
+                                               index=list(names).index(payload["recommended_id"]))}
+            else:
+                value = {"choice": "accept", "choices": {}}
+                for item in payload["tradeoffs"]:
+                    labels = {x["id"]: x["label"] for x in item["options"]}
+                    value["choices"][item["decision_id"]] = st.radio(
+                        item["title"], list(labels), format_func=labels.get,
+                        index=list(labels).index(item["recommended_option"]),
+                        key=f"{request['id']}-{item['decision_id']}",
+                    )
+            for label, key in [("排除", "excluded_features"), ("增加", "required_features"),
+                               ("延期", "deferred_features")]:
+                if kind == "funnel_tradeoff" or (kind == "funnel_directions" and label == "排除"):
+                    raw = st.text_input(f"{label}功能（用顿号分隔）")
+                    value[key] = [x.strip() for x in re.split("[、,，]", raw) if x.strip()]
+            note = st.text_area("补充产品偏好或意见", max_chars=2400)
+            if note:
+                value["custom_decision" if kind == "funnel_tradeoff" else "preferences"] = note
+            submitted = st.form_submit_button("确认选择", type="primary")
+            adopt_all = st.form_submit_button("采纳全部推荐")
+        if adopt_all:
+            if kind == "funnel_tradeoff":
+                value["choices"] = {}
+            elif kind == "select":
+                value["option_id"] = payload["recommended_id"]
+            else:
+                value["option_ids"] = payload["recommended_ids"]
+        if submitted or adopt_all:
+            from integration.human import validate_answer
+
+            reason = note.strip() or "确认当前产品选择"
+            try:
+                validate_answer(request, {"request_id": request["id"], "value": value, "reason": reason})
+            except ValueError as exc:
+                st.error(str(exc))
+            else:
+                schedule_approval(run_id, request, value, reason)
     if request["kind"] in DEVELOPMENT_QUESTIONS:
         questions = request["payload"]["questions"]
         with thread:

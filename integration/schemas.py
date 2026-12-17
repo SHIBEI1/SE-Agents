@@ -39,7 +39,7 @@ class Record(BaseModel):
     model_config = ConfigDict(extra="forbid", validate_default=True)
 
 
-BudgetPhase = Literal["problem", "exploration", "negotiation", "trade_study", "specification", "recommendation"]
+BudgetPhase = Literal["problem", "exploration", "negotiation", "trade_study", "refinement", "specification", "recommendation"]
 MAX_MODEL_CALLS = 200
 
 
@@ -62,6 +62,11 @@ class RunConfig(Record):
     # 三个关键节点引入人工决策，并把已确认的范围/决策锁定，后续讨论不得自动推翻。
     # 与 autonomous_intake 正交：漏斗管“在哪些点让人拍板”，自主入口管“前置澄清是否打断”。
     human_funnel: bool = False
+    funnel_target: int = Field(default=8, ge=1, le=8)
+    max_option_revisions: int = Field(default=2, ge=0, le=6)
+    max_scope_repairs: int = Field(default=1, ge=0, le=3)
+    max_reopens: int = Field(default=2, ge=0, le=5)
+
     decision_policy: bool = Field(default=False, exclude_if=lambda value: not value)
     validation_reserve_calls: int = Field(default=4, ge=0, le=16)
     validation_reserve_fraction: float = Field(default=0.15, ge=0, le=0.5)
@@ -100,6 +105,11 @@ class RunConfig(Record):
     weights: dict[str, float] = Field(default_factory=lambda: WEIGHTS.copy())
 
     @property
+    def uses_funnel(self) -> bool:
+        return (self.human_funnel and self.workflow_mode == "full"
+                and self.deliberation_mode == "complete" and not self.evaluation_only)
+
+    @property
     def uses_practical_review(self) -> bool:
         if self.practical_review is not None:
             return self.practical_review
@@ -111,6 +121,8 @@ class RunConfig(Record):
 
     @property
     def initial_candidate_limit(self) -> int:
+        if self.uses_funnel:
+            return min(self.max_initial_options_per_role, (self.funnel_target + 3) // 4)
         return 1 if self.uses_practical_review else self.max_initial_options_per_role
 
     @model_validator(mode="after")
@@ -238,6 +250,9 @@ class AssumptionSeed(Record):
 
 
 class OptionSeed(Record):
+    audience: ShortText | None = Field(default=None, exclude_if=lambda x: x is None)
+    scenario: ShortText | None = Field(default=None, exclude_if=lambda x: x is None)
+    data_dependency: Text | None = Field(default=None, exclude_if=lambda x: x is None)
     title: ShortText
     approach: Text
     value: Text
@@ -427,6 +442,9 @@ class ScoreChange(Record):
     changed_dimensions: list[str]
     reason: Text
     basis_quote: str | None = None
+    original_quote: Text | None = None
+    interpretation: Text | None = None
+    source_id: Text | None = None
     evidence_ids: list[str] = Field(default_factory=list)
 
 
@@ -469,7 +487,7 @@ class Decision(Record):
     kind: Literal[
         "frame", "shortlist", "resolve", "select", "stop", "design_clarify",
         "project_clarify", "project_review_clarify",
-        "proposal_confirm", "requirements_confirm", "design_confirm", "plan_confirm", "plan_repair", "adjudicate",
+        "proposal_confirm", "requirements_confirm", "design_confirm", "plan_confirm", "plan_repair", "adjudicate", "funnel_tradeoff", "funnel_reopen",
     ]
     value: dict
     reason: Text
@@ -566,6 +584,57 @@ class CandidateDeliberation(Record):
     scoring_eligible: bool = False
 
 
+class ScopeChoice(Record):
+    id: ShortText
+    label: ShortText
+    disposition: Literal["required", "excluded", "deferred"]
+
+
+class ProductTradeoff(Record):
+    decision_id: ShortText
+    feature: ShortText
+    title: ShortText
+    description: Text
+    options: list[ScopeChoice] = Field(min_length=2, max_length=3)
+    recommended_option: ShortText
+    recommendation_reason: Text
+    user_impact: Text
+    cost_impact: Text
+    risk_impact: Text
+
+    @model_validator(mode="after")
+    def distinct(self):
+        ids = {o.id for o in self.options}
+        if (self.recommended_option not in ids or len(ids) != len(self.options)
+                or len({o.label for o in self.options}) != len(ids)
+                or len({o.disposition for o in self.options}) != len(ids)):
+            raise ValueError("取舍选项和范围影响须不同，推荐须来自有效选项")
+        return self
+
+
+class ScopeDraft(Record):
+    required: list[ShortText] = Field(min_length=1, max_length=16)
+    deferred: list[ShortText] = Field(default_factory=list, max_length=16)
+    flow: Text
+    data_sources: Text
+    risks: Text
+    tradeoffs: list[ProductTradeoff] = Field(max_length=5)
+
+
+class FunnelSnapshot(Record):
+    stage: str
+    round: int
+    active_candidates: list[str]
+    versions: dict[str, int]
+    direction_frozen: bool
+    scope_frozen: bool
+    decision_ref: str
+    timestamp: float
+    features: dict[str, list[str]]
+    negotiation_round: int
+    score_round: int
+
+
 class FunnelState(Record):
     """人工引导漏斗的收敛状态：记录每轮人工缩小后的决策空间。
 
@@ -573,6 +642,19 @@ class FunnelState(Record):
     locked_decisions 是人工已确认的产品方向/功能范围，后续讨论不得自动推翻。
     """
 
+    current_stage: str = "directions"
+    initial_candidates: list[str] = Field(default_factory=list)
+    elimination_reasons: dict[str, str] = Field(default_factory=dict)
+    user_preferences: list[str] = Field(default_factory=list)
+    required_features: list[ShortText] = Field(default_factory=list)
+    deferred_features: list[ShortText] = Field(default_factory=list)
+    excluded_features: list[ShortText] = Field(default_factory=list)
+    direction_frozen: bool = False
+    scope_frozen: bool = False
+    stage_snapshots: list[FunnelSnapshot] = Field(default_factory=list)
+    scope_draft: ScopeDraft | None = None
+    reopen_history: list[dict] = Field(default_factory=list)
+    repairs: list[dict] = Field(default_factory=list)
     round: int = Field(default=0, ge=0, le=3)
     active_candidates: list[str] = Field(default_factory=list)
     eliminated_candidates: list[str] = Field(default_factory=list)

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 from collections import defaultdict
 from difflib import SequenceMatcher
 from statistics import mean
@@ -38,6 +39,10 @@ class Reassessment(Record):
     assessment: Assessment
     reason: Text
     basis_quote: Text | None = None
+    original_quote: Text | None = None
+    interpretation: Text | None = None
+    source_id: Text | None = None
+    source_version: int | None = Field(default=None, ge=1)
     evidence_ids: list[str] = Field(default_factory=list, max_length=8)
 
 
@@ -126,25 +131,45 @@ def targets(board: Blackboard, limit: int) -> dict[Role, list[str]]:
     }
 
 
+def sources(option: Option, board: Blackboard) -> dict[str, list[str]]:
+    design = [option.title, option.value, option.approach, option.limitations, *option.features,
+              *option.benefits, *option.implementation_path, option.estimated_cost, option.validation_plan]
+    return {
+        option.id: [x for x in design if x],
+        **{x.id: [x.reason] for x in board.objections
+           if x.option_id == option.id and x.option_version == option.version},
+    }
+
+
 def backing_text(option: Option, board: Blackboard) -> list[str]:
-    return [option.approach, option.limitations, *option.features, *option.benefits,
-            *option.implementation_path, *[item.reason for item in board.objections
-                                           if item.option_id == option.id]]
+    return [text for group in sources(option, board).values() for text in group]
 
 
-_PUNCT_SPACE = re.compile(
-    r"[\s\u3000，。！？；：、,.;:!?\"'“”‘’`（）()【】\[\]《》<>《》—\-…·~～]+"
+# Preserve decimal points, signs, inequalities, percent and units across punctuation cleanup.
+_PUNCT_SPACE = re.compile(r"""[\s,。!?;:、"'“”‘’（）()\[\]【】《》…·]+|(?<!\d)\.|\.(?!\d)""")
+_PROTECTED = re.compile(
+    r"禁止|严禁|必须|必需|强制|可选|允许|仅限|只能|仅能|至少|至多|最多|最少|"
+    r"不超过|不少于|不低于|不高于|大于|小于|超过|低于|高于|以上|以下|以内|等于|"
+    r"不得|不能|无需|不|未|无|否|拒绝|排除|免|须|需|可|应|"
+    r"must|optional|required|forbidden|never|not|cannot|only|"
+    r"[<>≤≥=≠±%+\-]+|[零〇一二三四五六七八九十百千万亿两]+(?=秒|分|时|天|次|人|个|元)|"
+    r"\d+(?:\.\d+)?(?:[a-zA-Z]+|万|亿|毫秒|分钟|小时|秒|分|天|周|月|年|次|人|元|个|条|页|米|字节|并发)?",
+    re.I,
 )
+_CLAUSE_SPLIT = re.compile(r"[，,；;。！？!?、\n]")
 
 
 def _normalize_text(text: str) -> str:
-    """去掉空白与中英文标点，便于容忍模型摘录时的格式差异。"""
-    return _PUNCT_SPACE.sub("", text or "")
+    return _PUNCT_SPACE.sub("", unicodedata.normalize("NFKC", text or ""))
+
+
+def _signature(text: str):
+    return [token.replace("只能", "仅能") for token in _PROTECTED.findall(text)]
 
 
 def _best_partial_ratio(short: str, long: str) -> float:
     """短摘录对长原文的局部相似度（滑窗取最大），避免被长度差拉低。"""
-    if not short or not long:
+    if not short or not long or _signature(short) != _signature(long):
         return 0.0
     if short in long:
         return 1.0
@@ -169,62 +194,59 @@ def _bigram_coverage(quote: str, text: str) -> float:
     return hit / len(bigrams)
 
 
-_CLAUSE_SPLIT = re.compile(r"[，,；;。！？!?、]")
-
-
 def _clauses_grounded(quote: str, text: str) -> bool:
-    """分句校验：每个实质分句都要在原文中找到足够片段，防止"半真半假"。
-
-    真实合理引用是按原文重组的，即使个别分句是连接语，也会与原文有较多片段重合；
-    而编造内容常表现为"前半贴原文 + 后半整段虚构"，后半分句片段命中极少。
-    """
-    clauses = [c.strip() for c in _CLAUSE_SPLIT.split(quote) if len(_normalize_text(c)) >= 4]
-    if not clauses:
+    candidate = _normalize_text(text)
+    clauses = [_normalize_text(s) for s in _CLAUSE_SPLIT.split(quote) if s.strip()]
+    if not clauses or _signature(_normalize_text(quote)) != _signature(candidate):
         return False
     for clause in clauses:
-        norm = _normalize_text(clause)
-        bigrams = {norm[i:i + 2] for i in range(len(norm) - 1)}
-        if not bigrams:
-            return False
-        hit = sum(1 for gram in bigrams if gram in text)
-        # 每个分句至少要有 25% 的二字片段命中原文，否则视为该分句为编造。
-        # 编造分句通常命中率接近 0，与"对原文的解释性表述"（≥25%）区分明显。
-        if hit / len(bigrams) < 0.25 or hit < 2:
+        if clause in candidate:
+            continue
+        if len(clause) < 4 or _bigram_coverage(clause, candidate) < 0.5:
             return False
     return True
 
 
-def _quote_grounded(quote: str | None, texts: list[str]) -> bool:
-    """判断重评依据是否确实来自设计/异议原文。
+def _exact_span(quote: str, source: str) -> bool:
+    # A literal substring may still truncate a negation, comparator, number or unit.
+    for match in re.finditer(re.escape(quote), source):
+        left, right = match.span()
+        if any(m.start() < left < m.end() or m.start() < right < m.end()
+               for m in _PROTECTED.finditer(source)):
+            continue
+        if (any(m.end() == left for m in _PROTECTED.finditer(source))
+                or re.search(r"(?:不|禁止|不得|不能|无需|未)(?:直接|允许|再|强制|提供|需要|默认|可以|会)$", source[:left])):
+            continue
+        if re.match(r"以上|以下|以内", source[right:]):
+            continue
+        return True
+    return False
 
-    真实模型重评时常用原文术语重组句子（而非逐字摘录），逐字子串或整句相似度
-    都过于苛刻。这里四层放行：① 原文逐字子串；② 规范化（去空白/标点）后的子串；
-    ③ 规范化后局部滑窗相似度 ≥ 0.75（摘录≥8字）；④ 去重二字片段命中率 ≥ 0.30
-    且命中≥3个片段。四层均不满足仍判无依据，保留"不得编造原文"的底线。
-    """
-    if not quote or not quote.strip():
-        return False
-    stripped = quote.strip()
-    normalized = _normalize_text(stripped)
-    if len(normalized) < 4:
+
+def _quote_grounded(quote: str | None, texts: list[str], *, strict: bool = False) -> bool:
+    if not quote or len(q := _normalize_text(quote)) < 4:
         return False
     for text in texts:
-        if not text:
+        source = _normalize_text(text)
+        if _exact_span(q, source):
+            if not strict or quote.strip() in text or re.sub(r"\s", "", quote) in re.sub(r"\s", "", text):
+                return True
+        if strict or len(q) < 8 or q in source:
             continue
-        candidate = _normalize_text(text)
-        if stripped in text or (normalized and normalized in candidate):
-            return True
-        if len(normalized) >= 8 and _best_partial_ratio(normalized, candidate) >= 0.75:
-            return True
-        # 逐分句校验：容忍用原文术语重组整句，但每个分句都要贴合原文，防半真半假。
-        if len(normalized) >= 8 and _clauses_grounded(stripped, text):
+        # Never allow approximate matching to move a negation or alter a quantity.
+        if any(x != "仅能" for x in _signature(q) + _signature(source)):
+            continue
+        if _clauses_grounded(quote, text) and (
+            _best_partial_ratio(q, source) >= 0.75 or _bigram_coverage(q, source) >= 0.65
+        ):
             return True
     return False
 
 
 def evidence_ids(board: Blackboard, option: Option) -> set[str]:
     related = {ref for a in option.assumptions for ref in a.evidence_ids}
-    related.update(o.evidence_id for o in board.objections if o.option_id == option.id and o.evidence_id)
+    related.update(o.evidence_id for o in board.objections if o.option_id == option.id
+                   and o.option_version == option.version and o.evidence_id)
     return related & {item.id for item in board.evidence}
 
 
@@ -250,7 +272,9 @@ def validate_reassessment(
     known = {option.id: option for option in options}
     for row in reply.options:
         option = known[row.assessment.option_id]
-        previous = role_scores(board, option)[role]
+        previous = role_scores(board, option).get(role)
+        if not previous or option not in board.options:
+            raise ValueError("重评缺少当前候选版本的原始评分")
         registered = evidence_ids(board, option)
         # 真实模型常把 condition_ids（OBJ-xxx / 约束编号）误填进 evidence_ids。
         # 这类误填不影响重评依据本身，就地剔除后再校验，避免误判为"引用未登记证据"。
@@ -261,19 +285,35 @@ def validate_reassessment(
         if not set(row.evidence_ids) <= registered:
             raise ValueError("反馈重评只能引用目标方案已登记的相关证据。")
 
-        grounded = _quote_grounded(row.basis_quote, backing_text(option, board))
-        has_quote_basis = grounded and len((row.basis_quote or "").strip()) >= 4
-        changed = changes(previous, row.assessment)
-        # 区分"评分/立场变化"与"仅异议处置(condition_ids)变化"：
-        # - 分数或立场调整必须有硬依据（已登记证据 或 可核对的设计原文）；
-        # - 仅调整 condition_ids 属异议处置，validate_score 已保证编号合法、reason 必填，
-        #   本身即依据，不再强制 evidence/quote，避免真实模型被反复判无效输出。
-        score_or_stance_changed = any(key != "condition_ids" for key in changed)
-        if score_or_stance_changed and not (row.evidence_ids or has_quote_basis):
+        if not any(key != "condition_ids" for key in changes(previous, row.assessment)):
+            # Unverified commentary must not become a recorded citation.
+            if row.source_id or row.original_quote or row.basis_quote:
+                allowed = sources(option, board)
+                if not any((not row.source_id or row.source_id == ref)
+                           and row.source_version in (None, option.version)
+                           and (not row.original_quote or _quote_grounded(row.original_quote, texts, strict=True))
+                           and (not row.basis_quote or _quote_grounded(row.basis_quote, texts))
+                           for ref, texts in allowed.items()):
+                    row.source_id = row.original_quote = row.basis_quote = None
+            continue
+        if (option not in board.options or previous.option_version != option.version
+                or row.source_version not in (None, option.version)
+                or ("option_version" in row.assessment.model_fields_set
+                    and row.assessment.option_version != option.version)):
+            raise ValueError("重评依据不属于当前版本")
+        allowed = sources(option, board)
+        if row.source_id and row.source_id not in allowed:
+            raise ValueError("重评引用来源不属于当前候选")
+        if not (row.original_quote or row.basis_quote or row.evidence_ids):
             raise ValueError("调整评分或立场需要当前设计原文、异议或已登记证据作为依据。")
-        # 填了 basis_quote 却既非原文、又无证据、且改动了评分：视为编造依据。
-        if row.basis_quote and not grounded and not row.evidence_ids and score_or_stance_changed:
-            raise ValueError("重评中的设计依据必须来自当前方案或相关异议的原文，或引用已登记证据。")
+        if row.original_quote or row.basis_quote:
+            match = next((ref for ref, texts in allowed.items()
+                          if (not row.source_id or ref == row.source_id)
+                          and (not row.original_quote or _quote_grounded(row.original_quote, texts, strict=True))
+                          and (not row.basis_quote or _quote_grounded(row.basis_quote, texts))), None)
+            if not match:
+                raise ValueError("重评引用与当前设计原文或异议不符，解释请填 interpretation")
+            row.source_id = match
 
 
 def record_reassessment(
@@ -291,7 +331,8 @@ def record_reassessment(
             role=role, option_id=option.id, option_version=option.version, prior_version=previous.option_version,
             round_number=board.deliberation.score_round + 1, before=previous, after=updated,
             changed_dimensions=changes(previous, updated), reason=row.reason,
-            basis_quote=row.basis_quote, evidence_ids=row.evidence_ids,
+            basis_quote=row.basis_quote, evidence_ids=row.evidence_ids, original_quote=row.original_quote,
+            interpretation=row.interpretation, source_id=row.source_id,
         ))
     board.scores[role] = Scorecard(
         assessments=[updates.get(item.option_id, item) for item in board.scores[role].assessments],

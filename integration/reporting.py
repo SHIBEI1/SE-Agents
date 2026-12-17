@@ -96,6 +96,11 @@ def export_design_spec(
         ):
             if values:
                 sections.extend([f"### {title}", table(["编号", "内容"], list(values.items()))])
+    if deliberation and (f := deliberation.funnel_state) and f.scope_frozen:
+        sections.extend(["## 首版范围与人工决策", table(["范围", "内容"], [
+            ("必需", "、".join(f.required_features)), ("排除", "、".join(f.excluded_features) or "无"),
+            ("延期", "、".join(f.deferred_features) or "无"), ("决策引用", "、".join(f.decision_refs)),
+        ])])
     if deliberation and deliberation.trace:
         sections.extend(["## 需求来源", table(["需求编号", "来源", "依据"], [
             (item.requirement_id, "、".join(item.source_ids), item.rationale)

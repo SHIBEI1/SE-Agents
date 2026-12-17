@@ -126,7 +126,70 @@ def mock_semantic(payload: dict) -> dict:
     return {"relations": rows}
 
 
+def scope_reply(task, payload):
+    scope = payload["funnel"]
+    if task == "scope_refine":
+        item = payload["selected"]
+        available = [x for x in item["features"] if x not in payload["excluded"]]
+        core, optional = available[:2], available[2:]
+        return {
+            "required": core, "flow": " → ".join(core),
+            "data_sources": item["data_dependency"], "risks": item["limitations"],
+            "tradeoffs": [{
+                "decision_id": f"D{i}", "feature": name, "title": f"首版是否提供{name}？",
+                "description": f"在{core[0]}之外增加{name}。",
+                "options": [{"id": "A", "label": f"推迟{name}", "disposition": "deferred"},
+                            {"id": "B", "label": f"首版提供{name}", "disposition": "required"}],
+                "recommended_option": "A", "recommendation_reason": f"优先验证{core[0]}，减少额外操作。",
+                "user_impact": f"首版用户暂不能使用{name}", "cost_impact": f"节省{name}的开发和测试",
+                "risk_impact": item["limitations"],
+            } for i, name in enumerate(optional, 1)],
+        }
+    if not scope.get("scope_frozen"):
+        return None
+    items = scope["requirements"]
+    prose = ("用户按首版需求发起操作，系统核对输入并返回带来源的结果。失败时给出错误原因，"
+             "用户可以更正后重试。验收时核对返回内容和原始记录一致，异常输入不能修改原记录。") * 3
+    if task == "requirements_spec":
+        return {"title": payload["候选方案及版本"]["title"], "overview": payload["想法"],
+                "requirements": [{"id": ref, "description": name, "priority": "Must",
+                                  "acceptance": f"执行{name}，核对返回结果与样例数据一致。"}
+                                 for ref, name in items.items()],
+                "modules": [{"id": "M1", "name": "首版服务", "responsibility": "处理已确认功能",
+                             "requirement_ids": list(items)}]}
+    if task == "engineering_design":
+        return payload["已确认需求"]
+    if task in {"report_review", "plan_review"}:
+        return {"findings": []}
+    if task == "report_scope":
+        return {"sections": dict.fromkeys(payload["目录"], prose),
+                "assumptions": [{"topic": "数据", "recommendation": "使用样例",
+                                 "rationale": "验证", "verify": "核对记录", "alternative": "导入"}],
+                "requirements": [{"id": ref, "priority": "必须", "actor": "用户",
+                                  "behavior": name, "acceptance": f"执行{name}后结果与样例一致"}
+                                 for ref, name in items.items()]}
+    if task == "report_architecture":
+        return {"content": prose}
+    if task == "report_delivery":
+        return {"sections": dict.fromkeys(payload["目录"], prose)}
+    if task == "report_tests":
+        return {"tests": [{"requirements": list(items), "scenario": case,
+                           "action": "提交样例", "expected": "与预期一致"}
+                          for case in ("正常", "空记录", "缺失字段", "重复", "超时")]}
+    if task == "task_decompose":
+        return {"tasks": [
+            {"id": kind, "title": title, "kind": kind, "owner": "开发组", "requirement_ids": list(items),
+             "module_ids": [m["id"] for m in payload["设计规格"]["modules"]],
+             "depends_on": [] if kind == "code" else ["code"], "deliverables": [kind + ".py"],
+             "done_criteria": ["逐条核对首版验收结果"], "estimate_hours": 2, "priority": "Must"}
+            for kind, title in (("code", "实现首版"), ("test", "验收首版"))
+        ], "rationale": "按已确认的需求编号实现并验收。"}
+    return None
+
+
 def mock_reply(task: str, role: str, payload: dict) -> dict:
+    if payload.get("funnel") and (answer := scope_reply(task, payload)) is not None:
+        return answer
     # 正常完整流程（无对照实验标志）走到任务一末端也会调用 requirements_spec。
     # 之前只有 benchmark 设置「对照实验」时才有兜底，导致无 key 演示在「确定方案 → 生成设计规格」
     # 这一步直接抛 Unknown mock task 而失败。这里对 requirements_spec 无条件复用同一套固定规格，
@@ -248,6 +311,20 @@ def mock_reply(task: str, role: str, payload: dict) -> dict:
                 "implementation_path": [option["approach"]],
                 "validation_plan": "用三条代表性记录跑一次首版工作流，核对响应状态。",
             }
+        if payload.get("lightweight"):
+            # Fixtures exercise distribution and semantic deduplication without a provider.
+            title, approach, features, risk = {
+                "pm": ("订阅通知", "关注指定条目的状态变化", ["订阅条件", "状态变更提醒", "每日摘要"], "需要持续更新"),
+                "user": ("互助核验", "使用者提交现场信息互相核对", ["提交观察", "核对时间", "纠错反馈"], "小样本覆盖有限"),
+                "tech": ("离线速查", "预先下载公开资料", ["保存清单", "离线筛选", "导出记录"], "离线信息可能过期"),
+                "devil": ("历史趋势", "按历史记录比较时段", ["时段对比", "标注样本量", "自定义图表"], "历史不能代表当前状态"),
+            }[role]
+            option = {**option, "audience": "需要快速查找信息的使用者",
+                      "scenario": "出发前确认状态", "data_dependency": option["limitations"]}
+            alt = {**option, "title": title, "approach": approach, "features": features,
+                   "assumptions": [], "limitations": risk, "value": approach, "benefits": [approach],
+                   "data_dependency": risk, "estimated_cost": "两人周", "implementation_path": [approach]}
+            return {"options": [option, alt][:payload["candidate_limit"]], "note": note}
         return {"options": [option], "note": note}
 
     if task == "critique":

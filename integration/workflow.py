@@ -9,6 +9,7 @@ from typing import Annotated, TypedDict, TypeVar
 from assignment1 import (
     decision_policy,
     exploration,
+    funnel,
     negotiation,
     phases,
     revisions,
@@ -26,6 +27,7 @@ from assignment1.convergence import (
     assumption_pending,
     candidate_deliberation,
     constraint_pending,
+    get_eligible_candidates,
     pending_options,
     progress,
     result,
@@ -73,12 +75,12 @@ from integration.schemas import (
     DraftRevision,
     Evidence,
     Frame,
-    FunnelState,
     Objection,
     ObjectionTransition,
     Option,
     ReviewBinding,
     Role,
+    ScopeDraft,
     Scorecard,
     Signoff,
     TradeoffDecisions,
@@ -108,6 +110,8 @@ class GraphState(TypedDict, total=False):
     coverage_recheck: bool
     reopened_conditional: bool
     review_reserve: bool
+    change: dict
+    return_stage: str
 
 
 class ProjectDecisionStopped(Exception):
@@ -142,6 +146,8 @@ class Workshop:
     def build(self, checkpointer):
         graph = StateGraph(GraphState)
         stages = {
+            "reopen_entry": lambda state: {},
+            "funnel_reopen": self.funnel_reopen,
             "requirements_spec": self.requirements_spec,
             "requirements_confirm": self.requirements_confirm,
             "engineering_design": self.engineering_design,
@@ -178,6 +184,7 @@ class Workshop:
             "score": self.score,
             "score_feedback": self.score_feedback,
             "select": self.select,
+            "scope_refine": self.scope_refine,
             "decision_gate": self.decision_gate,
             "draft": self.draft,
             "signoff": self.signoff,
@@ -203,10 +210,13 @@ class Workshop:
         )
         graph.add_conditional_edges(
             "technical_report",
-            lambda state: "engineering_design" if self.flow_mode(state) == "full" else END,
+            lambda state: "engineering_design" if self.flow_mode(state) == "full" and not state.get("halt") else END,
             ["engineering_design", END],
         )
-        graph.add_edge("requirements_spec", "requirements_confirm")
+        graph.add_conditional_edges(
+            "requirements_spec", lambda state: END if state.get("halt") else "requirements_confirm",
+            [END, "requirements_confirm"],
+        )
         graph.add_conditional_edges(
             "requirements_confirm",
             lambda state: END if state.get("halt") else (
@@ -216,7 +226,10 @@ class Workshop:
             ),
             [END, "requirements_spec", "design_confirm", "engineering_design", "technical_report"],
         )
-        graph.add_edge("engineering_design", "design_confirm")
+        graph.add_conditional_edges(
+            "engineering_design", lambda state: END if state.get("halt") else "design_confirm",
+            [END, "design_confirm"],
+        )
         graph.add_conditional_edges(
             "design_confirm",
             lambda state: END if state.get("halt") else (
@@ -225,7 +238,10 @@ class Workshop:
             ),
             [END, "engineering_design", "plan_confirm", "task_decompose"],
         )
-        graph.add_edge("task_decompose", "plan_review")
+        graph.add_conditional_edges(
+            "task_decompose", lambda state: END if state.get("halt") else "plan_review",
+            [END, "plan_review"],
+        )
         graph.add_conditional_edges(
             "plan_review",
             lambda state: END if state.get("halt") else (
@@ -254,6 +270,12 @@ class Workshop:
             [END, "task_decompose", "orchestrate", "plan_confirm", "plan_review", "plan_repair"],
         )
         graph.add_edge("orchestrate", END)
+        graph.add_edge("reopen_entry", "funnel_reopen")
+        graph.add_conditional_edges(
+            "funnel_reopen", lambda state: state["return_stage"],
+            [END, "proposal_confirm", "requirements_confirm", "design_confirm", "plan_confirm",
+             "decision_gate"],
+        )
         graph.add_edge("project_probe", "project_clarify")
         graph.add_conditional_edges(
             "project_clarify",
@@ -288,7 +310,7 @@ class Workshop:
         )
         graph.add_conditional_edges(
             "semantic_cluster",
-            lambda state: "feasibility_gate" if state.get("exploration_step") else "synthesize",
+            lambda state: "feasibility_gate" if self.model.config.uses_funnel or state.get("exploration_step") else "synthesize",
             ["synthesize", "feasibility_gate"],
         )
         graph.add_conditional_edges(
@@ -335,9 +357,10 @@ class Workshop:
         graph.add_conditional_edges(
             "select",
             lambda state: END if state.get("halt") else (
+                "scope_refine" if self.model.config.uses_funnel else
                 "decision_gate" if self.has_deliberation(state) else "draft"
             ),
-            [END, "decision_gate", "draft"],
+            [END, "scope_refine", "decision_gate", "draft"],
         )
         graph.add_conditional_edges(
             "score", self.after_scoring, [END, "score_feedback", "select"],
@@ -348,6 +371,7 @@ class Workshop:
         for start, destination in (
             ("shortlist", "critique"),
             ("resolve", "score"),
+            ("scope_refine", "decision_gate"),
             ("decision_gate", "draft"),
             ("draft", "signoff"),
         ):
@@ -437,19 +461,23 @@ class Workshop:
             verdict = board.deliberation.convergence
             if decision_policy.enabled(board) and verdict.status not in {"CONVERGED", "ADJUDICATED", "CONDITIONAL"}:
                 blockers = blockers or [verdict.reason]
-        answer = self.ask(state, "proposal_confirm", snapshot[:12], {
-            "snapshot": snapshot,
-            "needs_risk_ack": bool(board.proposal_review_issues) and not blockers,
-            "approval_blocked": bool(blockers),
-            "approval_blocking_reasons": blockers,
-            "evidence_targets": targets,
-            "deferred_confirmations": (
-                list(board.deliberation.deferred_confirmations) if board.deliberation else []
-            ),
-            "feedback_options": {
-                item.id: item.title for item in board.options if item.id in board.shortlist
-            } if board.deliberation and board.deliberation.problem else {},
-        })
+        if funnel.state(board) and not blockers and not board.proposal_review_issues:
+            answer = self.automatic({"approve": True, "snapshot": snapshot}, "已冻结范围且通过多角色签署")
+        else:
+            answer = self.ask(state, "proposal_confirm", snapshot[:12], {
+                "snapshot": snapshot,
+                "needs_risk_ack": bool(board.proposal_review_issues) and not blockers,
+                "approval_blocked": bool(blockers),
+                "approval_blocking_reasons": blockers,
+                "scope_frozen": bool(funnel.state(board)),
+                "evidence_targets": targets,
+                "deferred_confirmations": (
+                    list(board.deliberation.deferred_confirmations) if board.deliberation else []
+                ),
+                "feedback_options": {
+                    item.id: item.title for item in board.options if item.id in board.shortlist
+                } if board.deliberation and board.deliberation.problem else {},
+            })
         if answer["value"] == {"stop": True}:
             return self.user_stop(state, "proposal_confirm", board, answer)
         if state.get("reopened_conditional"):
@@ -518,8 +546,39 @@ class Workshop:
         if decision_policy.enabled(board):
             board.proposal = None
 
+    def funnel_reopen(self, state: GraphState) -> GraphState:
+        board = self.load(state, "funnel_reopen")
+        change = funnel.change_request(board, state["change"], self.model.config.max_reopens)
+        answer = self.ask(state, "funnel_reopen", digest(change)[:12], change)
+        if answer["value"] == {"stop": True}:
+            return {**self.user_stop(state, "funnel_reopen", board, answer), "return_stage": END}
+        if answer["actor"] != "human":
+            raise ValueError("变更需要人工批准")
+        record = self.log_decision(board, "funnel_reopen", answer)
+        funnel.apply_change(board, change, record)
+        if not record.value["approve"]:
+            return self.commit(state, "funnel_reopen", board, change={})
+        ledger = board.deliberation
+        if change["target"] == "direction":
+            selection = self.log_decision(board, "select", {
+                **answer, "value": {"option_id": ledger.frozen_option, "option_version": ledger.frozen_version,
+                                    "change_ref": record.id},
+            })
+            ledger.funnel_state.decision_refs.append(selection.id)
+        decision_policy.archive_reviews(board)
+        for adr in ledger.design_decisions:
+            adr.status = "superseded"
+        ledger.trace = board.technical_report = board.proposal = None
+        board.outcome = board.stop_reason = None
+        board.engineering = type(board.engineering)(max_parallel=board.engineering.max_parallel)
+        return self.commit(state, "funnel_reopen", board, change={}, return_stage="decision_gate",
+                           plan_action="", halt=False, revise=False, evidence_submitted=False,
+                           review_targets=[], reopened_conditional=False)
+
     def reopen_discussion(self, state: GraphState) -> GraphState:
         board = self.load(state, "reopen_discussion")
+        if funnel.state(board):
+            raise ValueError("已冻结方案只允许通过人工变更入口调整")
         decision = board.decisions[-1]
         board.engineering.feedback.append(decision.value["feedback"])
         if board.deliberation and board.deliberation.problem:
@@ -593,6 +652,12 @@ class Workshop:
             exploration_step="", feedback_route="frame", review_targets=[],
         )
 
+    def scope_stop(self, state, board, phase, error):
+        board.outcome = "partial"
+        board.stop_reason = f"冻结范围校验未通过，已保留当前草稿。{error}"[:2300]
+        board.deliberation.convergence = result("STAGNATED", board.stop_reason)
+        return self.commit(state, phase, board, halt=True)
+
     def requirements_spec(self, state: GraphState) -> GraphState:
         board = self.load(state, "requirements_spec")
         board.outcome = None
@@ -605,10 +670,23 @@ class Workshop:
              **board.design_reference_context(),
              "修改意见": engineering.feedback, **context,
              **({"对照实验": True} if self.model.config.evaluation_only else {})},
-            DesignSpecification, lambda draft: scope_contract.validate_content(board, draft),
+            DesignSpecification, None if funnel.state(board) else lambda draft: scope_contract.validate_content(board, draft),
         )
+        if funnel.state(board):
+            engineering.requirements = spec
+            engineering.requirements_approval = None
+            try:
+                spec = funnel.local_repair(board, spec, self.model.config.max_scope_repairs, "requirements_spec")
+                funnel.validate_spec(board, spec, final=False)
+            except ValueError as exc:
+                return self.scope_stop(state, board, "requirements_spec", exc)
         if board.deliberation:
             spec = traceability.retain_uncertainties(board, spec)
+            if funnel.state(board):
+                try:
+                    funnel.validate_spec(board, spec)
+                except ValueError as exc:
+                    return self.scope_stop(state, board, "requirements_spec", exc)
             trace = self.model.run(
                 "requirement_trace", "user",
                 {"requirements": [item.model_dump() for item in spec.requirements],
@@ -627,10 +705,13 @@ class Workshop:
         engineering = board.engineering
         expected = fingerprint(document)
         risk = kind == "design_confirm" and engineering.design_review_pending
-        answer = self.ask(state, kind, expected[:12], {
-            "snapshot": expected, "document": document.model_dump(), "needs_risk_ack": risk,
-            "approval_blocked": False,
-        })
+        if funnel.state(board) and not risk and not state.get("plan_action"):
+            answer = self.automatic({"approve": True, "snapshot": expected}, "冻结范围校验通过")
+        else:
+            answer = self.ask(state, kind, expected[:12], {
+                "snapshot": expected, "document": document.model_dump(), "needs_risk_ack": risk,
+                "approval_blocked": False,
+            })
         if answer["value"] == {"stop": True}:
             return self.user_stop(state, kind, board, answer)
         self.log_decision(board, kind, answer)
@@ -685,10 +766,21 @@ class Workshop:
              **board.design_reference_context(),
              "修改意见": engineering.feedback, **traceability.specification_context(board),
              **({"对照实验": True} if self.model.config.evaluation_only else {})},
-            DesignSpecification, check,
+            DesignSpecification, None if funnel.state(board) else check,
         )
+        if funnel.state(board):
+            engineering.design_approval = None
+            try:
+                spec = funnel.local_repair(board, engineering.design, self.model.config.max_scope_repairs,
+                                           "engineering_design")
+                funnel.validate_spec(board, spec, final=False)
+                check(spec)
+                engineering.design = spec
+            except ValueError as exc:
+                return self.scope_stop(state, board, "engineering_design", exc)
         if board.deliberation:
             engineering.design = traceability.retain_uncertainties(board, engineering.design)
+        funnel.validate_spec(board, engineering.design)
         engineering.design_approval = None
         return self.commit(state, "engineering_design", board, halt=False, revise=False)
 
@@ -701,6 +793,12 @@ class Workshop:
         engineering = board.engineering
         if engineering.design_approval != fingerprint(engineering.design):
             raise ValueError("当前设计规格尚未确认。")
+        if funnel.state(board):
+            try:
+                funnel.validate_spec(board, engineering.design)
+                traceability.verify_baseline_trace(board)
+            except ValueError as exc:
+                return self.scope_stop(state, board, "task_decompose", exc)
         old_plan, old_review = engineering.plan, engineering.plan_review
         latest_feedback = next(
             (item.value["feedback"] for item in reversed(board.decisions)
@@ -879,6 +977,7 @@ class Workshop:
                     if item.id in edits else item for item in plan.tasks
                 ],
             })
+            funnel.validate_spec(target, target_engineering.design)
             validate_plan(target_engineering.plan, target_engineering.design)
             if changes and report and not repair.report_edits:
                 raise ValueError("规格更正需要同步技术报告中的需求和测试。")
@@ -999,6 +1098,14 @@ class Workshop:
             raise ValueError("当前任务计划尚未确认。")
         if engineering.design_approval != fingerprint(engineering.design):
             raise ValueError("当前设计规格尚未确认。")
+        if funnel.state(board):
+            try:
+                funnel.validate_spec(board, engineering.design)
+                traceability.verify_baseline_trace(board)
+                funnel.validate_text(board, [(t.id, "。".join([t.title, *t.done_criteria, *t.deliverables]))
+                                             for t in engineering.plan.tasks])
+            except ValueError as exc:
+                return self.scope_stop(state, board, "orchestrate", exc)
         engineering.tasks = {task.id: TaskProgress() for task in engineering.plan.tasks}
         engineering.schedule_rows = [
             ScheduledTask.model_validate(row)
@@ -1016,9 +1123,20 @@ class Workshop:
         board = self.store.board(state["run_id"], state["revision"])
         if board.deliberation:
             board.deliberation.practical_review = self.model.config.uses_practical_review
+        if self.model.config.uses_funnel:
+            if (f := funnel.state(board)) and f.round and not f.initial_candidates:
+                funnel.upgrade(board)
+            if funnel.state(board) and phase in {"frame", "problem_explore", "problem_definition",
+                                                "diverge", "cluster", "semantic_cluster", "synthesize",
+                                                "divergence_gate", "supplement_divergence", "shortlist",
+                                                "review_reserve", "reopen_discussion"}:
+                raise ValueError("人工决策后禁止退回发散阶段")
+            funnel.guard(board)
+            self.model.funnel_context = funnel.context(board)
         return board
 
     def commit(self, state: GraphState, phase: str, board: Blackboard, **updates) -> GraphState:
+        funnel.guard(board)
         revision = self.store.publish(state["run_id"], state["revision"], phase, board)
         return {"revision": revision, **updates}
 
@@ -1189,6 +1307,11 @@ class Workshop:
     def technical_report(self, state: GraphState) -> GraphState:
         board = self.load(state, "technical_report")
         board.technical_report, needs_review = build_report(self.model, board)
+        if funnel.state(board):
+            try:
+                funnel.validate_text(board, board.technical_report.sections.items())
+            except ValueError as exc:
+                return self.scope_stop(state, board, "technical_report", exc)
         board.outcome = "partial" if needs_review else "completed"
         board.stop_reason = (
             "已生成完整设计草案，审查中还有事项需要复核。"
@@ -1291,14 +1414,19 @@ class Workshop:
             board.stop_reason += "源码审查仍有待处理事项。"
         return self.commit(state, "project_build", board)
 
-    @staticmethod
-    def divergence_input(board: Blackboard, role: Role) -> dict:
+    def divergence_input(self, board: Blackboard, role: Role) -> dict:
         payload = {"idea": board.idea, "frame": board.frame.model_dump(),
                    **phases.exploration_context(board), **strategies.independent_payload(board, role)}
         if not (board.deliberation and board.deliberation.problem):
             payload.update(board.design_reference_context())
         if board.engineering and board.engineering.feedback:
             payload["feedback"] = board.engineering.feedback
+        if self.model.config.uses_funnel:
+            payload["lightweight"] = True
+            payload.pop("basis_for_remaining_choices", None)
+            if "problem" in payload:
+                payload["problem"] = {key: payload["problem"][key]
+                                      for key in ("goals", "hard_constraints", "non_goals", "scenarios")}
         return payload
 
     def divergence_node(self, role: Role):
@@ -1363,6 +1491,8 @@ class Workshop:
                 option.elimination_reason = f"关键假设被证据反驳 {'、'.join(disproved)}"
         rejected = {item.id for item in board.options if item.status == "rejected"}
         if state.get("negotiated"):
+            if funnel.state(board) and not get_eligible_candidates(board):
+                return self.infeasible(state, board, "feasibility_gate")
             update_candidates(board)
             board.shortlist = [ref for ref in board.shortlist if ref not in rejected]
         unviable = all(item.status in {"rejected", "merged", "superseded"} for item in board.options)
@@ -1389,6 +1519,9 @@ class Workshop:
         if not ledger.problem:
             return self.commit(state, "divergence_gate", board, revise=False)
         config = self.model.config
+        if config.uses_funnel:
+            ledger.divergence_quality = exploration.quality(board, config)
+            return self.commit(state, "divergence_gate", board, revise=False, halt=False)
         quality = exploration.quality(board, config)
         ledger.divergence_quality = quality
         if state.get("coverage_recheck"):
@@ -1418,73 +1551,42 @@ class Workshop:
         phases.supplement(board, self.model)
         return self.commit(state, "supplement_divergence", board, exploration_step="supplement")
 
-    @staticmethod
-    def _option_brief(item) -> dict:
-        """方案方向摘要：给人工筛选看的是产品方向，不是技术实现细节。"""
-        return {
-            "id": item.id,
-            "title": item.title,
-            "approach": item.approach,
-            "value": item.value,
-            "features": list(item.features)[:5],
-            "limitations": item.limitations,
-            "estimated_cost": item.estimated_cost,
-            "validation_plan": item.validation_plan,
-        }
-
     def funnel_directions(self, state: GraphState, board: Blackboard) -> GraphState:
-        """漏斗第一轮：人工从发散方向中筛选，把讨论空间从 N 收缩到 1-3。"""
-        candidates = [item for item in board.options
-                      if item.status not in {"rejected", "merged", "superseded"}]
-        options = [self._option_brief(item) for item in candidates]
-        answer = self.ask(state, "funnel_directions", "round-1", {
-            "options": options,
-            "recommended_ids": [item.id for item in candidates[:2]],
-            "round": 1,
-        })
-        if answer["value"] == {"stop": True}:
-            return self.user_stop(state, "shortlist", board, answer)
-        selected = list(answer["value"]["option_ids"])
-        selected_ids = set(selected)
-        eliminated = [item.id for item in candidates if item.id not in selected_ids]
-        board.shortlist = selected
+        payload = funnel.directions(board, self.model.config.funnel_target)
+        f = funnel.state(board)
+        if not payload:
+            f.eliminated_candidates = list(f.elimination_reasons)
+            return self.infeasible(state, board, "shortlist")
+        if len(payload["options"]) == 1:
+            answer = self.automatic({"option_ids": payload["recommended_ids"]}, "唯一可行方向")
+        else:
+            answer = self.ask(state, "funnel_directions", "round-1", payload)
+            if answer["value"] == {"stop": True}:
+                return self.user_stop(state, "shortlist", board, answer)
+        value = answer["value"]
         decision = self.log_decision(board, "shortlist", {
-            **answer,
-            "value": {**answer["value"], "option_ids": selected, "round": 1},
+            **answer, "value": {**value, "round": 1, "recommended_ids": payload["recommended_ids"]},
         })
-        ledger = board.deliberation
-        ledger.funnel_state = FunnelState(
-            round=1, active_candidates=selected, eliminated_candidates=eliminated,
-            locked_decisions=[f"保留方向：{item.title}" for item in candidates if item.id in selected_ids],
-            decision_refs=[decision.id],
-        )
+        funnel.narrow(board, value["option_ids"], decision, 1)
         return self.commit(state, "shortlist", board)
 
-    def _lock_funnel_choice(self, board: Blackboard, selected, record, rankings: list[dict], *, round_no: int) -> None:
-        """冻结人工选定的方案，并把本轮选择写入漏斗状态（范围单调收缩）。"""
-        ledger = board.deliberation
-        ledger.frozen_option = selected.id
-        ledger.frozen_version = selected.version
-        state = ledger.funnel_state or FunnelState()
-        state.round = max(state.round, round_no)
-        if selected.id not in state.active_candidates:
-            # 第一轮未入选、但在第二轮被人工选回：记录为人工重新开放，允许。
-            state.eliminated_candidates = [i for i in state.eliminated_candidates if i != selected.id]
-        state.active_candidates = [selected.id]
-        state.eliminated_candidates = [
-            i for i in state.eliminated_candidates if i != selected.id
-        ] + [row["option_id"] for row in rankings if row["option_id"] != selected.id
-             and row["option_id"] not in state.eliminated_candidates]
-        state.locked_decisions.append(f"选定方案：{selected.title}")
-        state.decision_refs.append(record.id)
-        ledger.funnel_state = state
+    @staticmethod
+    def automatic(value, reason):
+        return {"value": value, "actor": "orchestrator", "reason": reason, "answered_at": time.time()}
+
+    def infeasible(self, state, board, stage):
+        reasons = dict(funnel.state(board).elimination_reasons)
+        for x in board.options:
+            if ids := candidate_deliberation(board, x).blocking_ids:
+                reasons[x.id] = "、".join(ids)
+        board.outcome = "partial"
+        board.stop_reason = "无可行候选。" + "；".join(f"{k} {v}" for k, v in reasons.items())[:2000]
+        board.deliberation.convergence = result("INFEASIBLE", board.stop_reason)
+        return self.commit(state, stage, board, halt=True)
 
     def shortlist(self, state: GraphState) -> GraphState:
         board = self.load(state, "shortlist")
-        if board.deliberation and self.model.config.human_funnel and not self.model.config.evaluation_only:
-            # 漏斗第一轮：人工筛选产品方向。发散出的方案只展示方向摘要（定位/场景/主要
-            # 功能/初步成本与风险/推荐理由），由用户选出 2-3 个继续深入，其余归档。
-            # 这一层在 internal_deliberation 之前，确保 full 模式下人也真正参与方向决策。
+        if board.deliberation and self.model.config.uses_funnel:
             return self.funnel_directions(state, board)
         if board.deliberation and (board.deliberation.problem or self.model.config.evaluation_only):
             limit = self.model.config.max_review_candidates
@@ -1512,12 +1614,22 @@ class Workshop:
         board = self.load(state, "critique")
         scope = set(state.get("review_targets", []))
         options = [item for item in rules.shortlisted(board) if not scope or item.id in scope]
-        saved = saved_critiques(self.store, state["run_id"], rules.critique_input(board, options))
+        # Funnel cache keys include the selected scope. Legacy keys have no decision binding.
+        saved = {} if funnel.state(board) else saved_critiques(
+            self.store, state["run_id"], rules.critique_input(board, options),
+        )
         batch_size = 3
         payloads = [
             rules.critique_input(board, options[offset:offset + batch_size])
             for offset in range(0, len(options), batch_size)
         ]
+
+        def check_batch(role, batch, reply):
+            if funnel.state(board):
+                # Only critical assumptions count. Ignore incidental checks of known minor ones.
+                minor = {a["id"] for x in batch["options"] for a in x["assumptions"] if not a["critical"]}
+                reply.checked_assumptions = [x for x in reply.checked_assumptions if x not in minor]
+            rules.validate_critique(role, batch, reply, allow_missing_checks=True)
 
         def review(role: Role) -> Critique:
             if role in saved:
@@ -1525,9 +1637,7 @@ class Workshop:
             batches = [
                 self.model.run(
                     "critique", role, rules.critique_targets(payload, role), CritiqueBatch,
-                    lambda reply, batch=payload: rules.validate_critique(
-                        role, batch, reply, allow_missing_checks=True
-                    ),
+                    lambda reply, batch=payload: check_batch(role, batch, reply),
                 )
                 for payload in payloads
             ]
@@ -1640,6 +1750,9 @@ class Workshop:
         scope = set(state.get("review_targets", [])) or None
         active = {item.id for item in pending_options(board, only=scope)
                   if candidate_deliberation(board, item).stalled_rounds < self.model.config.max_stalled_rounds}
+        if ledger.funnel_state:
+            active = {ref for ref in active if ledger.automatic_revisions.get(ref, 0)
+                      < self.model.config.max_option_revisions}
         planned = negotiation.pending(board, only=active, include_minor=not ledger.negotiation_round)
         if (planned and ledger.negotiation_round >= self.model.config.negotiation_limit
                 and not state.get("hard_repair")):
@@ -1658,7 +1771,7 @@ class Workshop:
         try:
             phases.respond(board, self.model, only=active)
         except BudgetLimit:
-            if not decision_policy.enabled(board) or scope:
+            if funnel.state(board) or not decision_policy.enabled(board) or scope:
                 raise
             return self.commit(
                 state, "respond", board, round_in_progress=False, negotiation_budget_stop=True,
@@ -1678,7 +1791,7 @@ class Workshop:
             try:
                 phases.prepare_revisions(board, self.model)
             except BudgetLimit:
-                if not decision_policy.enabled(board) or state.get("review_targets"):
+                if funnel.state(board) or not decision_policy.enabled(board) or state.get("review_targets"):
                     raise
                 budget_stop = True
         negotiation.revise_options(board)
@@ -1695,7 +1808,7 @@ class Workshop:
                     for option in pending_options(board, only=scope):
                         decision_policy.review_hard_claims(board, option, self.model)
         except BudgetLimit:
-            if not decision_policy.enabled(board) or scope:
+            if funnel.state(board) or not decision_policy.enabled(board) or scope:
                 raise
             budget_stop = True
         existing = {(item.value.get("issue_id"), item.value.get("option_version"))
@@ -1742,11 +1855,16 @@ class Workshop:
         ledger.stalled_rounds = min((candidates[ref].stalled_rounds for ref in pending if ref in candidates), default=0)
         work = any(ref in candidates and candidates[ref].stalled_rounds < self.model.config.max_stalled_rounds
                    for ref in pending)
+        if ledger.funnel_state:
+            work = work and any(ledger.automatic_revisions.get(k, 0) < self.model.config.max_option_revisions
+                                for k in pending)
         rounds_left = ledger.negotiation_round < self.model.config.negotiation_limit
         budget_stop = state.get("negotiation_budget_stop", False)
         revise = work and rounds_left and not budget_stop and not state.get("hard_repair")
         stop = not revise and not ready and bool(candidates)
         if decision_policy.enabled(board):
+            if stop and ledger.funnel_state and not budget_stop:
+                return self.infeasible(state, board, "convergence_check")
             if stop and not ledger.practical_review and not budget_stop and self.reserve_candidates(board):
                 ledger.convergence = result(
                     "CONTINUE", "已审候选有阻断事项，继续审查尚未评审的备选方案。",
@@ -1807,7 +1925,7 @@ class Workshop:
 
     @staticmethod
     def reserve_candidates(board: Blackboard) -> list[Option]:
-        if board.deliberation.reserve_review_count >= 1:
+        if board.deliberation.funnel_state or board.deliberation.reserve_review_count >= 1:
             return []
         return [
             item for item in pending_options(board, only={option.id for option in board.options})
@@ -2014,7 +2132,7 @@ class Workshop:
                         lambda reply: trade_study.validate_reassessment(board, role, batch, reply),
                     )
                 except BudgetLimit:
-                    if not decision_policy.enabled(board):
+                    if funnel.state(board) or not decision_policy.enabled(board):
                         raise
                     return replies, True
                 except ModelInvalidOutput:
@@ -2049,26 +2167,32 @@ class Workshop:
                 board.deliberation.convergence = result("INFEASIBLE", board.stop_reason)
                 return self.commit(state, "select", board, halt=True)
             rankings = rules.rankings(board, self.model.config.weights)
-            # 漏斗第二轮：把 AI 推荐作为默认，交给人做最终方案选择。
-            # 用户可改选其他排序候选；一旦选定即冻结，后续只完善、不再竞争。
-            if self.model.config.human_funnel and not self.model.config.evaluation_only:
-                answer = self.ask(state, "select", "round-2", {
-                    "rankings": rankings,
-                    "recommended_id": ai_selected.id,
-                    "round": 2,
-                })
-                if answer["value"] == {"stop": True}:
-                    return self.user_stop(state, "select", board, answer)
-                chosen_id = answer["value"]["option_id"]
-                selected = next(
-                    item for item in board.options if item.id == chosen_id
-                    and item.status not in {"rejected", "merged", "superseded"}
-                )
+            if f := funnel.state(board):
+                eligible = get_eligible_candidates(board)
+                rows = [{**row, **funnel.brief(board, eligible[row["option_id"]])}
+                        for row in rankings if row["option_id"] in eligible]
+                if f.direction_frozen or len(rows) == 1:
+                    answer = self.automatic({"option_id": ai_selected.id}, "沿用已锁定或仅剩的可行方向")
+                else:
+                    for row in rows:
+                        if row["option_id"] == ai_selected.id:
+                            row["recommendation_reason"] += (
+                                f"经硬约束与异议筛查，有效支持 {row['consensus']:.0%}，"
+                                "综合考虑可验证前提、风险与加权评分后优先推荐。"
+                            )
+                    answer = self.ask(state, "select", "round-2", {
+                        "rankings": rows, "recommended_id": ai_selected.id, "round": 2,
+                        "blocked": {x.id: candidate_deliberation(board, x).blocking_ids
+                                    for x in board.options if x.id in f.active_candidates and x.id not in eligible},
+                    })
+                    if answer["value"] == {"stop": True}:
+                        return self.user_stop(state, "select", board, answer)
+                selected = eligible[answer["value"]["option_id"]]
                 record = self.log_decision(board, "select", {
-                    **answer,
-                    "value": {**answer["value"], "option_version": selected.version},
+                    **answer, "value": {**answer["value"], "option_version": selected.version,
+                                        "recommended_id": ai_selected.id},
                 })
-                self._lock_funnel_choice(board, selected, record, rankings, round_no=2)
+                funnel.narrow(board, [selected.id], record, max(2, f.round))
                 return self.commit(state, "select", board, halt=False)
             selected = ai_selected
             row = next(item for item in rankings if item["option_id"] == selected.id)
@@ -2122,27 +2246,24 @@ class Workshop:
         self.log_decision(board, "select", answer)
         return self.commit(state, "select", board)
 
-    def _record_funnel_tradeoff(self, board: Blackboard, answer: dict) -> None:
-        """登记第三轮取舍确认，并把人的范围意见写入锁定决策。"""
-        value = answer["value"]
-        choice = value.get("choice")
-        reply = (
-            value["custom_decision"].strip() if choice == "custom"
-            else f"采纳推荐：{value.get('option_id', '首版聚焦已选方向')}"
+    def scope_refine(self, state: GraphState) -> GraphState:
+        board = self.load(state, "scope_refine")
+        f = funnel.state(board)
+        if not f.scope_frozen and f.scope_draft is None:
+            option = get_eligible_candidates(board)[board.deliberation.frozen_option]
+            self.scope_draft(board, option, f)
+        return self.commit(state, "scope_refine", board, halt=False)
+
+    def scope_draft(self, board, option, f):
+        excluded = list(dict.fromkeys([*f.excluded_features, *scope_contract.exclusions(board).values()]))
+        draft = self.model.run(
+            "scope_refine", "pm", {"idea": board.idea, "selected": funnel.brief(board, option),
+                                   "excluded": excluded},
+            ScopeDraft, lambda value: funnel.prepare(value, excluded),
         )
-        decision = self.log_decision(board, "design_clarify", {
-            **answer,
-            # 下游技术报告会读取 design_clarify 的 value["reply"]，这里补上人的范围意见。
-            "value": {**value, "round": 3, "reply": reply},
-        })
-        ledger = board.deliberation
-        funnel = ledger.funnel_state
-        funnel.round = 3
-        funnel.decision_refs.append(decision.id)
-        if choice == "custom":
-            funnel.locked_decisions.append(f"用户范围意见：{value['custom_decision'].strip()}")
-        elif choice == "alternative":
-            funnel.locked_decisions.append(f"用户替代方案：{value['option_id']}")
+        f.scope_draft = funnel.prepare(draft, excluded)
+        f.open_questions = [x.decision_id for x in f.scope_draft.tradeoffs]
+        f.current_stage = "scope"
 
     def waive_risk_by_default(
         self, state: GraphState, board: Blackboard, option, issue
@@ -2170,26 +2291,25 @@ class Workshop:
         selection = next(item for item in reversed(board.decisions) if item.kind == "select")
         option = next(item for item in board.options if item.id == selection.value["option_id"])
         controller = DeliberationController(self.model.config)
-        # 漏斗第三轮：确认关键设计取舍，冻结首版功能与范围。只在 round<3 时提问，
-        # interrupt 恢复后 round 已置 3，不会重复打断。之后进入可行性审查与文档生成。
-        ledger = board.deliberation
-        if (
-            self.model.config.human_funnel
-            and not self.model.config.evaluation_only
-            and ledger.funnel_state
-            and ledger.funnel_state.round < 3
-        ):
-            answer = self.ask(state, "funnel_tradeoff", "round-3", {
-                "round": 3,
-                "selected_option": self._option_brief(option),
-                "locked_decisions": list(ledger.funnel_state.locked_decisions),
-                "tradeoffs": [item.title for item in ledger.design_decisions][:6],
-                "alternatives": [],
-                "recommendation": "采纳当前推荐：首版聚焦已选方向，未纳入的建议进入后续验证。",
-            })
+        f = funnel.state(board)
+        if f and not f.scope_frozen:
+            if not f.scope_draft:
+                # Pre-refinement checkpoint from the original three-question implementation.
+                self.scope_draft(board, option, f)
+            payload = funnel.question(f)
+            payload["excluded_features"] = list(dict.fromkeys([
+                *f.excluded_features, *scope_contract.exclusions(board).values(),
+            ]))
+            payload["selected_option"] = funnel.brief(board, option)
+            answer = (self.ask(state, "funnel_tradeoff", "round-3", payload) if f.open_questions
+                      else self.automatic({"choice": "accept"}, "没有需要人工裁决的产品分歧"))
             if answer["value"] == {"stop": True}:
                 return self.user_stop(state, "decision_gate", board, answer)
-            self._record_funnel_tradeoff(board, answer)
+            scope, choices = funnel.resolve_scope(payload, answer["value"])
+            record = self.log_decision(board, "funnel_tradeoff", {
+                **answer, "value": {**answer["value"], **scope, "choices": choices, "round": 3},
+            })
+            funnel.freeze(board, record, scope)
         if decision_policy.enabled(board):
             candidate = candidate_deliberation(board, option)
             if candidate.scoring_eligible:
@@ -2252,6 +2372,10 @@ class Workshop:
         if decision_policy.enabled(board):
             board.proposal.option_version = selection.value["option_version"]
             traceability.describe_recommendation(board)
+        if f := funnel.state(board):
+            board.proposal.sections["核心功能"] = "\n".join(f.required_features)
+            board.proposal.sections["范围决策"] = "、".join(f.decision_refs)
+            board.proposal.sections["首版之外"] = "、".join(f.excluded_features + f.deferred_features) or "无"
         return self.commit(state, "draft", board)
 
     def signoff(self, state: GraphState) -> GraphState:
@@ -2399,7 +2523,10 @@ class Workshop:
                     "blocking_ids": expected,
                     "conditions": conditions,
                     "allowed_block_basis_ids": allowed_basis,
-                    "allowed_design_quotes": decision_policy.design_text(option),
+                    "allowed_design_quotes": decision_policy.design_text(
+                        option.model_copy(update={"features": ledger.funnel_state.required_features})
+                        if ledger.funnel_state else option
+                    ),
                     "objections": [item.model_dump(exclude={"transitions"}) for item in related],
                     "evidence": [
                         item.model_dump() for item in board.evidence if item.id in allowed_basis
@@ -2526,7 +2653,9 @@ class Workshop:
                 [verdict.reason, *verdict.pending_ids] if verdict.status == "CONDITIONAL" else []
             )
             return self.commit(state, "signoff", board, hard_repair=False, revise=False, halt=False)
-        if verified and not ledger.hard_review_attempts.get(option.id):
+        if (verified and not ledger.hard_review_attempts.get(option.id)
+                and (not ledger.funnel_state or ledger.automatic_revisions.get(option.id, 0)
+                     < self.model.config.max_option_revisions)):
             ledger.hard_review_attempts[option.id] = 1
             ledger.candidate_deliberation.pop(option.id, None)
             for issue in verified:

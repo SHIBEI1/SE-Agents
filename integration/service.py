@@ -9,7 +9,7 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
-from assignment1 import decision_policy
+from assignment1 import decision_policy, funnel
 from assignment1.chat import chat_answer, question_text, structured_reply
 from assignment1.convergence import (
     DeliberationController,
@@ -102,6 +102,12 @@ class Service:
         if design_reference:
             if config.workflow_mode != "full":
                 raise ValueError("请使用完整流程导入设计规格附件。")
+            if config.uses_funnel:
+                # A supplied baseline needs no idea funnel. Preserve main's idea + reference path.
+                config = config.model_copy(update={"human_funnel": False})
+                if not idea:
+                    config = config.model_copy(update={"workflow_mode": "planning"})
+                    idea = design_reference.text
             if not idea:
                 idea = f"根据《{design_reference.name}》设计项目"
         limit = 60_000 if config.workflow_mode == "planning" else 10_000
@@ -114,7 +120,9 @@ class Service:
         if config.workflow_mode != "legacy":
             if config.workflow_mode == "full":
                 updates = {"internal_deliberation": True}
-                if "decision_policy" not in config.model_fields_set:
+                if config.uses_funnel:
+                    updates.update(decision_policy=True, auto_expand_budget=False)
+                elif "decision_policy" not in config.model_fields_set:
                     updates["decision_policy"] = config.deliberation_mode == "complete"
                 if "autonomous_intake" not in config.model_fields_set and updates.get(
                     "decision_policy", config.decision_policy,
@@ -456,6 +464,7 @@ class Service:
         answer: dict | None = None,
         *,
         demo: bool = False,
+        reopen: dict | None = None,
         chat: tuple[str, str] | None = None,
         budget_revision: int | None = None,
         stage_token_limit: int | None = None,
@@ -508,8 +517,19 @@ class Service:
                 reopen_conditional = self.can_reopen_conditional(row, saved)
                 review_reserve = self.can_review_reserve(row, saved)
                 reopen_signoff = self.can_reopen_signoff(row, saved)
+            if reopen is not None:
+                if (not isinstance(reopen, dict) or not config.uses_funnel or demo or answer or chat or budget_revision is not None
+                        or row["revision"] != reopen.get("revision")
+                        or row["status"] not in {"waiting_input", "partial"}):
+                    raise ValueError("重新开放申请须绑定当前待确认或阻塞的冻结版本")
+                saved = self.store.board(run_id)
+                if self.resumable_pause(row, saved, config):
+                    raise ValueError("请先恢复保存的预算检查点")
+                change = funnel.change_request(saved, reopen, config.max_reopens)
+                recheck_practical = reopen_problem = recheck_coverage = review_reserve = False
+                reopen_conditional = reopen_signoff = False
             reopen_proposal = reopen_conditional or reopen_signoff
-            if not (recheck_practical or reopen_problem or recheck_coverage or reopen_proposal or review_reserve or pause) and row["status"] not in {
+            if reopen is None and not (recheck_practical or reopen_problem or recheck_coverage or reopen_proposal or review_reserve or pause) and row["status"] not in {
                 "queued", "waiting_input", "failed", "interrupted",
             }:
                 raise ValueError("该运行已结束。")
@@ -531,6 +551,17 @@ class Service:
                     graph = Workshop(self.store, runner).build(checkpointer)
                     graph_config = self.graph_config(run_id, config)
                     snapshot = graph.get_state(graph_config)
+                    if reopen is not None:
+                        pending = self.pending(snapshot)
+                        if snapshot.values["revision"] != row["revision"] or (
+                            pending and pending["kind"] not in {"proposal_confirm", "requirements_confirm",
+                                                               "design_confirm", "plan_confirm"}
+                        ):
+                            raise ValueError("当前检查点不接受变更申请")
+                        graph.update_state(graph_config, {
+                            "change": change, "return_stage": pending["kind"] if pending else "__end__",
+                        }, as_node="reopen_entry")
+                        snapshot = graph.get_state(graph_config)
                     if pause:
                         checkpoint = self.store.budget_checkpoint_revision(run_id, row["revision"])
                         round_pause = pause.kind == "rounds"

@@ -63,6 +63,9 @@ def assumption_pending(board: Blackboard, option: Option) -> list[str]:
 
 def pending_options(board: Blackboard, *, only: set[str] | None = None) -> list[Option]:
     relevant = only if only is not None else set(board.shortlist) or None
+    if board.deliberation and (f := board.deliberation.funnel_state) and f.round:
+        active = set(f.active_candidates) - set(f.eliminated_candidates)
+        relevant = active if relevant is None else active & relevant
     return [
         option for option in board.options
         if option.status not in {"rejected", "merged", "superseded"}
@@ -194,17 +197,28 @@ def current_review(board: Blackboard, option: Option, role) -> bool:
                 and row.dependencies == decision_policy.review_dependencies(board, option, role))
 
 
+def get_eligible_candidates(board: Blackboard) -> dict[str, Option]:
+    return {x.id: x for x in pending_options(board)
+            if x.id in board.shortlist and candidate_deliberation(board, x).scoring_eligible
+            and not any(o.blocking_level == "P0" or o.hard_block_quote
+                        for o in unresolved(board, x, major_only=False))}
+
+
 class DeliberationController:
     def __init__(self, config: RunConfig):
         self.config = config
 
     def recommend(self, board: Blackboard) -> Option | None:
-        options = {item.id: item for item in pending_options(board)
-                   if candidate_deliberation(board, item).scoring_eligible}
+        options = get_eligible_candidates(board) if board.deliberation.funnel_state else {
+            item.id: item for item in pending_options(board)
+            if candidate_deliberation(board, item).scoring_eligible
+        }
         ranked = [
             row for row in rankings(board, self.config.weights)
             if row["option_id"] in options and row["option_id"] not in board.deliberation.dominated_by
         ]
+        if not ranked and board.deliberation.funnel_state:
+            ranked = [r for r in rankings(board, self.config.weights) if r["option_id"] in options]
         if not ranked:
             return None
 

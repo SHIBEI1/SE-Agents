@@ -9,6 +9,7 @@ PHASE_TASKS: dict[BudgetPhase, tuple[str, ...]] = {
                     "feedback_impact", "revise_feedback_option", "revise_feedback_wording",
                     "revise_option_design"),
     "trade_study": ("score", "score_feedback", "signoff", "revise"),
+    "refinement": ("scope_refine",),
     "specification": ("requirements_spec", "requirement_trace", "engineering_design", "report_scope",
                       "report_architecture", "report_tests", "report_review", "report_delivery",
                       "benchmark_direct_spec"),
@@ -18,7 +19,7 @@ PHASE_TASKS["recommendation"] = tuple(task for task, phase in TASK_PHASE.items()
 PHASE_LABELS: dict[BudgetPhase, str] = {
     "problem": "问题探索", "exploration": "方案发散与约束筛查", "negotiation": "协商与复核",
     "trade_study": "评分与签署", "specification": "规格生成",
-    "recommendation": "首份推荐",
+    "refinement": "单方案细化", "recommendation": "首份推荐",
 }
 
 
@@ -33,5 +34,6 @@ def default_stage_budgets() -> dict[BudgetPhase, StageBudget]:
         "exploration": StageBudget(max_calls=36, max_tokens=140_000),
         "negotiation": StageBudget(max_calls=36, max_tokens=160_000),
         "trade_study": StageBudget(max_calls=32, max_tokens=220_000),
+        "refinement": StageBudget(max_calls=3, max_tokens=30_000),
         "specification": StageBudget(max_calls=24, max_tokens=160_000),
     }

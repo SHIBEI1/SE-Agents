@@ -52,3 +52,18 @@ def test_short_quote_requires_four_chars():
 def test_quote_from_objection_reason_grounded():
     texts = [APPROACH, OBJECTION]
     assert trade_study._quote_grounded("人工更新频率有限，目录覆盖可能滞后", texts) is True
+
+def test_critical_tokens_cannot_be_dropped_or_replaced():
+    for original, quote in [
+        ("首版不支持在线预约自习座位", "首版支持在线预约自习座位"),
+        ("首版不支持在线预约自习座位", "支持在线预约自习座位"),
+        ("首版禁止使用外部实时接口", "首版允许使用外部实时接口"),
+        ("数据必须在10秒内返回", "数据必须在1秒内返回"),
+        ("响应时间不超过300毫秒", "响应时间不超过300秒"),
+        ("响应时间不超过300毫秒", "响应时间不少于300毫秒"),
+        ("响应时间≤1.5秒", "响应时间≥1.5秒"),
+        ("响应时间<1.5秒", "响应时间<15秒"),
+        ("必须使用统一身份", "可选使用统一身份"),
+    ]:
+        assert not trade_study._quote_grounded(quote, [original])
+        assert trade_study._quote_grounded(original, [original], strict=True)

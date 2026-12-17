@@ -220,6 +220,12 @@ def specification_context(board: Blackboard) -> dict:
         # Keep the risk when a user has ruled. Earlier suggested fixes can conflict with the ruling.
         for issue in unresolved(board, option):
             conditions[issue.id] = issue.reason
+    if f := board.deliberation.funnel_state:
+        option = option.model_copy(update={"features": f.required_features})
+        decisions = [d.model_copy(update={
+            "considered_options": {option.id: option.version}, "rejected_options": {},
+            "consequences": f.required_features,
+        }) for d in decisions]
     return {
         "已确认问题框定": board.frame.model_dump(),
         "结构化问题定义": board.deliberation.problem.model_dump()
@@ -347,7 +353,8 @@ def decision_snapshot(board: Blackboard, option: Option) -> SpecificationDecisio
         inferred_requirements={item.id: item.text for item in entries if item.origin == "inference"},
         inference_reasons={item.id: item.inference_reason for item in entries if item.inference_reason},
         hard_constraints=constraints(board),
-        decision_ids=[item.id for item in approved_decisions(board)] + [item.id for item in records],
+        decision_ids=[item.id for item in approved_decisions(board)] + [item.id for item in records]
+        + (ledger.funnel_state.decision_refs if ledger.funnel_state else []),
         accepted_risks={ref: risk for item in records for ref, risk in item.value["accepted_risks"].items()},
         verification_conditions=conditions,
     )

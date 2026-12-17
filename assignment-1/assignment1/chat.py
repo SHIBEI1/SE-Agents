@@ -78,6 +78,12 @@ def frame_notes(text: str, model: ModelRunner) -> dict[str, str]:
 
 def question_text(request: dict) -> str:
     kind, payload = request["kind"], request["payload"]
+    if kind == "funnel_reopen":
+        from assignment1.funnel import REOPEN_CAUSES
+
+        return (f"**是否批准范围变更？** {REOPEN_CAUSES[payload['cause']]}。"
+                f"依据为 {payload['evidence']}。仅调整 {payload['name']} → {payload['target']}。"
+                f"影响 {'、'.join(payload['affected'])}。回复「批准」或「拒绝」。")
     if kind == "proposal_confirm":
         return "已汇总一个推荐方案。你可以确认产品方向、调整方向或补充实际需求。"
     if kind == "plan_confirm" and payload.get("approval_blocked"):
@@ -119,29 +125,50 @@ def question_text(request: dict) -> str:
             f"还需要确认**{labels}**。例如「{sample}」。\n\n"
             "这些内容也可以在比较方向时再定。回复「先分析」即可继续。"
         )
-    if kind == "funnel_directions":
-        lines = ["**第一步：筛选产品方向**", "", "请从下面 1–3 个方向里选出你想继续深入的，其余会被归档。"]
-        for index, item in enumerate(payload["options"], 1):
-            brief = [f"{index}. **{zh(item['title'])}**", f"   - 定位：{zh(item.get('approach', ''))}"]
-            if item.get("value"):
-                brief.append(f"   - 解决什么：{zh(item['value'])}")
-            if item.get("features"):
-                brief.append(f"   - 主要功能：{'、'.join(zh(f) for f in item['features'][:4])}")
-            if item.get("estimated_cost"):
-                brief.append(f"   - 初步成本：{zh(item['estimated_cost'])}")
-            if item.get("limitations"):
-                brief.append(f"   - 初步风险：{zh(item['limitations'])}")
-            lines.append("\n".join(brief))
-        lines.append("\n回复「选 1 和 2」这样的编号即可，也可以只选一个。")
+    if kind == "funnel_directions" or (kind == "select" and payload.get("round") == 2):
+        comparing = kind == "select"
+        rows = payload["rankings" if comparing else "options"]
+        recommended = [payload["recommended_id"]] if comparing else payload["recommended_ids"]
+        lines = ["**第二轮 · 确定唯一方案**" if comparing else "**第一轮 · 保留 1 至 3 个方向**"]
+        for index, item in enumerate(rows, 1):
+            ref = item.get("id", item.get("option_id"))
+            label = " · AI 推荐" if ref in recommended else ""
+            block = [f"{index}. **{item['title']}** {ref} v{item.get('version', 1)}{label}"]
+            if comparing:
+                block.append(f"评分 {item['score'] if item['score'] is not None else '待核查'}")
+            fields = [("定位", "approach"), ("用户", "audience"), ("场景", "scenario"),
+                      ("解决的问题与价值", "value"), ("功能", "features"), ("成本", "estimated_cost"),
+                      ("风险与不足", "limitations")]
+            if comparing:
+                fields += [("优势", "benefits"), ("可行性", "feasibility"), ("数据依赖", "data_dependency"),
+                           ("已解决", "resolved"), ("未解决", "unresolved")]
+            fields.append(("推荐依据" if label else "评估依据", "recommendation_reason"))
+            for title, key in fields:
+                value = item.get(key)
+                if isinstance(value, list):
+                    value = "、".join(value) or "无"
+                if value:
+                    block.append(f"- **{title}**　{value}")
+            lines.append("\n".join(block))
+        if payload.get("blocked"):
+            lines.append("硬性阻塞，不能选择 " + str(payload["blocked"]))
+        lines.append("回复「采纳推荐」或「选 1」。" if comparing else
+                     "回复「采纳推荐」或「选 1 和 2」，可附「；偏好 低成本；排除 某功能」。")
         return "\n\n".join(lines)
     if kind == "funnel_tradeoff":
-        lines = ["**第三步：确认关键取舍**", "", "方案已收敛到单一方向，请确认首版功能范围。"]
-        locked = payload.get("locked_decisions", [])
-        if locked:
-            lines.append("已锁定的决策：" + "；".join(zh(item) for item in locked))
-        if payload.get("recommendation"):
-            lines.append(f"\nAI 推荐：{zh(payload['recommendation'])}")
-        lines.append("\n回复「确认」采纳推荐，或说明你希望调整的范围（技术实现细节不需要你决定）。")
+        lines = ["**第三轮 · 确认首版功能范围**"]
+        if "required" not in payload:
+            return payload.get("recommendation", "请确认首版范围。")
+        for label, key in [("首版核心功能", "required"), ("操作流程", "flow"), ("数据来源", "data_sources"),
+                           ("风险", "risks"), ("已排除", "excluded_features"), ("已延期", "deferred")]:
+            value = payload[key]
+            lines.append(f"**{label}**　" + (("、".join(value) or "无") if isinstance(value, list) else value))
+        for item in payload["tradeoffs"]:
+            lines.append(f"**{item['decision_id']} · {item['title']}**\n\n{item['description']}")
+            lines.append("\n".join(f"- {o['id']}　{o['label']}" for o in item["options"]))
+            lines.append(f"推荐 **{item['recommended_option']}**　{item['recommendation_reason']}\n\n"
+                         f"体验　{item['user_impact']}　成本　{item['cost_impact']}　风险　{item['risk_impact']}")
+        lines.append("回复「确认」全部采纳，或按「决策编号=选项编号；增加 功能名；延期 功能名；排除 功能名」一次提交。")
         return "\n\n".join(lines)
     if kind in {"shortlist", "select"}:
         options = payload.get("options", []) if kind == "shortlist" else payload["rankings"]
@@ -217,6 +244,10 @@ def chat_answer(request: dict, text: str, replies: list[str], model: ModelRunner
     kind, payload = request["kind"], request["payload"]
     if text.rstrip("。！!") in {"结束并保留结果", "结束任务"}:
         value = {"stop": True}
+    elif kind == "funnel_reopen":
+        if text not in {"批准", "拒绝"}:
+            raise ValueError("请明确回复批准或拒绝。")
+        value = {"approve": text == "批准"}
     elif kind in APPROVAL_QUESTIONS:
         if text.rstrip("。！!") not in {"确认", "同意", "通过"}:
             raise ValueError("请使用规格或计划下方的确认表单，也可以回复「结束并保留结果」。")
@@ -256,18 +287,36 @@ def chat_answer(request: dict, text: str, replies: list[str], model: ModelRunner
         if missing and not defer:
             raise ValueError(f"可以继续补充{'、'.join(missing)}，也可以回复「先分析」。")
         value = {**UNDECIDED, **fields}
-    elif kind in FUNNEL_QUESTIONS:
-        if kind == "funnel_directions":
-            choices = option_choices(text, payload["options"], multiple=True)
-            if not 1 <= len(choices) <= 3:
-                raise ValueError("请回复要保留的 1–3 个方向编号，例如「选 1 和 2」。")
-            value = {"option_ids": choices, "keep_recommended": True}
+    elif kind in FUNNEL_QUESTIONS or (kind == "select" and payload.get("round") == 2):
+        parts = [x.strip() for x in re.split(r"[;；\n]", text) if x.strip()]
+        adopt = {"确认", "同意", "通过", "采用推荐", "采纳推荐", "全部采纳"}
+        if kind == "funnel_tradeoff":
+            value = {"choice": "accept", "choices": {}}
         else:
-            plain = text.rstrip("。！!")
-            if plain in {"确认", "同意", "通过", "采用推荐"}:
-                value = {"choice": "accept"}
+            head = parts.pop(0).rstrip("。！!") if parts else ""
+            many = kind == "funnel_directions"
+            if head in adopt:
+                picks = payload["recommended_ids"] if many else [payload["recommended_id"]]
             else:
-                value = {"choice": "custom", "custom_decision": text[:2400]}
+                picks = option_choices(head, payload["options" if many else "rankings"], multiple=many)
+            if not 1 <= len(picks) <= (3 if many else 1) or re.search("不要|不选|不考虑", head):
+                raise ValueError("请回复明确的编号或采纳推荐。")
+            value = {"option_ids": picks} if many else {"option_id": picks[0]}
+        notes = []
+        for part in parts:
+            if part.rstrip("。！!") in adopt:
+                continue
+            if kind == "funnel_tradeoff" and "=" in part:
+                key, pick = part.split("=", 1)
+                value["choices"][key.strip()] = pick.strip()
+            elif match := re.fullmatch(r"(增加|必需|排除|不要|延期|推迟)[：: ]*(.+)", part):
+                field = {"增加": "required_features", "必需": "required_features",
+                         "排除": "excluded_features", "不要": "excluded_features"}.get(match[1], "deferred_features")
+                value.setdefault(field, []).extend(re.split(r"[、,，]", match[2]))
+            else:
+                notes.append(part)
+        if notes:
+            value["custom_decision" if kind == "funnel_tradeoff" else "preferences"] = "；".join(notes)
     elif kind in {"shortlist", "select"}:
         multiple = kind == "shortlist"
         items = payload["options"] if multiple else payload["rankings"]
@@ -309,6 +358,8 @@ def structured_reply(answer: dict) -> str:
     if value.get("action") == "provide_evidence":
         issues = "、".join(value.get("issue_ids") or [value["issue_id"]])
         return f"{issues} · {value['source']} · {value['excerpt']}"
+    if "approve" in value:
+        return "批准" if value["approve"] else "拒绝"
     if "reply" in value:
         return value["reply"]
     if "choice" in value:

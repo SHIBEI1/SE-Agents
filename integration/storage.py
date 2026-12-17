@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import sqlite3
 import time
 from contextlib import contextmanager
@@ -603,11 +604,32 @@ class Store:
             return [
                 dict(row)
                 for row in db.execute(
-                    """SELECT task, role, input_hash, prompt_hash, tokens, status, elapsed, diagnostic
+                    """SELECT task, role, input_hash, prompt_hash, tokens, usage, status, elapsed, diagnostic
                    FROM calls WHERE run_id=? ORDER BY id""",
                     (run_id,),
                 )
             ]
+
+    def stage_metrics(self, run_id: str) -> dict:
+        """Aggregate persisted receipts, including failed attempts, across all resumes."""
+        metrics = {}
+        seen = set()
+        for call in self.call_log(run_id):
+            task = call["task"]
+            stage = task.partition(":")[0]
+            phase = TASK_PHASE.get(stage, "planning")
+            row = metrics.setdefault(phase, dict(calls=0, input_tokens=0, output_tokens=0,
+                                                 tokens=0, elapsed=0, retries=0, unmetered=0))
+            usage = json.loads(call["usage"] or "{}")
+            row["calls"] += 1
+            row["retries"] += int(task in seen)
+            row["unmetered"] += int("prompt_tokens" not in usage or "completion_tokens" not in usage)
+            seen.add(task)
+            row["elapsed"] = round(row["elapsed"] + (call["elapsed"] or 0), 3)
+            row["tokens"] += call["tokens"] or 0
+            row["input_tokens"] += usage.get("prompt_tokens") or 0
+            row["output_tokens"] += usage.get("completion_tokens") or 0
+        return metrics
 
     def revisions(self, run_id: str) -> list[dict]:
         with self.connect() as db:

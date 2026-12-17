@@ -102,6 +102,8 @@ def exploration_context(board: Blackboard) -> dict:
 
 
 def synthesize(board: Blackboard, model: ModelRunner) -> None:
+    if board.deliberation.funnel_state:
+        raise ValueError("人工筛选后禁止融合或补充方向")
     advanced = bool(board.deliberation.problem)
     if advanced:
         semantic.merge_identical(board)
@@ -162,6 +164,8 @@ def validate_synthesis(board: Blackboard, reply: Synthesis) -> None:
 
 
 def supplement(board: Blackboard, model: ModelRunner) -> None:
+    if board.deliberation.funnel_state:
+        raise ValueError("人工筛选后禁止融合或补充方向")
     ledger = board.deliberation
     quality = ledger.divergence_quality
     allocation = strategies.register_secondary(board, "supplement_divergence")
@@ -190,6 +194,7 @@ def assess_feasibility(board: Blackboard, model: ModelRunner) -> None:
     required = constraints(board)
     options = [
         item for item in board.options if not item.hard_constraint_results
+        and (not board.deliberation.funnel_state or item.id in board.deliberation.funnel_state.active_candidates)
         and item.status not in {"merged", "superseded"}
     ]
     if not required or not options:

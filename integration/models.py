@@ -115,6 +115,7 @@ class ModelRunner:
     def __init__(self, store: Store, run_id: str, config: RunConfig, *, resuming: bool = False):
         self.store, self.run_id, self.config = store, run_id, config
         self.resuming = resuming
+        self.funnel_context: dict = {}
         key = os.environ.get("DEEPSEEK_API_KEY", "").strip()
         base_url = "https://api.deepseek.com"
         if config.mode == "api":
@@ -142,6 +143,8 @@ class ModelRunner:
         validate: Callable[[T], None] | None = None,
     ) -> T:
         task_label = f"{ROLE_NAMES[role]}在{STAGES[phase]}阶段"
+        if self.funnel_context:
+            payload = {**payload, "funnel": self.funnel_context}
         input_hash = digest(payload)
         file_stage = phase == "project_file"
         base = prompts.COMMON.rstrip("，") + "。" if file_stage else prompts.BASE
@@ -151,6 +154,9 @@ class ModelRunner:
             "project_review", "project_runtime_repair", "project_patch", "project_html_tail", "project_test_outline", "project_test_case",
         }:
             system += "\n" + prompts.PRACTICAL_REVIEW
+        if self.funnel_context:
+            system += ("\n仅处理 funnel.active_candidates 内的方向，遵守用户偏好、排除项及已冻结范围。"
+                       "禁止把延期或排除功能纳入首版，禁止新增产品方向或扩大范围。")
         system += "\nJSON Schema: " + canonical(schema.model_json_schema())
         prompt_hash = digest(system)
         task_prefix = f"{phase}:{role}:{input_hash[:20]}:"
@@ -163,7 +169,7 @@ class ModelRunner:
             "critique", "critique_assumption", "score", "synthesize", "feasibility_gate",
             "respond", "review_revision", "requirement_trace",
             "problem_explore", "problem_definition", "semantic_cluster", "supplement_divergence",
-            "diverge", "score_feedback", "feedback_impact",
+            "scope_refine", "diverge", "score_feedback", "feedback_impact",
             "revise_feedback_option", "revise_feedback_wording",
             "revise_option_design", "hard_block_review", "signoff",
         }
@@ -181,9 +187,9 @@ class ModelRunner:
             if validate and phase in {
                 "synthesize", "feasibility_gate", "respond", "review_revision", "requirement_trace",
                 "problem_explore", "problem_definition", "semantic_cluster", "supplement_divergence",
-                "diverge", "score_feedback", "feedback_impact",
+                "scope_refine", "diverge", "score_feedback", "feedback_impact",
                 "revise_feedback_option", "revise_feedback_wording",
-                "revise_option_design", "hard_block_review", "signoff", "score",
+                "revise_option_design", "hard_block_review", "signoff", "score", "critique",
                 "project_plan", "project_patch", "project_html_tail", "project_test_outline", "project_test_case",
             }:
                 validate(result)
@@ -211,6 +217,9 @@ class ModelRunner:
             raise ModelOutputTruncated(f"{task_label}的输出被截断。")
         first_attempt = 0 if repairable_stage and self.resuming else len(previous)
         attempt_limit = 3
+        if self.config.uses_funnel:
+            # A process restart cannot buy three more attempts on identical invalid output.
+            first_attempt = sum(row["status"] == "invalid_output" for row in previous)
         if phase == "signoff" and self.config.uses_practical_review:
             # Reopening the same snapshot must not repeat corrections already tried.
             first_attempt = sum(row["status"] == "invalid_output" for row in previous)
@@ -250,8 +259,11 @@ class ModelRunner:
             try:
                 if self.client is None:
                     raw = canonical(mock_reply(phase, role, payload))
+                    total = max(1, (len(system) + len(content) + len(raw)) // 3)
                     usage = {
-                        "total_tokens": max(1, (len(system) + len(content) + len(raw)) // 3),
+                        "total_tokens": total,
+                        "prompt_tokens": (len(system) + len(content)) // 3,
+                        "completion_tokens": total - (len(system) + len(content)) // 3,
                         "simulated": True,
                     }
                 else:
@@ -287,6 +299,25 @@ class ModelRunner:
                     if phase == "respond" and all(error["loc"][:1] == ("revision",) for error in errors):
                         response = json.loads(raw)
                         response["revision"] = None
+                        result = schema.model_validate(response)
+                    elif self.config.uses_funnel and phase == "diverge":
+                        response = json.loads(raw)
+                        if not isinstance(response, dict) or not isinstance(response.get("options"), list):
+                            raise
+                        for option in response["options"]:
+                            if not isinstance(option, dict):
+                                raise
+                            summary = option.pop("approach_summary", None)
+                            if summary and not option.get("approach"):
+                                option["approach"] = summary
+                            if isinstance(option.get("implementation_path"), str):
+                                option["implementation_path"] = [option["implementation_path"]]
+                            option.pop("assumptions_note", None)
+                            assumptions = option.get("assumptions")
+                            if isinstance(assumptions, list):
+                                for assumption in assumptions:
+                                    if isinstance(assumption, dict):
+                                        assumption.pop("verification_plan_note", None)
                         result = schema.model_validate(response)
                     elif allowed_generated_annotations(phase, errors):
                         result = schema.model_validate_json(raw, extra="ignore")
