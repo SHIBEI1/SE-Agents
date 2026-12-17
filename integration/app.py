@@ -81,7 +81,7 @@ def remember_new_task_setting(key: str) -> None:
     st.session_state[f"saved-{key}"] = st.session_state[key]
 
 
-def new_task_settings() -> tuple[str, int, bool]:
+def new_task_settings() -> tuple[str, int, bool, bool]:
     with st.expander("更多设置", icon=":material/tune:"):
         name = st.text_input("任务名称（选填）", max_chars=60)
         parallel = st.number_input(
@@ -97,7 +97,14 @@ def new_task_settings() -> tuple[str, int, bool]:
             on_change=remember_new_task_setting, args=("autonomous-intake",),
             help="开启后，系统补全可合理推断的范围，汇总供你确认。需要你决定产品方向时会单独询问。",
         )
-    return name, int(parallel), autonomous_intake
+        human_funnel = st.checkbox(
+            "人工引导漏斗",
+            value=st.session_state.get("saved-human-funnel", True),
+            key="human-funnel",
+            on_change=remember_new_task_setting, args=("human-funnel",),
+            help="开启后，在方向筛选、方案选择、关键取舍三处请你决策；已确认的范围会被锁定，后续讨论不得推翻。",
+        )
+    return name, int(parallel), autonomous_intake, human_funnel
 
 
 @st.fragment(run_every="1s")
@@ -335,7 +342,7 @@ def read_design_reference(upload) -> DesignReference | None:
     return DesignReference(name=name, text=content)
 
 
-def new_chat(name: str, parallel: int, autonomous_intake: bool) -> None:
+def new_chat(name: str, parallel: int, autonomous_intake: bool, human_funnel: bool = False) -> None:
     config = None
     model_error = None
     try:
@@ -345,6 +352,7 @@ def new_chat(name: str, parallel: int, autonomous_intake: bool) -> None:
             "chat_mode": True, "max_calls": 100,
             "max_tokens": 800_000, "max_output_tokens": 8192,
             "autonomous_intake": bool(autonomous_intake),
+            "human_funnel": bool(human_funnel),
         })
     except ValueError as exc:
         model_error = str(exc)
@@ -517,7 +525,7 @@ with st.sidebar:
             st.session_state.next_task = task_id
             st.rerun()
     if selected is None:
-        name, parallel, autonomous_intake = new_task_settings()
+        name, parallel, autonomous_intake, human_funnel = new_task_settings()
     render_theme_switcher()
 
 if notice := st.session_state.pop("notice", None):
@@ -530,7 +538,7 @@ if active:
     selected = st.session_state.active_task
 if selected is None:
     build_panel()
-    new_chat(name, parallel, autonomous_intake)
+    new_chat(name, parallel, autonomous_intake, human_funnel)
     st.stop()
 
 run_id = selected
