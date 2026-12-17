@@ -62,6 +62,11 @@ class RunConfig(Record):
     # 三个关键节点引入人工决策，并把已确认的范围/决策锁定，后续讨论不得自动推翻。
     # 与 autonomous_intake 正交：漏斗管“在哪些点让人拍板”，自主入口管“前置澄清是否打断”。
     human_funnel: bool = False
+    # 待验证条件人工书面确认：条件性规格不再裸停在 partial，而是停下请人逐条书面确认
+    # 数据来源/授权的合法依据；确认被登记为 supported 证据并重新评估收敛，合法放行实施。
+    # 门禁本身不放宽——仍要求 supported 证据，只是把门禁需要的“人”正式补进来。
+    # 默认关闭以保留既有“条件性规格保留待验证项”的语义；完整流程入口显式开启。
+    condition_attestation: bool = Field(default=False, exclude_if=lambda value: not value)
     funnel_target: int = Field(default=8, ge=1, le=8)
     max_option_revisions: int = Field(default=2, ge=0, le=6)
     max_scope_repairs: int = Field(default=1, ge=0, le=3)
@@ -108,6 +113,10 @@ class RunConfig(Record):
     def uses_funnel(self) -> bool:
         return (self.human_funnel and self.workflow_mode == "full"
                 and self.deliberation_mode == "complete" and not self.evaluation_only)
+
+    @property
+    def uses_condition_attestation(self) -> bool:
+        return self.condition_attestation and self.workflow_mode == "full" and not self.evaluation_only
 
     @property
     def uses_practical_review(self) -> bool:
@@ -488,7 +497,7 @@ class Decision(Record):
         "frame", "shortlist", "resolve", "select", "stop", "design_clarify",
         "project_clarify", "project_review_clarify",
         "proposal_confirm", "requirements_confirm", "design_confirm", "plan_confirm", "plan_repair", "adjudicate", "funnel_tradeoff", "funnel_reopen",
-        "funnel_assumption",
+        "funnel_assumption", "condition_attest",
     ]
     value: dict
     reason: Text

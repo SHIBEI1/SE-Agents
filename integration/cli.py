@@ -69,6 +69,18 @@ def demo(service: Service, blocked: bool) -> str:
             value = {"option_ids": request["payload"]["recommended_ids"], "keep_recommended": True}
         elif request["kind"] == "funnel_tradeoff":
             value = {"choice": "accept"}
+        elif request["kind"] == "condition_attest":
+            value = {
+                "snapshot": request["payload"]["snapshot"],
+                "confirmor": "模拟演示确认人",
+                "conditions": [
+                    {
+                        "ref": ref, "verdict": "supported", "source": "模拟演示用书面依据",
+                        "excerpt": "模拟场景中由确认人签署的授权说明。",
+                    }
+                    for ref in request["payload"]["conditions"]
+                ],
+            }
         else:
             raise RuntimeError("模拟样例遇到未知人工步骤。")
         service.execute(
@@ -102,6 +114,10 @@ def main() -> None:
     start.add_argument(
         "--no-human-funnel", action="store_true",
         help="关闭人工引导漏斗：不在方向筛选/方案选择/取舍确认三处引入人工决策。",
+    )
+    start.add_argument(
+        "--no-condition-attestation", action="store_true",
+        help="关闭人工书面确认：条件性规格批准后直接停在待验证条件，不请人逐条书面确认依据。",
     )
     for name in ("show", "cancel"):
         commands.add_parser(name).add_argument("run_id")
@@ -138,6 +154,9 @@ def main() -> None:
                 "max_output_tokens": 8192,
                 "autonomous_intake": args.workflow == "full" and not args.no_autonomous_intake,
                 "human_funnel": args.workflow == "full" and not args.no_human_funnel,
+                "condition_attestation": (
+                    args.workflow == "full" and not args.no_condition_attestation
+                ),
             })
             run_id = service.create(read_idea(args.file), config)
             service.execute(run_id)

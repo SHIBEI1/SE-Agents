@@ -82,7 +82,7 @@ def remember_new_task_setting(key: str) -> None:
     st.session_state[f"saved-{key}"] = st.session_state[key]
 
 
-def new_task_settings() -> tuple[str, int, bool, bool]:
+def new_task_settings() -> tuple[str, int, bool, bool, bool]:
     with st.expander("更多设置", icon=":material/tune:"):
         name = st.text_input("任务名称（选填）", max_chars=60)
         parallel = st.number_input(
@@ -105,7 +105,15 @@ def new_task_settings() -> tuple[str, int, bool, bool]:
             on_change=remember_new_task_setting, args=("human-funnel",),
             help="开启后，在方向筛选、方案选择、关键取舍三处请你决策；已确认的范围会被锁定，后续讨论不得推翻。",
         )
-    return name, int(parallel), autonomous_intake, human_funnel
+        condition_attestation = st.checkbox(
+            "人工书面确认待验证条件",
+            value=st.session_state.get("saved-condition-attestation", True),
+            key="condition-attestation",
+            on_change=remember_new_task_setting, args=("condition-attestation",),
+            help="条件性规格批准后，流程会停下请你逐条写明数据来源/授权的书面依据并签署确认人；"
+                 "确认作为证据交独立复核，不跳过门禁。",
+        )
+    return name, int(parallel), autonomous_intake, human_funnel, condition_attestation
 
 
 @st.fragment(run_every="1s")
@@ -343,7 +351,10 @@ def read_design_reference(upload) -> DesignReference | None:
     return DesignReference(name=name, text=content)
 
 
-def new_chat(name: str, parallel: int, autonomous_intake: bool, human_funnel: bool = False) -> None:
+def new_chat(
+    name: str, parallel: int, autonomous_intake: bool, human_funnel: bool = False,
+    condition_attestation: bool = False,
+) -> None:
     config = None
     model_error = None
     try:
@@ -354,6 +365,7 @@ def new_chat(name: str, parallel: int, autonomous_intake: bool, human_funnel: bo
             "max_tokens": 800_000, "max_output_tokens": 8192,
             "autonomous_intake": bool(autonomous_intake),
             "human_funnel": bool(human_funnel),
+            "condition_attestation": bool(condition_attestation),
         })
     except ValueError as exc:
         model_error = str(exc)
@@ -526,7 +538,7 @@ with st.sidebar:
             st.session_state.next_task = task_id
             st.rerun()
     if selected is None:
-        name, parallel, autonomous_intake, human_funnel = new_task_settings()
+        name, parallel, autonomous_intake, human_funnel, condition_attestation = new_task_settings()
     render_theme_switcher()
 
 if notice := st.session_state.pop("notice", None):
@@ -539,7 +551,7 @@ if active:
     selected = st.session_state.active_task
 if selected is None:
     build_panel()
-    new_chat(name, parallel, autonomous_intake, human_funnel)
+    new_chat(name, parallel, autonomous_intake, human_funnel, condition_attestation)
     st.stop()
 
 run_id = selected
@@ -664,6 +676,50 @@ if request:
                 reason = "修改并确认本条假设" if value["action"] == "edit" else "确认本条假设"
                 try:
                     validate_answer(request, {"request_id": request["id"], "value": value, "reason": reason})
+                except ValueError as exc:
+                    st.error(str(exc))
+                else:
+                    schedule_approval(run_id, request, value, reason)
+    if request["kind"] == "condition_attest":
+        current = request["payload"]
+        with st.form(f"attest-{request['id']}"):
+            st.subheader("人工书面确认待验证条件")
+            st.caption(
+                "这些条件尚未验证。请逐条写明数据来源或授权的书面依据并签署确认人"
+                "（老师、项目负责人或数据授权方）。提交后依据作为证据交独立复核，不跳过门禁。"
+            )
+            confirmor = st.text_input(
+                "确认人", max_chars=120, key=f"confirmor-{request['id']}",
+            )
+            verdict_options = {"支持（书面依据表明条件成立）": "supported",
+                               "反驳（书面依据表明不成立）": "refuted"}
+            rows = []
+            for ref, text in current["conditions"].items():
+                st.markdown(f"**{ref}**　{zh(text)}")
+                verdict = st.selectbox(
+                    f"{ref} 的结论", list(verdict_options), key=f"verdict-{ref}-{request['id']}",
+                )
+                source = st.text_input(
+                    f"{ref} 的书面依据来源", max_chars=2400, key=f"source-{ref}-{request['id']}",
+                )
+                excerpt = st.text_area(
+                    f"{ref} 的依据摘要", max_chars=2400, key=f"excerpt-{ref}-{request['id']}",
+                )
+                rows.append({
+                    "ref": ref, "verdict": verdict_options[verdict],
+                    "source": source.strip(), "excerpt": excerpt.strip(),
+                })
+            if st.form_submit_button("提交书面确认并复核", type="primary"):
+                value = {
+                    "snapshot": current["snapshot"],
+                    "confirmor": confirmor.strip(),
+                    "conditions": rows,
+                }
+                reason = "逐条书面确认待验证条件的依据"
+                try:
+                    validate_answer(request, {
+                        "request_id": request["id"], "value": value, "reason": reason,
+                    })
                 except ValueError as exc:
                     st.error(str(exc))
                 else:

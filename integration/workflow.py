@@ -117,6 +117,8 @@ class GraphState(TypedDict, total=False):
     assumption_index: int
     recovering_spec: bool
     checking_facts: bool
+    attest_pending: bool
+    attest_confirmed: bool
 
 
 class ProjectDecisionStopped(Exception):
@@ -157,6 +159,7 @@ class Workshop:
             "recover_requirements": self.recover_requirements,
             "requirements_spec": self.requirements_spec,
             "requirements_confirm": self.requirements_confirm,
+            "condition_attestation": self.condition_attestation,
             "engineering_design": self.engineering_design,
             "design_confirm": self.design_confirm,
             "task_decompose": self.task_decompose,
@@ -242,13 +245,21 @@ class Workshop:
         )
         graph.add_conditional_edges(
             "requirements_confirm",
-            lambda state: END if state.get("halt") else (
-                "funnel_assumption" if state.get("assumption_queue") else
-                "requirements_spec" if state.get("revise") else
-                "design_confirm" if state.get("plan_action") in {"confirm_requirements", "confirm_design"} else
-                "engineering_design" if self.model.config.evaluation_only else "technical_report"
+            lambda state: "condition_attestation" if state.get("attest_pending") else (
+                END if state.get("halt") else (
+                    "funnel_assumption" if state.get("assumption_queue") else
+                    "requirements_spec" if state.get("revise") else
+                    "design_confirm" if state.get("plan_action") in {"confirm_requirements", "confirm_design"} else
+                    "engineering_design" if self.model.config.evaluation_only else "technical_report"
+                )
             ),
-            [END, "funnel_assumption", "requirements_spec", "design_confirm", "engineering_design", "technical_report"],
+            [END, "funnel_assumption", "requirements_spec", "design_confirm", "engineering_design",
+             "technical_report", "condition_attestation"],
+        )
+        graph.add_conditional_edges(
+            "condition_attestation",
+            lambda state: END if state.get("halt") else "review_revision",
+            [END, "review_revision"],
         )
         graph.add_conditional_edges(
             "engineering_design", lambda state: END if state.get("halt") else "design_confirm",
@@ -813,6 +824,12 @@ class Workshop:
                 engineering.schedule_rows = []
         if (approved and kind == "requirements_confirm" and document.decision_context
                 and document.decision_context.execution_status == "conditional"):
+            conditions = scope_contract.unresolved_conditions(board)
+            if self.model.config.uses_condition_attestation and conditions and not state.get("attest_confirmed"):
+                # 人工书面确认节点：门禁不放宽，仍要求 supported 证据；这里停下请人把
+                # 待验证条件的合法依据写进来，而不是把条件性规格裸停在 partial。
+                board.outcome = board.stop_reason = None
+                return self.commit(state, kind, board, halt=False, revise=False, attest_pending=True)
             board.outcome = "partial"
             board.stop_reason = "已确认产品方向和条件性规格。完成待验证条件后方可进入实施。"
             return self.commit(state, kind, board, halt=True, revise=False)
@@ -821,6 +838,82 @@ class Workshop:
     def requirements_confirm(self, state: GraphState) -> GraphState:
         board = self.store.board(state["run_id"], state["revision"])
         return self.confirm_engineering(state, "requirements_confirm", board.engineering.requirements)
+
+    def condition_attestation(self, state: GraphState) -> GraphState:
+        """人工书面确认待验证条件：把人补成门禁所需的证据提供方，再重新评估收敛。
+
+        门禁本身完全不放宽——仍要求 supported 证据与 supported 状态。这里只提供一条
+        合法通道：请人逐条就待验证的数据来源/授权写出可核对依据，登记为 Evidence，
+        绑定到对应异议/假设/硬约束，然后照常重新计算收敛与产品可执行状态。若人工
+        结论不足以解除全部条件，则维持 partial 并列出剩余条件，绝不强行放行。
+        """
+        board = self.load(state, "condition_attestation")
+        document = board.engineering.requirements
+        snapshot = fingerprint(document)
+        conditions = scope_contract.unresolved_conditions(board)
+        payload = {
+            "snapshot": snapshot,
+            "conditions": conditions,
+            "idea": board.idea,
+        }
+        answer = self.ask(state, "condition_attest", snapshot[:12], payload)
+        if answer["value"] == {"stop": True}:
+            return self.user_stop(state, "condition_attestation", board, answer)
+
+        # 书面确认必须由真人（或演示模式下的演示决策者）给出；agent 不能自证。
+        if answer.get("actor") not in {"human", "demo"}:
+            raise ValueError("待验证条件必须由人工书面确认，代理不得代替签署。")
+
+        record = self.log_decision(board, "condition_attest", answer)
+        option = next(item for item in board.options if item.id == board.proposal.option_id)
+        assumptions = {item.id: item for item in option.assumptions}
+        objections = {item.id: item for item in board.objections}
+
+        # 逐条登记人工证据，绑定语义与 provide_evidence / assumption_review.apply 完全一致。
+        # 关闭事实异议、判定硬约束仍由之后的独立复核决定——门禁绝不被人工直接改写。
+        for item in answer["value"]["conditions"]:
+            ref = item["ref"]
+            evidence = Evidence(
+                id=next_id(board, "EVD", len(board.evidence) + 1),
+                source=item["source"], excerpt=item["excerpt"], judgment=item["verdict"],
+            )
+            board.evidence.append(evidence)
+            bound = False
+            if ref in objections:
+                issue = objections[ref]
+                issue.evidence_id = evidence.id
+                issue.decision_id = record.id
+                assumption = assumptions.get(issue.assumption_id) if issue.assumption_id else None
+                if assumption and evidence.id not in assumption.evidence_ids:
+                    assumption.evidence_ids.append(evidence.id)
+                bound = True
+            if ref in assumptions:
+                assumption = assumptions[ref]
+                if evidence.id not in assumption.evidence_ids:
+                    assumption.evidence_ids.append(evidence.id)
+                assumption.status = (
+                    evidence.judgment if evidence.judgment == "supported" else "refuted"
+                )
+                bound = True
+            if not bound:
+                raise ValueError(f"确认项 {ref} 不属于当前待验证条件。")
+            record_event(
+                board, option, author=answer["actor"], kind="EVIDENCE", relation="derives_from",
+                targets=[option_ref(option)], content=evidence.excerpt, rationale=answer["reason"],
+                evidence_ids=[evidence.id],
+            )
+
+        # 与 register_proposal_evidence 一致：清空硬约束结论，交给 feasibility_gate 基于新证据重判。
+        option.hard_constraint_results.clear()
+        decision_policy.archive_reviews(board)
+        # 走 provide_evidence 之后那条已被验证的复核链路：独立评审基于人工书面证据重新
+        # 核对事实异议/硬约束，重新评估收敛，再生成状态为 ready 的规格。门禁不放宽。
+        return self.commit(
+            state, "condition_attestation", board, halt=False, revise=False,
+            attest_confirmed=True, attest_pending=False, evidence_submitted=True,
+            negotiation_budget_stop=False,
+            review_targets=[option.id] if board.deliberation.problem else [],
+        )
 
     def engineering_design(self, state: GraphState) -> GraphState:
         board = self.load(state, "engineering_design")

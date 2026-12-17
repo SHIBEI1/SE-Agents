@@ -6,6 +6,7 @@ from integration.schemas import Frame, canonical
 DEVELOPMENT_QUESTIONS = {"design_clarify", "project_clarify", "project_review_clarify"}
 APPROVAL_QUESTIONS = {"proposal_confirm", "requirements_confirm", "design_confirm", "plan_confirm"}
 FUNNEL_QUESTIONS = {"funnel_directions", "funnel_tradeoff"}
+CONDITION_QUESTION = "condition_attest"
 
 
 def validate_answer(request: dict, answer: dict) -> None:
@@ -95,6 +96,33 @@ def validate_answer(request: dict, answer: dict) -> None:
             "action": "review_assumptions", "snapshot": payload["snapshot"],
         }:
             raise ValueError("当前版本没有可核对的假设。")
+        return
+    if kind == CONDITION_QUESTION:
+        # 待验证条件人工书面确认：逐条给出核查结论与可核对依据，并签署确认人。
+        if value.get("snapshot") != payload["snapshot"]:
+            raise ValueError("待确认条件已更新，请刷新后重新核对。")
+        confirmor = value.get("confirmor")
+        if not isinstance(confirmor, str) or not 2 <= len(confirmor.strip()) <= 120:
+            raise ValueError("请填写确认人（2–120 字符），书面确认须可追溯到人。")
+        items = value.get("conditions")
+        required = set(payload["conditions"])
+        if (not isinstance(items, list) or not items
+                or any(not isinstance(item, dict) for item in items)):
+            raise ValueError("请逐条书面确认全部待验证条件。")
+        seen = set()
+        for item in items:
+            ref = item.get("ref")
+            if ref not in required or ref in seen:
+                raise ValueError("确认项与待验证条件不匹配或重复。")
+            seen.add(ref)
+            if item.get("verdict") not in ("supported", "refuted"):
+                raise ValueError("请对每条条件给出成立或不成立的核查结论。")
+            for field in ("source", "excerpt"):
+                text = item.get(field)
+                if not isinstance(text, str) or not 1 <= len(text.strip()) <= 2400:
+                    raise ValueError("请填写可核对的来源与书面确认内容摘要。")
+        if seen != required:
+            raise ValueError("尚有未确认的待验证条件，请逐条书面确认后再提交。")
         return
     if kind == "funnel_reopen":
         if type(value.get("approve")) is not bool or set(value) != {"approve"}:

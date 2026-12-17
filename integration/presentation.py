@@ -28,6 +28,8 @@ STAGES = {
     "funnel_assumption": "逐条核对待验证假设",
     "recover_requirements": "复查已保存的需求规格",
     "funnel_reopen": "复核范围变更",
+    "condition_attest": "人工书面确认待验证条件",
+    "condition_attestation": "人工书面确认待验证条件",
     "score_feedback": "复核有分歧的评分",
     "feedback_impact": "判断退回意见涉及的范围",
     "revise_feedback_option": "定向调整候选设计",

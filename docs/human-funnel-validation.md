@@ -2,6 +2,24 @@
 
 2026-12-17 · [工作原理与接口](human-funnel.md) · [校园示例和完整请求文字](human-funnel-campus.md)
 
+## 人工书面确认节点补充验收
+
+在 `homework1` 快照基线上增加 `condition_attestation` 节点：确认仍有待验证条件的需求规格时，流程停在 `condition_attest` 请求，请人逐条写明数据来源或授权的书面依据并签署确认人。操作与请求格式见[条件性规格：人工书面确认待验证条件](human-funnel.md#条件性规格人工书面确认待验证条件)。
+
+| 改动文件 | 内容 |
+| --- | --- |
+| integration/schemas.py | `RunConfig.condition_attestation`（默认关闭）、`uses_condition_attestation`、`Decision.kind` 增加 `condition_attest` |
+| integration/human.py | `validate_answer` 校验快照、确认人（2 至 120 字）、逐条结论与来源/摘要，必须覆盖全部条件且不得重复 |
+| integration/workflow.py | `condition_attestation` 节点及 `requirements_confirm` 到它的条件边；确认结果作为证据登记后交回 `review_revision` → `convergence_check`，不直接改写门禁 |
+| assignment-1/assignment1/chat.py | 该请求的中文问题文本、自然语言应答解析（「确认人：姓名」加每行「编号 | 支持或反驳 | 来源 | 摘要」）与结构化回复还原 |
+| integration/app.py、integration/cli.py、integration/presentation.py | 工作台逐条确认表单与默认勾选的设置项；CLI 完整流程默认开启、`--no-condition-attestation` 关闭；演示样例与阶段标题 |
+| tests/test_condition_attestation.py | 4 项测试：人工书面确认后解除条件并进入后续编写阶段；反驳不得放行；字段与逐条覆盖校验；聊天应答往返 |
+| scripts/run_full_e2e.py、docs/human-funnel.md | 贯通脚本补该请求的书面应答与开关；工作原理文档 |
+
+关键行为：`actor` 必须是 human 或 demo，代理不能代替签署；结论为 supported 的假设仍记为 `unverified`，须由独立复核确认；旧硬约束结论清空后重判。端到端测试中，确认后流程重新确认提案与规格，新规格 `execution_status="ready"`、`verification_conditions` 为空，并实际调用后续 `report_scope`；提交「反驳」时流程停在 partial，收敛不通过，后续阶段未被调用。未开启该开关时，条件性规格仍按原逻辑停在 partial。
+
+本次完整测试 `313 passed, 1 skipped`（649.37 秒），跳过项仍为 Windows 符号链接权限用例；`ruff check .` 全部通过。本轮未重跑真实模型贯通（本地未配置 `DEEPSEEK_API_KEY`），真实模型下的书面确认效果待配置密钥后运行 `scripts/run_full_e2e.py` 复核。
+
 ## 需求规格确认补充验收
 
 在三轮漏斗版本 `86c6c62` 上，`ebf8007` 增加了逐条核对假设和恢复需求草稿的入口。下方基线、文件清单及 305 项回归结果记录首轮交付。新增操作见[第三轮之后核对需求规格](human-funnel.md#第三轮之后核对需求规格)。

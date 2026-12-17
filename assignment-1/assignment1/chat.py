@@ -83,6 +83,18 @@ def question_text(request: dict) -> str:
                         if payload["needs_evidence"] else "回复「确认」或「修改为 新内容」。")
         return (f"**核对假设 {payload['step']} / {payload['total']}**\n\n"
                 f"{payload['statement']}\n\n{payload['hint']}\n\n{instructions}")
+    if kind == "condition_attest":
+        lines = [
+            "**人工书面确认待验证条件**",
+            "以下条件尚未验证；门禁要求可核对的证据。请逐条写出数据来源/授权的书面依据，"
+            "并签署确认人（可以是老师、项目负责人或数据授权方）。",
+        ]
+        for ref, text in payload["conditions"].items():
+            lines.append(f"- **{ref}**　{text}")
+        lines.append("确认后，这些书面依据将作为 supported 证据提交独立复核，而不是跳过门禁。")
+        lines.append("请用表单提交；也可按以下格式逐行回复：\n"
+                     "确认人：姓名\nC1 | 支持 | 来源 | 摘要")
+        return "\n\n".join(lines)
     if kind == "requirements_confirm" and payload.get("review_count"):
         return "请审阅需求规格。你可以逐条核对假设，或直接确认当前规格。"
     if kind == "funnel_reopen":
@@ -270,6 +282,27 @@ def chat_answer(request: dict, text: str, replies: list[str], model: ModelRunner
         if text not in {"批准", "拒绝"}:
             raise ValueError("请明确回复批准或拒绝。")
         value = {"approve": text == "批准"}
+    elif kind == "condition_attest":
+        value = {"snapshot": payload["snapshot"], "confirmor": "", "conditions": []}
+        verdicts = {"支持": "supported", "确认": "supported", "反驳": "refuted", "不成立": "refuted"}
+        for raw in text.splitlines():
+            line = raw.strip()
+            if not line:
+                continue
+            if match := re.fullmatch(r"确认人[：:]\s*(.+)", line):
+                value["confirmor"] = match[1].strip()
+                continue
+            parts = [piece.strip() for piece in re.split(r"[|｜]", line)]
+            if len(parts) != 4:
+                raise ValueError(
+                    "请按「确认人：姓名」加逐条「条件编号 | 支持或反驳 | 来源 | 摘要」的格式回复。"
+                )
+            ref, verdict, source, excerpt = parts
+            if verdict not in verdicts:
+                raise ValueError(f"条件 {ref} 的结论只能写「支持」或「反驳」。")
+            value["conditions"].append({
+                "ref": ref, "verdict": verdicts[verdict], "source": source, "excerpt": excerpt,
+            })
     elif kind in APPROVAL_QUESTIONS:
         if text.rstrip("。！!") not in {"确认", "同意", "通过"}:
             raise ValueError("请使用规格或计划下方的确认表单，也可以回复「结束并保留结果」。")
@@ -382,6 +415,15 @@ def structured_reply(answer: dict) -> str:
     if value.get("action") == "provide_evidence":
         issues = "、".join(value.get("issue_ids") or [value["issue_id"]])
         return f"{issues} · {value['source']} · {value['excerpt']}"
+    if "confirmor" in value:
+        verdicts = {"supported": "支持", "refuted": "反驳"}
+        lines = [f"确认人：{value['confirmor']}"]
+        for item in value.get("conditions", []):
+            lines.append(
+                f"{item['ref']} | {verdicts.get(item['verdict'], item['verdict'])} | "
+                f"{item['source']} | {item['excerpt']}"
+            )
+        return "\n".join(lines)
     if "approve" in value:
         return "批准" if value["approve"] else "拒绝"
     if "reply" in value:

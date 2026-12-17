@@ -124,6 +124,20 @@ flowchart TD
 
 保留原文时将 `action` 设为 `confirm` 并省略 `statement`。当 `needs_evidence` 为真时，还须提交 `source` 和 `excerpt`。完成后对新产生的 `requirements_confirm` 请求提交 `approve` 与新的 `snapshot`。
 
+### 条件性规格：人工书面确认待验证条件
+
+开启 `condition_attestation` 后，确认一份仍有待验证条件的需求规格时，流程不再直接停在「保留待验证条件」的 partial，而是停在 `condition_attest` 请求，请人逐条写下数据来源或授权的书面依据并签署确认人。
+
+- 开启方式：Workbench「更多设置」的「人工书面确认待验证条件」（默认勾选）；CLI 完整流程默认开启，传 `--no-condition-attestation` 关闭；直接构造 `RunConfig` 默认关闭。仅在 `workflow_mode="full"` 且未开启 `evaluation_only` 时生效。
+- 请求的 `payload` 含 `snapshot`（规格指纹）、`conditions`（待验证条件编号到说明的映射，来源于未通过的硬约束、未获支持的关键假设与未解决异议）和 `idea`。
+- `value` 必须覆盖全部条件，无重复、无遗漏，`confirmor` 为 2 至 120 字。聊天可回复「确认人：姓名」加每行「条件编号 | 支持或反驳 | 来源 | 摘要」。
+
+```json
+{"snapshot":"当前规格指纹","confirmor":"课程验收老师","conditions":[{"ref":"OBJ-002","verdict":"supported","source":"平台方签字的接口授权书","excerpt":"已授权首版使用公开数据源。"}]}
+```
+
+提交后，程序只做三件事：把每条确认登记为 `Evidence` 并绑定到对应异议或假设（结论为 `supported` 的假设仍记为 `unverified`，必须由独立复核确认），登记一条 `actor` 为 human 或 demo 的 `condition_attest` 决策，清空旧硬约束筛查结果后交回 `review_revision` → `convergence_check` 复核链路。它不直接改写门禁状态：复核通过后，重新确认提案与重新生成的规格会得到 `execution_status="ready"`、`verification_conditions` 为空，流程继续进入后续阶段；若人提交的是「反驳」或依据仍不足，流程保持条件性规格或停在 partial，不会放行。`actor` 不是 human 或 demo 的提交会被拒绝。
+
 ## 程序约束
 
 - `Deliberation.funnel_state` 是范围状态。初始集合来自归组后的候选，原始作者和去重关系在 claims、events、semantic_relations 和 merged_into 中。每次缩小都登记版本、时间、活动集合、冻结状态、范围表和决策引用。程序在节点读取与提交时验证快照、白名单和集合关系。首次提交后禁止补充发散、融合、候补评审和普通退回原始需求。
