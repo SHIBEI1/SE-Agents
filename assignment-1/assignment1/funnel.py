@@ -13,7 +13,7 @@ from integration.schemas import Blackboard, FunnelSnapshot, FunnelState, ScopeDr
 BUCKETS = ("required_features", "excluded_features", "deferred_features")
 TECHNICAL = re.compile(
     r"数据库|前端框架|后端框架|缓存策略|接口协议|代码组织|部署|编程语言|技术栈|"
-    r"框架选型|SQL|Redis|React|Vue|Docker|Kubernetes|REST|GraphQL|微服务",
+    r"架构模式|API协议|认证实现|实现身份认证|框架选型|SQL|Redis|React|Vue|Docker|Kubernetes|REST|GraphQL|微服务",
     re.I,
 )
 
@@ -270,6 +270,29 @@ def guard(board):
         raise ValueError("功能范围未经批准发生变化")
 
 
+def product_question(item):
+    # Classify the outcome separately from the means of delivering it.
+    choices = " ".join(x.label for x in item.options)
+    observable = re.search(
+        r"离线|断网|多人.*编辑|协同编辑|校园网|校内网|学校内网|校外访问|校内访问|内网使用",
+        item.feature + item.title,
+    )
+    if TECHNICAL.search(choices) and not observable:
+        return None
+    if not TECHNICAL.search(" ".join([item.feature, item.title, item.description, choices])):
+        return item
+    if not observable or TECHNICAL.search(item.feature.replace("部署", "")):
+        return None
+    # Keep stable feature and choice IDs while removing implementation details.
+    label = item.feature.replace("部署到", "在").replace("部署", "使用")
+    labels = {"required": "首版支持", "excluded": "不纳入", "deferred": "以后再做"}
+    return item.model_copy(update={
+        "title": f"首版是否需要{label}？",
+        "description": f"决定用户在首版中能否使用这项能力：{label}",
+        "options": [x.model_copy(update={"label": labels[x.disposition]}) for x in item.options],
+    })
+
+
 def prepare(draft: ScopeDraft, excluded: list[str]) -> ScopeDraft:
     kept = []
     deferred = list(draft.deferred)
@@ -277,9 +300,8 @@ def prepare(draft: ScopeDraft, excluded: list[str]) -> ScopeDraft:
     for item in draft.tradeoffs:
         if any(normalized(x) in normalized(item.feature) for x in excluded):
             continue
-        if TECHNICAL.search(
-            " ".join([item.title, item.description, item.feature, *[x.label for x in item.options]])
-        ):
+        item = product_question(item)
+        if item is None:
             continue
         if item.decision_id in seen or any(x.feature == item.feature for x in kept):
             raise ValueError("取舍编号或功能重复")
