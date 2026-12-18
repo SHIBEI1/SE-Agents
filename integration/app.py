@@ -17,7 +17,7 @@ from assignment3.build_ui import render_build_monitor
 from assignment3.flow_graph import render_workflow_canvas, render_workflow_data
 from dotenv import load_dotenv
 
-from integration.budgets import PHASE_LABELS
+from integration.budgets import FULL_BUDGET, PHASE_LABELS
 from integration.demo_sessions import load_demo_sessions
 from integration.engineering_ui import render_engineering
 from integration.human import APPROVAL_QUESTIONS, DEVELOPMENT_QUESTIONS, validate_answer
@@ -361,8 +361,7 @@ def new_chat(
         config = configured_model()
         config = config.model_copy(update={
             "workflow_mode": "full", "max_parallel_tasks": parallel,
-            "chat_mode": True, "max_calls": 100,
-            "max_tokens": 800_000, "max_output_tokens": 8192,
+            "chat_mode": True, **FULL_BUDGET,
             "autonomous_intake": bool(autonomous_intake),
             "human_funnel": bool(human_funnel),
             "condition_attestation": bool(condition_attestation),

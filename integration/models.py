@@ -193,6 +193,7 @@ class ModelRunner:
                 "project_plan", "project_patch", "project_html_tail", "project_test_outline", "project_test_case",
             }:
                 validate(result)
+            self.store.activity(self.run_id, f"复用 {phase} 结果", kind="cache_hit", subject=role)
             return result
         if file_stage or (self.resuming and (report_stage or phase == "critique")):
             for saved_task, saved in self.store.cached_phase(self.run_id, phase):
@@ -203,6 +204,7 @@ class ModelRunner:
                             validate(result)
                     except ValueError:
                         continue
+                    self.store.activity(self.run_id, f"恢复 {phase} 结果", kind="cache_hit", subject=role)
                     return result
 
         previous = [row for row in self.store.call_log(self.run_id) if row["task"] == task]

@@ -24,7 +24,7 @@ from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.errors import GraphRecursionError
 from langgraph.types import Command
 
-from integration.budgets import PHASE_LABELS, default_stage_budgets
+from integration.budgets import FULL_BUDGET, PHASE_LABELS, default_stage_budgets
 from integration.human import validate_answer
 from integration.models import ModelError, ModelRunner, configured_model
 from integration.planning import Engineering, fingerprint
@@ -119,7 +119,9 @@ class Service:
         engineering = None
         if config.workflow_mode != "legacy":
             if config.workflow_mode == "full":
-                updates = {"internal_deliberation": True}
+                updates = {key: value for key, value in FULL_BUDGET.items()
+                           if key not in config.model_fields_set}
+                updates["internal_deliberation"] = True
                 if config.uses_funnel:
                     updates.update(decision_policy=True, auto_expand_budget=False)
                 elif "decision_policy" not in config.model_fields_set:
@@ -228,6 +230,43 @@ class Service:
                     self.store.checkpoint_deleted(run_id)
         except sqlite3.Error:
             logger.warning("任务已移除，检查点将在下次启动任务时继续清理。", exc_info=True)
+
+    def run_metrics(self, run_id: str) -> dict:
+        board = self.store.board(run_id)
+        run = self.store.run(run_id)
+        config = self.config(run_id)
+        ledger = board.deliberation
+        stages = self.store.stage_metrics(run_id)
+        issues = board.objections
+        if ledger and ledger.frozen_option:
+            issues = [o for o in issues if o.option_id == ledger.frozen_option]
+        outcome = run["status"].upper()
+        if board.budget_pause or (ledger and ledger.convergence and ledger.convergence.status == "BUDGET_EXHAUSTED"):
+            outcome = "BUDGET_EXHAUSTED"
+        elif outcome == "WAITING_INPUT":
+            outcome = "NEEDS_USER_DECISION"
+        elif outcome == "PARTIAL":
+            outcome = "BLOCKED"
+        elif outcome == "COMPLETED":
+            if any(o.blocking_level == "P0" and o.status not in {"resolved", "rejected"} for o in issues):
+                outcome = "BLOCKED"
+            elif any(o.status == "deferred" for o in issues) or (
+                ledger and ledger.funnel_state and ledger.funnel_state.deferred_features
+            ):
+                outcome = "COMPLETED_WITH_DEFERRED_ITEMS"
+        return {
+            "budget": config.model_dump(include={*FULL_BUDGET, "stage_budgets", "max_seconds"}),
+            "estimated": config.mode == "mock", "stages": stages,
+            "roles": self.store.stage_metrics(run_id, by_role=True),
+            "totals": {key: sum(s[key] for s in stages.values())
+                       for key in ("calls", "input_tokens", "output_tokens", "tokens", "unmetered")},
+            "cache_hits": sum(a["kind"] == "cache_hit" for a in self.store.activities(run_id)),
+            "review_reuse": len(ledger.review_reuse) if ledger else 0,
+            "duplicates": sum(len(o.reports) for o in board.objections),
+            "rounds": ledger.negotiation_round if ledger else 0,
+            "human_decisions": sum(d.actor == "human" for d in board.decisions),
+            "outcome": outcome, "reason": board.stop_reason or run["error"] or run["status"],
+        }
 
     def config(self, run_id: str) -> RunConfig:
         return RunConfig.model_validate_json(self.store.run(run_id)["config"])

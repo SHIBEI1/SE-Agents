@@ -2,6 +2,9 @@ from __future__ import annotations
 
 from integration.schemas import BudgetPhase, StageBudget
 
+FULL_BUDGET = {"max_calls": 100, "max_tokens": 800_000, "max_output_tokens": 8192,
+               "validation_reserve_fraction": 0.25}
+
 PHASE_TASKS: dict[BudgetPhase, tuple[str, ...]] = {
     "problem": ("chat_frame", "problem_explore", "problem_definition"),
     "exploration": ("diverge", "synthesize", "semantic_cluster", "supplement_divergence", "feasibility_gate"),

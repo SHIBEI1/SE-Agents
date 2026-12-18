@@ -473,6 +473,10 @@ class Store:
                         raise BudgetLimit("剩余调用额度留给候选评分与签署。", DeliberationPause(kind="calls"))
                     if usage["tokens"] + estimate + protected_tokens > config.max_tokens:
                         raise BudgetLimit("剩余 Token 额度留给候选评分与签署。", DeliberationPause(kind="tokens"))
+            if config.uses_funnel and phase in {"problem", "exploration", "negotiation", "trade_study", "refinement"}:
+                reserved = int(config.max_tokens * config.validation_reserve_fraction)
+                if usage["tokens"] + estimate + reserved > config.max_tokens:
+                    raise BudgetLimit("剩余 Token 额度留给规格生成与验证。", DeliberationPause(kind="tokens"))
             phases = [TASK_PHASE[task_name]] if task_name in TASK_PHASE else []
             if task_name in PHASE_TASKS["recommendation"]:
                 phases.append("recommendation")
@@ -610,14 +614,14 @@ class Store:
                 )
             ]
 
-    def stage_metrics(self, run_id: str) -> dict:
+    def stage_metrics(self, run_id: str, *, by_role: bool = False) -> dict:
         """Aggregate persisted receipts, including failed attempts, across all resumes."""
         metrics = {}
         seen = set()
         for call in self.call_log(run_id):
             task = call["task"]
             stage = task.partition(":")[0]
-            phase = TASK_PHASE.get(stage, "planning")
+            phase = call["role"] if by_role else TASK_PHASE.get(stage, "planning")
             row = metrics.setdefault(phase, dict(calls=0, input_tokens=0, output_tokens=0,
                                                  tokens=0, elapsed=0, retries=0, unmetered=0))
             usage = json.loads(call["usage"] or "{}")

@@ -6,6 +6,7 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 
+from integration.budgets import FULL_BUDGET
 from integration.models import configured_model
 from integration.reporting import export_json, export_markdown
 from integration.schemas import Frame, RunConfig
@@ -34,6 +35,8 @@ def describe(service: Service, run_id: str) -> dict:
         "request": service.request(run_id),
     }
     config = service.config(run_id)
+    if config.workflow_mode == "full":
+        description["run_metrics"] = service.run_metrics(run_id)
     if config.uses_funnel:
         description["metrics"] = service.store.stage_metrics(run_id)
         if f := board.deliberation.funnel_state:
@@ -150,8 +153,7 @@ def main() -> None:
         if args.command == "start":
             config = configured_model().model_copy(update={
                 "workflow_mode": args.workflow, "max_parallel_tasks": args.max_parallel,
-                "chat_mode": args.workflow == "full", "max_calls": 100, "max_tokens": 800_000,
-                "max_output_tokens": 8192,
+                "chat_mode": args.workflow == "full", **FULL_BUDGET,
                 "autonomous_intake": args.workflow == "full" and not args.no_autonomous_intake,
                 "human_funnel": args.workflow == "full" and not args.no_human_funnel,
                 "condition_attestation": (
