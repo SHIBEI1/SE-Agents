@@ -193,11 +193,10 @@ def context(board: Blackboard, option: Option, issues: list[Objection], *, indep
     sections = sorted({field for issue in issues for field in issue.affected_sections})
     if local:
         candidate = {k: v for k, v in candidate.items()
-                     if k in {"id", "title", "version", "features", "limitations", "assumptions", *sections}}
-    from assignment1 import funnel
-
+                     if k in {"id", "title", "version", "features", "limitations", "assumptions", "value",
+                              "addressed_problem_ids", "exploration_choices", *sections}}
     return {
-        **({"editable_fields": sections, "confirmed": funnel.context(board)} if local else {}),
+        **({"editable_fields": sections} if local else {}),
         "goal": board.frame.goal,
         "constraints": board.frame.constraints,
         "scope": decision_policy.review_scope(board),

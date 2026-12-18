@@ -35,6 +35,16 @@ class ModelOutputTruncated(ModelInvalidOutput):
     pass
 
 
+def prompt_schema(value):
+    """Remove display annotations, preserving fields named title and all validation keywords."""
+    if isinstance(value, list):
+        return [prompt_schema(item) for item in value]
+    if not isinstance(value, dict):
+        return value
+    return {key: prompt_schema(item) for key, item in value.items()
+            if not (key == "title" and isinstance(item, str))}
+
+
 def estimate_input_tokens(system: str, content: str, *, provider: str) -> int:
     joined = system + content
     byte_count = len(joined.encode())
@@ -157,7 +167,7 @@ class ModelRunner:
         if self.funnel_context:
             system += ("\n仅处理 funnel.active_candidates 内的方向，遵守用户偏好、排除项及已冻结范围。"
                        "禁止把延期或排除功能纳入首版，禁止新增产品方向或扩大范围。")
-        system += "\nJSON Schema: " + canonical(schema.model_json_schema())
+        system += "\nJSON Schema: " + canonical(prompt_schema(schema.model_json_schema()))
         prompt_hash = digest(system)
         task_prefix = f"{phase}:{role}:{input_hash[:20]}:"
         task = task_prefix + prompt_hash[:12]

@@ -2217,7 +2217,9 @@ class Workshop:
                 }
                 objection_rows = []
                 for item in objections:
-                    row = item.model_dump(exclude={"transitions"} if compact else None)
+                    row = item.model_dump(exclude={"transitions", "reports", "created_round", "resolved_round",
+                                                   "revision_count", "affected_sections", "assigned_to", "reviewer",
+                                                   "category"} if compact else None)
                     if compact:
                         latest = next((
                             entry for entry in reversed(item.transitions)
