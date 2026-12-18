@@ -40,4 +40,3 @@ def run(idea):
 if __name__ == "__main__":
     for case in ("校园自习空间查询系统", "个人待办事项管理系统", "多用户会议室预约系统"):
         print(json.dumps(run(case), ensure_ascii=False), flush=True)
-
