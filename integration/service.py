@@ -255,7 +255,7 @@ class Service:
             ):
                 outcome = "COMPLETED_WITH_DEFERRED_ITEMS"
         return {
-            "budget": config.model_dump(include={*FULL_BUDGET, "stage_budgets", "max_seconds"}),
+            "budget": config.model_dump(include={*FULL_BUDGET, "stage_budgets", "max_seconds", "max_output_tokens"}),
             "estimated": config.mode == "mock", "stages": stages,
             "roles": self.store.stage_metrics(run_id, by_role=True),
             "totals": {key: sum(s[key] for s in stages.values())

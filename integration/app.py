@@ -361,7 +361,7 @@ def new_chat(
         config = configured_model()
         config = config.model_copy(update={
             "workflow_mode": "full", "max_parallel_tasks": parallel,
-            "chat_mode": True, **FULL_BUDGET,
+            "chat_mode": True, **FULL_BUDGET, "max_output_tokens": 8192,
             "autonomous_intake": bool(autonomous_intake),
             "human_funnel": bool(human_funnel),
             "condition_attestation": bool(condition_attestation),

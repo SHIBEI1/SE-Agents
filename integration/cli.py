@@ -153,7 +153,7 @@ def main() -> None:
         if args.command == "start":
             config = configured_model().model_copy(update={
                 "workflow_mode": args.workflow, "max_parallel_tasks": args.max_parallel,
-                "chat_mode": args.workflow == "full", **FULL_BUDGET,
+                "chat_mode": args.workflow == "full", **FULL_BUDGET, "max_output_tokens": 8192,
                 "autonomous_intake": args.workflow == "full" and not args.no_autonomous_intake,
                 "human_funnel": args.workflow == "full" and not args.no_human_funnel,
                 "condition_attestation": (
