@@ -167,7 +167,10 @@ class ModelRunner:
         if self.funnel_context:
             system += ("\n仅处理 funnel.active_candidates 内的方向，遵守用户偏好、排除项及已冻结范围。"
                        "禁止把延期或排除功能纳入首版，禁止新增产品方向或扩大范围。")
-        system += "\nJSON Schema: " + canonical(prompt_schema(schema.model_json_schema()))
+        contract = schema.model_json_schema()
+        if self.config.workflow_mode == "full" and not phase.startswith("project_"):
+            contract = prompt_schema(contract) | {"title": contract.get("title", schema.__name__)}
+        system += "\nJSON Schema: " + canonical(contract)
         prompt_hash = digest(system)
         task_prefix = f"{phase}:{role}:{input_hash[:20]}:"
         task = task_prefix + prompt_hash[:12]
