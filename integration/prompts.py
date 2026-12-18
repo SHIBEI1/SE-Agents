@@ -102,7 +102,7 @@ TASKS = {
     ),
     "revise_option_design": (
         "落实当前版本收到的修订请求和提案者回应。给出 rationale，"
-        "以及保留其他功能、硬约束与风险的完整 option。features 最多八项，可合并同类描述。"
+        "有 editable_fields 时仅返回有变化的 patch 字段，option 留空，遵守给定硬约束；否则返回完整 option。features 最多八项，可合并同类描述。"
         "保留仍适用的问题引用和探索选择。每个 addressed_problem_ids 只复制 problem_items 的键且不得重复。"
         "exploration_choices 只填写输入中实际的维度和该维度下的选项编号。"
         "如果没有可实施的实质修改，option 填 null 并解释剩余阻塞。"

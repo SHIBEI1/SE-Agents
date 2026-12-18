@@ -36,9 +36,39 @@ class Responses(Record):
     revision: OptionSeed | None = None
 
 
+class RevisionPatch(Record):
+    approach: Text | None = None
+    features: list[Text] | None = Field(default=None, min_length=1, max_length=8)
+    limitations: Text | None = None
+    implementation_path: list[Text] | None = Field(default=None, min_length=1, max_length=6)
+    data_dependency: Text | None = None
+    estimated_cost: Text | None = None
+    validation_plan: Text | None = None
+
+
 class RevisionDesign(Record):
+    patch: RevisionPatch | None = None
     option: OptionSeed | None = None
     rationale: Text
+
+
+def patched_option(old: Option, patch: dict) -> OptionSeed:
+    original = old.model_dump(include=set(OptionSeed.model_fields))
+    original["assumptions"] = [a.model_dump(include={"statement", "critical", "verification_plan"})
+                               for a in old.assumptions]
+    return OptionSeed.model_validate(original | patch)
+
+
+def materialize(old: Option, reply: RevisionDesign, editable: list[str]) -> OptionSeed | None:
+    if reply.patch is None:
+        return reply.option
+    patch = reply.patch.model_dump(exclude_none=True)
+    if reply.option or not patch or not patch.keys() <= set(editable):
+        raise ValueError("局部修订只能指定 editable_fields 中的字段，不能同时提交完整方案。")
+    updated = patched_option(old, patch)
+    if updated == patched_option(old, {}):
+        raise ValueError("补丁没有实质性变化。")
+    return updated
 
 
 class Finding(Record):
@@ -283,22 +313,22 @@ def revise_options(board: Blackboard) -> None:
                 allowed = {k for i in issues for k in i.affected_sections}
                 if ledger.funnel_state and ledger.funnel_state.scope_frozen:
                     allowed.discard("features")
-                original = old.model_dump(include=set(OptionSeed.model_fields))
-                original["assumptions"] = [a.model_dump(include={"statement", "critical", "verification_plan"})
-                                           for a in old.assumptions]
                 patch = seed.model_dump(include=allowed, exclude_unset=True)
-                seed = OptionSeed.model_validate(original | patch)
-                if seed.model_dump() == original:
+                seed = patched_option(old, patch)
+                if seed == patched_option(old, {}):
                     continue
-                if any(prev.id == old.id and core(prev) == core(seed) != core(old)
-                       for prev in ledger.option_history):
+                if any(prev.id == old.id and (
+                    core(prev) == core(seed) != core(old) or patched_option(prev, {}) == seed
+                ) for prev in ledger.option_history):
                     continue
                 try:
                     from assignment1 import exploration, funnel
 
                     exploration.validate_option(board, seed)
                     if ledger.funnel_state:
-                        funnel.validate_text(board, [("修订", text) for text in decision_policy.design_text(seed)])
+                        surfaces = [*decision_policy.design_text(seed), seed.data_dependency or "",
+                                    seed.estimated_cost or ""]
+                        funnel.validate_text(board, [("修订", text) for text in surfaces])
                 except ValueError:
                     continue  # Keep the objection pending independent review.
         apply_revision(board, old, seed, changes or "依据已登记的修订请求更新设计。",
@@ -451,7 +481,7 @@ def grounded_revision(board: Blackboard, option: Option, issue: Objection, quote
     def contains(item: Option) -> bool:
         return any(quote in text for text in
                    (item.approach, *item.features, item.limitations, *item.implementation_path,
-                    item.validation_plan or ""))
+                    item.validation_plan or "", item.data_dependency or "", item.estimated_cost or ""))
 
     return contains(option) and not contains(prior)
 

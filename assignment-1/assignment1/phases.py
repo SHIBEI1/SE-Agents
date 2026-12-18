@@ -276,6 +276,8 @@ def prepare_revisions(board: Blackboard, model: ModelRunner) -> None:
         requested = ledger.pending_revision_requests[option.id]
         issues = [item for item in board.objections if item.id in requested]
         payload = negotiation.context(board, option, issues)
+        if ledger.funnel_state and ledger.funnel_state.scope_frozen and "editable_fields" in payload:
+            payload["editable_fields"] = [k for k in payload["editable_fields"] if k != "features"]
         if ledger.problem:
             payload["problem_items"] = exploration.problem_items(board)
             payload["exploration_choices"] = {
@@ -284,19 +286,21 @@ def prepare_revisions(board: Blackboard, model: ModelRunner) -> None:
             }
 
         def check(reply: negotiation.RevisionDesign) -> None:
-            if reply.option:
-                if core(reply.option) == core(option):
+            proposed = negotiation.materialize(option, reply, payload.get("editable_fields", []))
+            if proposed:
+                if not reply.patch and core(proposed) == core(option):
                     raise ValueError("已请求的设计修订需要改变实际机制或功能。")
-                grounded = exploration.grounded_option(board, reply.option)
-                if reply.option.addressed_problem_ids and not grounded.addressed_problem_ids:
-                    exploration.validate_option(board, reply.option)
+                grounded = exploration.grounded_option(board, proposed)
+                if proposed.addressed_problem_ids and not grounded.addressed_problem_ids:
+                    exploration.validate_option(board, proposed)
                 exploration.validate_option(board, grounded)
 
         try:
-            return model.run(
+            answer = model.run(
                 "revise_option_design", negotiation.author(board, option),
                 payload, negotiation.RevisionDesign, check,
             )
+            return negotiation.materialize(option, answer, payload.get("editable_fields", []))
         except ModelInvalidOutput as exc:
             model.store.activity(
                 model.run_id, f"{option.id} 的修订未通过校验，保留原方案和异议，交由复核判断。{exc}",
@@ -304,8 +308,8 @@ def prepare_revisions(board: Blackboard, model: ModelRunner) -> None:
             return None
 
     for option, answer in independent_calls(model, jobs, request):
-        if answer and answer.option:
-            ledger.pending_revisions[option.id] = exploration.grounded_option(board, answer.option)
+        if answer:
+            ledger.pending_revisions[option.id] = exploration.grounded_option(board, answer)
 
 
 def review(board: Blackboard, model: ModelRunner, *, only: set[str] | None = None) -> None:
@@ -327,6 +331,7 @@ def review(board: Blackboard, model: ModelRunner, *, only: set[str] | None = Non
                 board, issue, option, "awaiting_review", "program", "已有登记证据，等待独立复核。",
             )
         if issue.status == "awaiting_review":
+            issue.reviewer = reviewer
             groups[(option.id, reviewer)].append(issue)
     jobs = []
     for (identifier, role), issues in groups.items():
