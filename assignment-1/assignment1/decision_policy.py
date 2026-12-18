@@ -227,27 +227,37 @@ def review_sections(board: Blackboard, role) -> dict[str, str]:
                 "已接受风险与保留意见"}
     if role in {"tech", "user"} and not constraints(board):
         excluded.add("里程碑")
+    if role == "user":
+        excluded.add("商业模式或资源方式")
     return {key: value for key, value in board.proposal.sections.items() if key not in excluded}
 
 
 def review_dependencies(board: Blackboard, option: Option, role) -> str:
-    issues = [o.model_dump(exclude={"transitions"}) for o in board.objections if o.option_id == option.id]
+    relevant = [o for o in board.objections if o.option_id == option.id
+                and o.option_version == option.version and related(o, role)]
+    issues = [o.model_dump(exclude={"transitions", "reports", "option_version", "target_ids",
+                                    "created_round", "resolved_round", "revision_count"}) for o in relevant]
     evidence_ids = {ref for a in option.assumptions for ref in a.evidence_ids}
     evidence_ids.update(ref for check in option.hard_constraint_results for ref in check.evidence_ids)
-    for issue in board.objections:
-        if issue.option_id == option.id:
-            evidence_ids.update(evidence_for(board, option, issue))
+    for issue in relevant:
+        evidence_ids.update(evidence_for(board, option, issue))
+    funnel = board.deliberation.funnel_state
     return digest({
         "generation": board.deliberation.generation,
-        "problem": board.deliberation.problem.model_dump() if board.deliberation.problem else None,
+        "problem": review_scope(board),
+        "scope": [funnel.required_features, funnel.deferred_features, funnel.excluded_features,
+                  funnel.scope_frozen, funnel.user_preferences] if funnel else None,
+        "validation": board.deliberation.post_build_validation_ids,
         "frame": board.frame.model_dump() if board.frame else None,
         "candidate": option.model_dump(exclude={
             "status", "claim_ids", "parent_option_ids", "parent_versions", "change_reason",
+            "version", "exploration_choices", "benefits",
+            *({"estimated_cost"} if role == "user" else set()),
         }),
         "document": review_sections(board, role), "issues": issues,
         "evidence": [e.model_dump() for e in board.evidence if e.id in evidence_ids],
         "decisions": [entry.model_dump() for entry in current_decisions(board, option)
-                      if entry.value["issue_ids"] and entry.value["selection_id"]],
+                      if entry.value["issue_ids"] and role in entry.value["affected_roles"]],
     })
 
 

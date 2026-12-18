@@ -2683,8 +2683,7 @@ class Workshop:
             else:
                 reused = None
                 related = [
-                    item for item in relevant if role in {item.author, *item.contributors}
-                    or item.blocking_level == "P0" or item.kind == "factual"
+                    item for item in relevant if decision_policy.related(item, role)
                 ]
                 payload = {
                     "decision_policy": True,
@@ -2705,7 +2704,8 @@ class Workshop:
                         option.model_copy(update={"features": ledger.funnel_state.required_features})
                         if ledger.funnel_state else option
                     ),
-                    "objections": [item.model_dump(exclude={"transitions"}) for item in related],
+                    "objections": [item.model_dump(exclude={"transitions", "reports"}, exclude_defaults=True)
+                                   for item in related],
                     "evidence": [
                         item.model_dump() for item in board.evidence if item.id in allowed_basis
                     ],
@@ -2775,6 +2775,8 @@ class Workshop:
             )
             existing = decision_policy.duplicate_issue(board, candidate, option)
             if existing:
+                existing.reports.append({"role": role, "round": ledger.negotiation_round,
+                                         "version": option.version, "report": review.model_dump()})
                 reported[role] = existing
                 continue
             prior = decision_policy.duplicate_issue(board, candidate, option, ignore_new_basis=True)
