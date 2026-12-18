@@ -239,18 +239,24 @@ def respond(
     pending = negotiation.pending(
         board, include_minor=board.deliberation.negotiation_round == 1, only=only,
     )
-    jobs = [(option, pending[option.id]) for option in board.options
-            if option.status != "rejected" and option.id in pending]
+    jobs = []
+    for option in board.options:
+        batches = defaultdict(list)
+        for issue in pending.get(option.id, []):
+            batches[issue.assigned_to or negotiation.author(board, option)].append(issue)
+        jobs.extend((option, batch) for batch in batches.values())
 
     def request(job):
         option, issues = job
         return model.run(
-            "respond", negotiation.author(board, option), negotiation.context(board, option, issues),
+            "respond", issues[0].assigned_to or negotiation.author(board, option), negotiation.context(board, option, issues),
             negotiation.Responses, lambda reply: negotiation.grounded_responses(option, issues, reply),
         )
 
     for (option, issues), result in independent_calls(model, jobs, request):
         supported = negotiation.grounded_responses(option, issues, result)
+        if issues[0].assigned_to and len({i.assigned_to for i in pending[option.id]}) > 1:
+            supported = supported.model_copy(update={"revision": None})
         if supported.revision:
             try:
                 exploration.validate_option(board, supported.revision)

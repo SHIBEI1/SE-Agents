@@ -96,7 +96,7 @@ TASKS = {
         "不得把分析意见描述为已完成真实验证。"
     ),
     "respond": (
-        "你正在回应自己提出的候选。逐项引用实际 issue_id，提出具体回应和依据。"
+        "你负责回应分配给你的议题。逐项引用实际 issue_id，提出具体回应和依据。"
         "可选 accept、counter、request_evidence 或 revise。需要修订时在 content 写明打算改变的机制，"
         "由下一阶段落实完整候选。revision 填 null。只作回应，不宣布异议已关闭。"
     ),

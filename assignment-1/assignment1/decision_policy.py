@@ -70,6 +70,31 @@ def triage(board: Blackboard, option: Option, issue: Objection) -> None:
     issue.requires_user_input = False
 
 
+def classify(issue):
+    text = issue.reason + issue.action
+    for category, words, owner, sections in (
+        ("安全与隐私", ("安全", "隐私", "越权", "泄露"), "tech", ("implementation_path", "limitations")),
+        ("数据一致性", ("一致性", "并发", "重复预约", "冲突写入"), "tech", ("data_dependency", "implementation_path")),
+        ("验收标准", ("验收", "测试", "判定条件"), "devil", ("validation_plan",)),
+        ("用户体验", ("交互", "操作", "界面", "体验"), "user", ("features",)),
+    ):
+        if any(word in text for word in words):
+            break
+    else:
+        category, owner, sections = {
+            "technical": ("技术可行性", "tech", ("implementation_path", "limitations")),
+            "factual": ("技术可行性", "tech", ("assumptions",)),
+            "resource": ("实现成本", "pm", ("estimated_cost", "implementation_path")),
+            "requirement": ("需求完整性", "pm", ("features", "validation_plan")),
+        }.get(issue.kind, ("用户业务偏好", "user", ("features", "limitations")))
+    return category, owner, ["approach", *sections]
+
+
+def related(issue, role):
+    return (issue.blocking_level == "P0" or issue.kind == "factual"
+            or role in {issue.author, issue.assigned_to, issue.reviewer, *issue.contributors})
+
+
 def duplicate_issue(
     board: Blackboard, issue, option: Option, *, ignore_new_basis: bool = False,
 ) -> Objection | None:
@@ -79,7 +104,9 @@ def duplicate_issue(
 
     for prior in board.objections:
         if (prior.option_id != option.id or prior.option_version != option.version
-                or prior.assumption_id != issue.assumption_id
+                or prior.assumption_id != issue.assumption_id or prior.kind != issue.kind
+                or prior.severity != issue.severity
+                or classify(prior)[0] != classify(issue)[0]
                 or (not ignore_new_basis and (
                     set(getattr(issue, "basis_ids", [])) - set(prior.basis_ids)
                     or getattr(issue, "hard_block_quote", None) != prior.hard_block_quote
@@ -88,7 +115,8 @@ def duplicate_issue(
         if normalized(prior.reason) == normalized(issue.reason):
             return prior
         left, right = grams(prior.reason), grams(issue.reason)
-        if prior.kind == issue.kind and min(len(left), len(right)) >= 4 and (
+        shared = prior.assumption_id or set(prior.basis_ids).intersection(issue.basis_ids)
+        if shared and normalized(prior.action) == normalized(issue.action) and min(len(left), len(right)) >= 4 and (
             len(left & right) / len(left | right) >= 0.72
             or (normalized(prior.action) == normalized(issue.action)
                 and len(left & right) / min(len(left), len(right)) >= 0.5)
@@ -135,6 +163,15 @@ def adjudicate(
         f"{selection.reason} 保留当前版本的功能和实现边界。"
         "未纳入的设计建议进入后续验证，相关异议及不同立场保留在记录中。"
     )[:2400]
+    dispositions = {}
+    for item in issues:
+        refs = sorted(evidence_for(board, option, item))
+        basis = "、".join(refs) or f"{selection.id}（{selection.reason}）"
+        dispositions[item.id] = (
+            f"依据{basis}，本版保留{option.title}的机制（{option.approach}）。"
+            f"风险：{item.reason}。建议「{item.action}」暂缓至验证阶段，"
+            f"复核依据：{responses.get(item.id) or reasons.get(item.author) or selection.reason}"
+        )[:2400]
     decision = Decision(
         id=f"DEC-{len(board.decisions) + 1:03}", kind="adjudicate",
         reason=rationale, actor="orchestrator", answered_at=time.time(),
@@ -143,7 +180,7 @@ def adjudicate(
             "issue_ids": issue_ids, "review_roles": list(roles) if during_signoff else [],
             "score_roles": [] if during_signoff else list(roles),
             "disposition": "retain_selected_design", "evidence_ids": evidence_ids,
-            "responses": responses, "accepted_risks": {**risks, **dissent},
+            "issue_rationales": dispositions, "responses": responses, "accepted_risks": {**risks, **dissent},
             "rejected_alternatives": {item.id: item.action for item in issues},
             "affected_roles": [role for role in ROLES if role in relevant],
             "score_rationales": reasons, "guardrails": constraints(board),
@@ -152,7 +189,7 @@ def adjudicate(
     )
     board.decisions.append(decision)
     for issue in issues:
-        move_objection(board, issue, option, "adjudicated", "program", rationale)
+        move_objection(board, issue, option, "adjudicated", "program", dispositions[issue.id])
         issue.decision_id = decision.id
     record_event(
         board, option, author="program", kind="ACCEPT", relation="resolves",

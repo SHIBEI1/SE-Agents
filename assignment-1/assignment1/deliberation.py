@@ -174,6 +174,8 @@ def record_objections(
             if decision_policy.enabled(board):
                 duplicate = decision_policy.duplicate_issue(board, issue, option)
                 if duplicate:
+                    duplicate.reports.append({"role": role, "round": board.deliberation.negotiation_round,
+                                              "version": option.version, "report": issue.model_dump()})
                     if role != duplicate.author and role not in duplicate.contributors:
                         duplicate.contributors.append(role)
                     continue
@@ -225,6 +227,7 @@ def record_objections(
             )
     if board.deliberation:
         for issue in board.objections[initial_count:]:
+            issue.created_round = board.deliberation.negotiation_round
             record_event(
                 board, versions[issue.option_id], author=issue.author, kind="CHALLENGE",
                 relation="attacks", targets=[issue.id, *issue.target_ids],

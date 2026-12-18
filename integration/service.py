@@ -139,7 +139,7 @@ class Service:
             Blackboard(
                 idea=idea, frame=frame, frame_hints=frame_hints, engineering=engineering,
                 design_reference=design_reference,
-                deliberation=Deliberation(delegated_decisions=config.decision_policy) if config.workflow_mode == "full"
+                deliberation=Deliberation(delegated_decisions=config.decision_policy, issue_limit=config.max_issue_revisions) if config.workflow_mode == "full"
                 and config.deliberation_mode != "baseline" else None,
             ),
             config, name,

@@ -107,6 +107,7 @@ def move_objection(
                 raise ValueError("关闭事实异议需要当前假设或异议上已登记的支持性证据。")
     if status == "waived" and (actor not in {"human", "demo"} or issue.blocking_level == "P0"):
         raise ValueError("接受剩余风险需要人工裁决。")
+    issue.resolved_round = board.deliberation.negotiation_round if status in SUCCESSFULLY_CLOSED else None
     issue.transitions.append(ObjectionTransition(
         from_status=issue.status, to_status=status, rationale=rationale, actor=actor,
         evidence_ids=list(evidence_ids), option_version=option.version, created_at=time.time(),

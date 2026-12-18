@@ -68,6 +68,7 @@ class RunConfig(Record):
     # 默认关闭以保留既有“条件性规格保留待验证项”的语义；完整流程入口显式开启。
     condition_attestation: bool = Field(default=False, exclude_if=lambda value: not value)
     funnel_target: int = Field(default=8, ge=1, le=8)
+    max_issue_revisions: int = Field(default=2, ge=1, le=6)
     max_option_revisions: int = Field(default=2, ge=0, le=6)
     max_scope_repairs: int = Field(default=1, ge=0, le=3)
     max_reopens: int = Field(default=2, ge=0, le=5)
@@ -359,6 +360,15 @@ class ObjectionTransition(Record):
 
 
 class Objection(ObjectionSeed):
+    category: str = ""
+    affected_sections: list[str] = Field(default_factory=list)
+    assigned_to: Role | None = None
+    reviewer: Role | None = None
+    revision_count: int = 0
+    created_round: int = 0
+    resolved_round: int | None = None
+    reports: list[dict] = Field(default_factory=list)
+
     id: str
     author: Role | Literal["program"]
     status: ObjectionStatus = "open"
@@ -675,6 +685,7 @@ class FunnelState(Record):
 
 
 class Deliberation(Record):
+    issue_limit: int = 2
     review_policy_version: int = 0
     post_build_validation_ids: list[str] = Field(default_factory=list)
     practical_review: bool = Field(default=False, exclude_if=lambda value: not value)

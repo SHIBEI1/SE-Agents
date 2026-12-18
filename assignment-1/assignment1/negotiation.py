@@ -61,6 +61,8 @@ def author(board: Blackboard, option: Option) -> Role:
 def reviewer(board: Blackboard, option: Option, issue: Objection) -> Role | None:
     available = {"devil", "tech", "user"} if issue.severity == "major" else {"devil", "tech", "user", "pm"}
     available -= contributors(board, option)
+    if issue.assigned_to:
+        available.discard(issue.assigned_to)
     if issue.author in available:
         return issue.author
     return next((role for role in ("devil", "tech", "user", "pm") if role in available), None)
@@ -100,6 +102,8 @@ def pending(
     for issue in board.objections:
         if issue.option_id not in active:
             continue
+        if decision_policy.enabled(board) and issue.revision_count >= board.deliberation.issue_limit:
+            continue
         if issue.status not in {"open", "retained"}:
             continue
         if decision_policy.enabled(board) and issue.kind != "factual" and issue.blocking_level in {"P0", "P1"}:
@@ -131,6 +135,8 @@ def route_new_objections(board: Blackboard) -> None:
             continue
         option = options[issue.option_id]
         if decision_policy.enabled(board):
+            issue.category, issue.assigned_to, issue.affected_sections = decision_policy.classify(issue)
+            issue.reviewer = reviewer(board, option, issue)
             decision_policy.triage(board, option, issue)
             if issue.blocking_level in {"P2", "P3"} and issue.kind != "factual":
                 move_objection(board, issue, option, "deferred", "program", "登记于后续优化事项。")
@@ -183,12 +189,20 @@ def context(board: Blackboard, option: Option, issues: list[Objection], *, indep
     else:
         history = [event.model_dump() for event in events[-12:]]
         candidate = option.model_dump()
+    local = decision_policy.enabled(board) and all(i.affected_sections for i in issues)
+    sections = sorted({field for issue in issues for field in issue.affected_sections})
+    if local:
+        candidate = {k: v for k, v in candidate.items()
+                     if k in {"id", "title", "version", "features", "limitations", "assumptions", *sections}}
+    from assignment1 import funnel
+
     return {
+        **({"editable_fields": sections, "confirmed": funnel.context(board)} if local else {}),
         "goal": board.frame.goal,
         "constraints": board.frame.constraints,
         "scope": decision_policy.review_scope(board),
         "option": candidate,
-        "issues": [{**item.model_dump(exclude={"transitions"}),
+        "issues": [{**item.model_dump(exclude={"transitions", "reports"}),
                     "decision_id": rulings[item.id].id if item.id in rulings else None} for item in issues],
         **({"required_issue_ids": [item.id for item in issues]} if independent_review else {}),
         **({"allowed_evidence_ids": {
@@ -232,7 +246,7 @@ def record_responses(
 ) -> None:
     validate_response(option, issues, result)
     options = {item.id: item for item in issues}
-    role = author(board, option)
+    role = issues[0].assigned_to or author(board, option)
     for item in result.responses:
         issue = options[item.issue_id]
         record_event(
@@ -247,7 +261,7 @@ def record_responses(
         board.deliberation.pending_revisions[option.id] = result.revision
     requests = [item.issue_id for item in result.responses if item.action == "revise"]
     if requests:
-        board.deliberation.pending_revision_requests[option.id] = requests
+        board.deliberation.pending_revision_requests.setdefault(option.id, []).extend(requests)
 
 
 def revise_options(board: Blackboard) -> None:
@@ -264,6 +278,30 @@ def revise_options(board: Blackboard) -> None:
             and set(addressed_ids).intersection(event.target_ids)
         ]
         changes = "；".join(dict.fromkeys(event.content for event in responses))[:2400]
+        if decision_policy.enabled(board) and addressed_ids:
+            issues = [i for i in board.objections if i.id in addressed_ids]
+            if issues and all(i.affected_sections for i in issues):
+                allowed = {k for i in issues for k in i.affected_sections}
+                if ledger.funnel_state and ledger.funnel_state.scope_frozen:
+                    allowed.discard("features")
+                original = old.model_dump(include=set(OptionSeed.model_fields))
+                original["assumptions"] = [a.model_dump(include={"statement", "critical", "verification_plan"})
+                                           for a in old.assumptions]
+                patch = seed.model_dump(include=allowed, exclude_unset=True)
+                seed = OptionSeed.model_validate(original | patch)
+                if seed.model_dump() == original:
+                    continue
+                if any(prev.id == old.id and core(prev) == core(seed) != core(old)
+                       for prev in ledger.option_history):
+                    continue
+                try:
+                    from assignment1 import exploration, funnel
+
+                    exploration.validate_option(board, seed)
+                    if ledger.funnel_state:
+                        funnel.validate_text(board, [("修订", text) for text in decision_policy.design_text(seed)])
+                except ValueError:
+                    continue  # Keep the objection pending independent review.
         apply_revision(board, old, seed, changes or "依据已登记的修订请求更新设计。",
                        [*addressed_ids, *(item.id for item in responses)])
     ledger.pending_revisions.clear()
@@ -326,6 +364,20 @@ def apply_revision(
         board.objections.remove(issue)
     for issue in board.objections:
         if issue.option_id != new.id:
+            continue
+        if issue.id in sources:
+            issue.revision_count += 1
+        if decision_policy.enabled(board) and issue.affected_sections and issue.status in {
+            "resolved", "rejected", "deferred", "waived", "adjudicated"
+        }:
+            changed = [k for k in issue.affected_sections if getattr(old, k) != getattr(new, k)]
+            if not changed:
+                issue.option_version = version
+                continue
+            issue.decision_id = None
+            move_objection(board, issue, new, "awaiting_review", "program",
+                           f"v{old.version} → v{version} 变更 {','.join(changed)}，请原席复核。",
+                           reconsidering=True)
             continue
         if ledger.funnel_state and issue.status in {"resolved", "deferred", "adjudicated"} and not (
             set(issue.target_ids) & set(sources) or issue.id in sources or issue.hard_block_quote
