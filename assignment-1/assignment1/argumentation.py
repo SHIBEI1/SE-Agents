@@ -86,6 +86,10 @@ def move_objection(
     evidence = {item.id: item for item in board.evidence}
     if not set(evidence_ids) <= evidence.keys():
         raise ValueError("异议流转引用了不存在的证据。")
+    if issue.status in SUCCESSFULLY_CLOSED and issue.option_version == option.version:
+        new_evidence = set(evidence_ids) - {ref for t in issue.transitions for ref in t.evidence_ids}
+        if not new_evidence and not reconsidering:
+            raise ValueError("同版已关闭议题需要新证据才能复核。")
     if status in {"resolved", "rejected"}:
         if actor != reviewer or actor in {None, "program", "human", "demo"} or (
             actor in contributors(board, option)

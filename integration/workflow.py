@@ -2790,11 +2790,16 @@ class Workshop:
                 prior.decision_id = None
                 if role != prior.author and role not in prior.contributors:
                     prior.contributors.append(role)
-                move_objection(board, prior, option, "awaiting_review", "program", "签署发现新的依据。")
+                move_objection(board, prior, option, "awaiting_review", "program",
+                               f"签署发现新的依据：{quote}"[:2400], reconsidering=True)
                 candidate = prior
             else:
                 board.objections.append(candidate)
             reported[role] = candidate
+            candidate.category, candidate.assigned_to, candidate.affected_sections = decision_policy.classify(candidate)
+            candidate.reviewer = negotiation.reviewer(board, option, candidate)
+            if not candidate.transitions:
+                candidate.created_round = ledger.negotiation_round
             decision_policy.triage(board, option, candidate)
             record_event(
                 board, option, author=role, kind="CHALLENGE", relation="attacks",

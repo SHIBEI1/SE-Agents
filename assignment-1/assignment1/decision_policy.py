@@ -136,9 +136,13 @@ def adjudicate(
 ) -> Decision | None:
     from assignment1.trade_study import role_scores
 
+    if (selection.kind != "select" or selection not in board.decisions
+            or selection.value.get("option_id") != option.id
+            or (board.deliberation.frozen_option, board.deliberation.frozen_version) != (option.id, option.version)):
+        return None
     issues = [item for item in board.objections if item.option_id == option.id
               and item.option_version == option.version and item.blocking_level == "P1"
-              and item.decision_owner == "decision_owner" and item.kind != "factual"
+              and item.decision_owner == "decision_owner" and item.kind != "factual" and not item.hard_block_quote
               and item.status not in SUCCESSFULLY_CLOSED]
     roles = tuple(role for role in ROLES if role in roles)
     if not issues and not roles:
@@ -172,12 +176,23 @@ def adjudicate(
     dispositions = {}
     for item in issues:
         refs = sorted(evidence_for(board, option, item))
-        basis = "、".join(refs) or f"{selection.id}（{selection.reason}）"
+        basis = [f"{selection.id} {option_ref(option)}", *refs]
+        response = next((e for e in board.deliberation.events if e.id == responses.get(item.id)), None)
+        if response:
+            basis.append(f"{response.id} {response.rationale[:400]}")
+        boundary = {
+            "resource": option.estimated_cost or option.limitations,
+            "requirement": "、".join(option.features),
+            "value": option.value,
+            "tradeoff": option.limitations,
+        }.get(item.kind, option.approach)
         dispositions[item.id] = (
-            f"依据{basis}，本版保留{option.title}的机制（{option.approach}）。"
-            f"风险：{item.reason}。建议「{item.action}」暂缓至验证阶段，"
-            f"复核依据：{responses.get(item.id) or reasons.get(item.author) or selection.reason}"
-        )[:2400]
+            f"依据{'、'.join(basis)[:650]}，保留已选{item.category or item.kind}边界「{boundary[:350]}」。"
+            f"取舍依据：{reasons.get(item.author, selection.reason)[:400]}。"
+            f"保留风险「{item.reason[:400]}」，验证时复查「{item.action[:400]}」。"
+        )
+    if dispositions:
+        rationale = " ".join(f"{key} {text}" for key, text in dispositions.items())[:2400]
     decision = Decision(
         id=f"DEC-{len(board.decisions) + 1:03}", kind="adjudicate",
         reason=rationale, actor="orchestrator", answered_at=time.time(),
