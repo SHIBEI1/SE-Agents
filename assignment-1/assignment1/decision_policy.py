@@ -116,16 +116,14 @@ def duplicate_issue(
         same_action = normalized(prior.action) == normalized(issue.action)
         if normalized(prior.reason) == normalized(issue.reason):
             return prior
-        if same_action and normalized(prior.reason).replace("建议优先", "建议") == normalized(
-            issue.reason
-        ).replace("建议优先", "建议"):
+        if same_action and normalized(prior.reason).removeprefix("建议").removeprefix("优先") == (
+            normalized(issue.reason).removeprefix("建议").removeprefix("优先")
+        ):
             return prior
         left, right = grams(prior.reason), grams(issue.reason)
         shared = prior.assumption_id or set(prior.basis_ids).intersection(issue.basis_ids)
         if shared and same_action and min(len(left), len(right)) >= 4 and (
-            len(left & right) / len(left | right) >= 0.72
-            or (normalized(prior.action) == normalized(issue.action)
-                and len(left & right) / min(len(left), len(right)) >= 0.5)
+            len(left & right) / len(left | right) >= 0.72 or left <= right or right <= left
         ):
             return prior
     return None

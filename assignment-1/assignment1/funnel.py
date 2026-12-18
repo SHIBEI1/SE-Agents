@@ -13,7 +13,7 @@ from integration.schemas import Blackboard, FunnelSnapshot, FunnelState, ScopeDr
 BUCKETS = ("required_features", "excluded_features", "deferred_features")
 TECHNICAL = re.compile(
     r"数据库|前端框架|后端框架|缓存策略|接口协议|代码组织|部署|编程语言|技术栈|"
-    r"架构模式|API协议|认证实现|实现身份认证|框架选型|SQL|Redis|React|Vue|Docker|Kubernetes|REST|GraphQL|微服务",
+    r"架构(?:模式|选型)|API\s*协议|认证实现|实现身份认证|框架|SQL|Redis|React|Vue|Docker|Kubernetes|REST|GraphQL|微服务",
     re.I,
 )
 
@@ -273,10 +273,23 @@ def guard(board):
 def product_question(item):
     # Classify the outcome separately from the means of delivering it.
     choices = " ".join(x.label for x in item.options)
+    subject = item.feature + " " + item.title
+    implementation = re.search(
+        r"(?:如何|怎么|怎样).{0,6}(?:实现|设计|部署|认证)|(?:选用|使用|采用|选择).{0,6}"
+        r"(?:哪种|哪个|什么).{0,5}(?:架构|缓存|协议|框架|语言|认证方式)|表结构|数据表设计",
+        subject, re.I,
+    )
+    if implementation:
+        return None
     observable = re.search(
         r"离线|断网|多人.*编辑|协同编辑|校园网|校内网|学校内网|校外访问|校内访问|内网使用",
-        item.feature + item.title,
+        subject,
     )
+    # A delivery detail in the explanation should not veto a user-visible capability.
+    if not observable and not TECHNICAL.search(subject):
+        observable = re.search(r"用户|学生|教师|管理员|访客", item.user_impact) and re.search(
+            r"能否|可以|不能|无需|无法|可用|允许|访问|查看|编辑|收到|需要", item.user_impact
+        )
     if TECHNICAL.search(choices) and not observable:
         return None
     if not TECHNICAL.search(" ".join([item.feature, item.title, item.description, choices])):
@@ -284,12 +297,20 @@ def product_question(item):
     if not observable or TECHNICAL.search(item.feature.replace("部署", "")):
         return None
     # Keep stable feature and choice IDs while removing implementation details.
-    label = item.feature.replace("部署到", "在").replace("部署", "使用")
+    label = item.feature
+    if "部署" in label:
+        label = "在学校内网使用" if "内网" in label else label.replace("部署", "使用")
     labels = {"required": "首版支持", "excluded": "不纳入", "deferred": "以后再做"}
     return item.model_copy(update={
         "title": f"首版是否需要{label}？",
         "description": f"决定用户在首版中能否使用这项能力：{label}",
         "options": [x.model_copy(update={"label": labels[x.disposition]}) for x in item.options],
+        **{k: replacement for k, replacement in (
+            ("user_impact", f"影响首版是否支持{label}"),
+            ("cost_impact", "需评估额外开发和验证工作"),
+            ("risk_impact", "需要验证实际使用条件"),
+            ("recommendation_reason", f"按首版使用需求评估{label}"),
+        ) if TECHNICAL.search(getattr(item, k))},
     })
 
 

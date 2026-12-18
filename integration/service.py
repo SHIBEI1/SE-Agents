@@ -250,7 +250,7 @@ class Service:
         elif outcome == "COMPLETED":
             if any(o.blocking_level == "P0" and o.status not in {"resolved", "rejected"} for o in issues):
                 outcome = "BLOCKED"
-            elif any(o.status == "deferred" for o in issues) or (
+            elif any(o.status in {"deferred", "adjudicated"} for o in issues) or (
                 ledger and ledger.funnel_state and ledger.funnel_state.deferred_features
             ):
                 outcome = "COMPLETED_WITH_DEFERRED_ITEMS"
