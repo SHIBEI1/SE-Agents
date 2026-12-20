@@ -741,12 +741,24 @@ def generate_files(
         if pages and tests:
             runtime_plan = RuntimeAcceptance(runtime="node", surface="static", entry=pages[0], tests=tests)
 
+    contract = json.dumps(
+        {
+            "contracts": plan.contracts,
+            "acceptance": runtime_plan.model_dump() if runtime_plan else None,
+            "startup_command": (runtime_plan.startup_command()
+                                if runtime_plan and runtime_plan.surface != "static" else None),
+            "user_decisions": choices,
+        },
+        ensure_ascii=False,
+        indent=2,
+    )
+
     def verify(label: str) -> ProjectAcceptance:
-        key = prefix + f"verify:{digest([label, file_map, runtime_plan.model_dump() if runtime_plan else None])}"
+        key = prefix + f"cold-verify:{digest([label, file_map, contract, verify_locally, runtime_plan.model_dump() if runtime_plan else None])}"
         if saved := model.store.cached(model.run_id, key):
             return ProjectAcceptance.model_validate_json(saved)
         stage("project_verify")
-        outcome = verify_project(model, file_map, runtime_plan, verify_locally)
+        outcome = verify_project(model, {**file_map, CONTRACTS: contract}, runtime_plan, verify_locally)
         model.store.activity(
             model.run_id, outcome.summary, outcome.elapsed, kind="acceptance",
             state=outcome.status, subject=label,
@@ -807,17 +819,6 @@ def generate_files(
             notes.append(f"运行验收后的修复或复查未完成。{exc}")
             model.store.activity(model.run_id, notes[-1], kind="review", state="failed")
             break
-    contract = json.dumps(
-        {
-            "contracts": plan.contracts,
-            "acceptance": runtime_plan.model_dump() if runtime_plan else None,
-            "startup_command": (runtime_plan.startup_command()
-                                if runtime_plan and runtime_plan.surface != "static" else None),
-            "user_decisions": choices,
-        },
-        ensure_ascii=False,
-        indent=2,
-    )
     return file_map, notes, contract, acceptance
 
 
@@ -851,6 +852,10 @@ def project_checks(notes: list[str], acceptance: ProjectAcceptance | None = None
     )
     if acceptance:
         report += f"\n## 运行验收\n\n{acceptance.summary} 用时 {acceptance.elapsed:.1f} 秒。\n"
+        report += "\n### 冷启动与浏览器验收\n\n```json\n" + json.dumps(
+            {"cold_start": acceptance.cold_start, "browser_smoke": acceptance.browser_smoke},
+            ensure_ascii=False, indent=2,
+        ) + "\n```\n"
         if acceptance.output:
             report += (
                 "\n" + "\n".join(f"    {line}" for line in acceptance.output.splitlines()) + "\n"

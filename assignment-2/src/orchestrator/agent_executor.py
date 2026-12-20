@@ -1,11 +1,11 @@
 """Generate task files using a configured model and preserve execution evidence."""
-import ast
 import hashlib
 import json
 from pathlib import Path, PurePosixPath
 
 from .agent import ModelRequestError, request_json
 from .plan import PlanError
+from .source_checks import apply_patches, validate_syntax
 
 
 def execute_agent(engine, task, root):
@@ -30,7 +30,13 @@ def execute_agent(engine, task, root):
                 if not source.is_relative_to(evidence_path.parent.resolve()):
                     raise PlanError("依赖产物路径越界")
                 context[relative] = source.read_text(encoding="utf-8-sig")
+        prior = target.parent / f"attempt-{record.attempts - 1}"
+        previous_files = {}
+        if record.attempts > 1 and (prior / "evidence.json").is_file():
+            engine._verify_evidence(task, str(prior / "evidence.json"))
+            previous_files = {p: (prior / p).read_text(encoding="utf8") for p in task["outputs"]}
         payload = {
+            "previous_files": previous_files,
             "specification": engine.specification,
             "task": task,
             "dependencies": context,
@@ -41,7 +47,9 @@ def execute_agent(engine, task, root):
             "UTF-8 source text. Generate exactly the declared outputs. Use the dependency files as "
             "the interface contract. For Python use the standard library; HTML/CSS/JS follow the specification. "
             "If a previous failure or rejection reason is provided, fix that cause instead of repeating it. "
-            'Schema: {"files": {"relative/path": "full text"}}. Do not return an array or markdown fences.\n'
+            'Schema: {"files": {"relative/path": "full text"}}. Do not return an array or markdown fences. '
+            'When previous_files exists you may instead return {"patches":[{"path":"...",'
+            '"find":"unique text","replace":"..."}]}.\n'
             + json.dumps(payload, ensure_ascii=False),
             capture=True,
         )
@@ -49,6 +57,10 @@ def execute_agent(engine, task, root):
             json.dumps(response, ensure_ascii=False, indent=2), encoding="utf-8"
         )
         files = response.get("files") if isinstance(response, dict) else None
+        if isinstance(response, dict) and "patches" in response:
+            if "files" in response:
+                raise PlanError("不能同时提交 files 和 patches")
+            files = apply_patches(previous_files, response["patches"])
         if not isinstance(files, dict):
             raise PlanError("模型 files 字段必须是路径到文件内容的对象")
         if set(files) != set(task["outputs"]):
@@ -61,8 +73,7 @@ def execute_agent(engine, task, root):
                 raise PlanError("模型产物路径非法")
             if not isinstance(content, str):
                 raise PlanError("模型产物必须是文本")
-            if relative.endswith(".py"):
-                ast.parse(content, filename=relative)
+            validate_syntax(relative, content)
 
         hashes = {}
         for relative, content in files.items():

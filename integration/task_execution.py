@@ -7,6 +7,8 @@ import time
 from assignment1.traceability import verify_delivery
 from assignment3.project import check_path
 from orchestrator.engine import Orchestrator
+from orchestrator.source_checks import apply_patches, validate_syntax
+from pydantic import Field, RootModel
 
 from integration.models import ModelError, ModelRunner
 from integration.planning import (
@@ -16,7 +18,35 @@ from integration.planning import (
     fingerprint,
     transition,
 )
+from integration.schemas import Record
 from integration.storage import BudgetLimit, Cancelled
+
+
+class Edit(Record):
+    path: str
+    find: str
+    replace: str
+
+
+class PatchSet(Record):
+    patches: list[Edit] = Field(min_length=1)
+
+
+class FullFiles(Record):
+    files: dict[str, str]
+
+
+class TaskReply(RootModel[TaskOutput | FullFiles | PatchSet]):
+    def resolve(self, previous):
+        if isinstance(self.root, TaskOutput):
+            return self.root
+        if isinstance(self.root, PatchSet):
+            base = {f.path: f.content for f in previous.files} if previous else {}
+            files = apply_patches(base, self.root.model_dump()["patches"])
+        else:
+            files = self.root.files
+        return TaskOutput(summary="已生成交付文件", evidence=["待实际验收"],
+                          files=[{"path": k, "content": v} for k, v in files.items()])
 
 
 def publish_event(service, run_id, base, board, task_id, before, action, actor, reason):
@@ -132,7 +162,10 @@ def execute_task(service, run_id, revision, task_id):
                 if p.output is not None and p.status == "done"
             }
 
-            def check(output):
+            base_output = progress.output if progress.attempts > 1 else None
+
+            def check(reply):
+                output = reply.resolve(base_output)
                 allowed = set(task.deliverables)
                 paths = [item.path for item in output.files]
                 if len(set(paths)) != len(paths):
@@ -144,6 +177,9 @@ def execute_task(service, run_id, revision, task_id):
                 if task.kind in {"code", "test", "doc"} and set(paths) != allowed:
                     raise ValueError("尚未提供任务卡指定的全部文件。")
 
+                for item in output.files:
+                    validate_syntax(item.path, item.content)
+
             service.store.set_stage(run_id, "task_execute")
             output = runner.run(
                 "task_execute", "tech",
@@ -151,8 +187,8 @@ def execute_task(service, run_id, revision, task_id):
                  "已验收前置产物": previous, "上轮产物": (
                      progress.output.model_dump() if progress.output else None),
                  "修复意见": progress.review_findings, "尝试次数": progress.attempts},
-                TaskOutput, check,
-            )
+                TaskReply, check,
+            ).resolve(base_output)
             progress.output = output
             save_output(artifact_dir(service, run_id, task_id, progress), task, progress)
             service.store.set_stage(run_id, "task_review")

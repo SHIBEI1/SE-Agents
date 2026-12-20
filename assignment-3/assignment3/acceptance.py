@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -168,6 +169,16 @@ import pathlib
 import sys
 import unittest
 
+# Windows cannot unlink SQLite files while an unreachable connection cycle
+# still holds a handle. Collect before unittest runs temporary-dir cleanups.
+if sys.platform == "win32":
+    import gc
+    original_cleanups = unittest.TestCase.doCleanups
+    def collect_then_cleanup(case):
+        gc.collect()
+        return original_cleanups(case)
+    unittest.TestCase.doCleanups = collect_then_cleanup
+
 root = pathlib.Path.cwd()
 sys.path.insert(0, str(root))
 suite = unittest.TestSuite()
@@ -182,6 +193,64 @@ if result.testsRun <= len(result.skipped):
     sys.exit("没有实际运行的测试用例")
 sys.exit(0 if result.wasSuccessful() else 1)
 """
+
+
+def browser_smoke(plan, root, port, routes):
+    if plan.surface == "api":
+        return {"status": "skipped", "reason": "纯 API 项目"}
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError:
+        return {"status": "skipped", "reason": "未安装 Playwright"}
+    errors = []
+    try:
+        with sync_playwright() as driver:
+            if not Path(driver.chromium.executable_path).is_file():
+                return {"status": "skipped", "reason": "未安装 Playwright Chromium"}
+            browser = driver.chromium.launch(headless=True)
+            try:
+                page = browser.new_page(service_workers="block")
+                page.set_default_timeout(5000)
+                page.on("pageerror", lambda error: errors.append(str(error)))
+                origin = f"http://127.0.0.1:{port}"
+                page.route("**/*", lambda r: r.continue_() if r.request.url.startswith(origin + "/")
+                           else r.abort())
+                urls = ([origin + route for route in dict.fromkeys(["/", *routes])]
+                        if plan.surface == "web" else [(root / plan.entry).as_uri()])
+                for url in urls:
+                    response = page.goto(url)
+                    if response and not response.ok:
+                        raise ValueError(f"页面访问失败 HTTP {response.status}")
+                    page.locator("main:visible,h1:visible,form:visible,button:visible,"
+                                 "input:visible,[role=main]:visible,canvas:visible").first.wait_for()
+                    if errors:
+                        raise ValueError(errors[0])
+            finally:
+                browser.close()
+    except Exception as exc:
+        return {"status": "failed", "reason": str(exc)[:500]}
+    return {"status": "passed", "pages": urls}
+
+
+def snapshot(root, files, plan):
+    command = None if plan.surface == "static" else plan.startup_command()
+    if "docs/project-contract.json" in files:
+        contract = json.loads(files["docs/project-contract.json"])
+        if (not isinstance(contract, dict) or contract.get("startup_command") != command
+                or RuntimeAcceptance.model_validate(contract.get("acceptance")) != plan):
+            raise ValueError("启动命令或验收计划与交付契约不一致")
+    hashes = {}
+    for name, content in files.items():
+        path = (root / name).resolve()
+        if not path.is_relative_to(root) or ":" in name or "\\" in name:
+            raise ValueError("交付路径越界")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("xb") as stream:
+            stream.write(content.encode())
+        hashes[name] = hashlib.sha256(path.read_bytes()).hexdigest()
+    return {"directory": str(root), "startup_command": command, "tests": plan.tests,
+            "sha256": hashes, "snapshot_sha256": hashlib.sha256(
+                json.dumps(hashes, sort_keys=True).encode()).hexdigest()}
 
 
 def verify_project(
@@ -206,6 +275,7 @@ def verify_project(
 
     started = time.monotonic()
     logs = []
+    evidence = {}
     status: Literal["passed", "failed"] = "failed"
     summary = "项目运行验收未通过。"
     model.store.set_stage(model.run_id, "project_verify")
@@ -227,10 +297,9 @@ def verify_project(
                 )
         with tempfile.TemporaryDirectory(prefix="se-agents-check-") as directory:
             root = Path(directory).resolve()
-            for name, content in files.items():
-                path = root / name
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_bytes(content.encode("utf-8"))
+            if root.is_relative_to(Path.cwd().resolve()):
+                raise ValueError("冷启动目录必须位于工作区之外")
+            evidence["cold_start"] = snapshot(root, files, plan)
             with socket.socket() as listener:
                 listener.bind(("127.0.0.1", 0))
                 port = listener.getsockname()[1]
@@ -323,8 +392,12 @@ def verify_project(
                 kind="check", state="passed", subject="自动化测试",
             )
             if plan.surface == "static":
+                smoke = browser_smoke(plan, root, port, [])
+                evidence["browser_smoke"] = smoke
+                if smoke["status"] == "failed":
+                    raise ValueError(smoke["reason"])
                 return ProjectAcceptance(
-                    status="passed",
+                    **evidence, status="passed",
                     summary="静态网页的 Node.js 自动化测试通过；浏览器交互与实际打印仍需人工验证。",
                     output="\n\n".join(logs)[-12000:], elapsed=time.monotonic() - started,
                 )
@@ -339,7 +412,11 @@ def verify_project(
                 launch(entry_command, output, prefix=entry_prefix) as proc,
             ):
                 try:
-                    check_http(model, plan, port, proc, logs, output)
+                    routes = check_http(model, plan, port, proc, logs, output)
+                    smoke = browser_smoke(plan, root, port, routes)
+                    evidence["browser_smoke"] = smoke
+                    if smoke["status"] == "failed":
+                        raise ValueError(smoke["reason"])
                 finally:
                     if proc.poll() is None:
                         proc.kill()
@@ -356,7 +433,7 @@ def verify_project(
             model.run_id, str(exc), time.monotonic() - started, kind="check", state="failed",
         )
     return ProjectAcceptance(
-        status=status,
+        **evidence, status=status,
         summary=summary,
         output="\n\n".join(logs)[-12000:],
         elapsed=time.monotonic() - started,
@@ -383,6 +460,7 @@ def check_http(model, plan, port, proc, logs, output):
 
     opener = build_opener(ProxyHandler({}), NoRedirect())
     saved = {}
+    routes = []
 
     def fill(value):
         if isinstance(value, str):
@@ -468,3 +546,6 @@ def check_http(model, plan, port, proc, logs, output):
             kind="check", state="passed", subject=step.label,
         )
         logs.append(f"通过：{step.label}")
+        if step.html and step.method == "GET" and step.status == 200:
+            routes.append(path)
+    return routes

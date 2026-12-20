@@ -821,6 +821,8 @@ class ProjectBuild(Record):
 
 
 class ProjectAcceptance(Record):
+    cold_start: dict = Field(default_factory=dict)
+    browser_smoke: dict = Field(default_factory=lambda: {"status": "skipped", "reason": "未执行浏览器验收"})
     status: Literal["passed", "failed", "not_run"]
     summary: str
     output: str = ""
