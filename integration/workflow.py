@@ -57,6 +57,7 @@ from integration.planning import (
     edited_plan,
     export_plan,
     fingerprint,
+    quality_metrics,
     refresh_ready,
     schedule,
     unique,
@@ -98,6 +99,7 @@ T = TypeVar("T")
 class GraphState(TypedDict, total=False):
     run_id: str
     revision: int
+    tier: str
     branches: Annotated[list[str], operator.add]
     halt: bool
     revise: bool
@@ -178,6 +180,7 @@ class Workshop:
             "project_clarify": self.project_clarify,
             "project_build": self.project_build,
             "frame": self.frame,
+            "single_direction": self.single_direction,
             "problem_explore": self.problem_explore,
             "problem_definition": self.problem_definition,
             "problem_gate": self.problem_gate,
@@ -329,19 +332,23 @@ class Workshop:
         graph.add_conditional_edges(
             "frame",
             lambda state: END if state.get("halt") else (
+                "problem_definition" if state.get("tier") in {"direct", "modular"} else
                 "problem_explore" if self.exploration_enabled(state) else branches
             ),
-            [END, "problem_explore", *branches],
+            [END, "problem_definition", "problem_explore", *branches],
         )
         graph.add_edge("problem_explore", "problem_definition")
         graph.add_edge("problem_definition", "problem_gate")
         graph.add_conditional_edges(
             "problem_gate",
             lambda state: END if state.get("halt") else (
-                "problem_explore" if state.get("revise") else branches
+                "problem_explore" if state.get("revise") else (
+                    "single_direction" if state.get("tier") == "direct" else branches
+                )
             ),
-            [END, "problem_explore", *branches],
+            [END, "problem_explore", "single_direction", *branches],
         )
+        graph.add_edge("single_direction", "feasibility_gate")
         graph.add_edge(branches, "cluster")
         graph.add_conditional_edges(
             "cluster",
@@ -365,6 +372,7 @@ class Workshop:
         graph.add_conditional_edges(
             "feasibility_gate",
             lambda state: END if state.get("halt") else "score" if state.get("negotiated") else (
+                "shortlist" if state.get("tier") in {"direct", "modular"} else
                 "divergence_gate" if self.exploration_enabled(state) else "shortlist"
             ),
             [END, "shortlist", "score", "divergence_gate"],
@@ -411,8 +419,12 @@ class Workshop:
         graph.add_conditional_edges(
             "score_feedback", self.after_scoring, [END, "score_feedback", "select", "decision_gate"],
         )
+        graph.add_conditional_edges(
+            "shortlist", lambda state: END if state.get("halt") else (
+                "score" if state.get("tier") in {"direct", "modular"} else "critique"
+            ), [END, "score", "critique"],
+        )
         for start, destination in (
-            ("shortlist", "critique"),
             ("resolve", "score"),
             ("scope_refine", "decision_gate"),
             ("decision_gate", "draft"),
@@ -484,7 +496,7 @@ class Workshop:
             return END
         if state.get("checking_facts"):
             return "decision_gate"
-        if self.exploration_enabled(state):
+        if self.exploration_enabled(state) and state.get("tier") not in {"direct", "modular"}:
             board = self.store.board(state["run_id"], state["revision"])
             if not state.get("negotiation_budget_stop") and trade_study.targets(
                 board, self.model.config.max_score_rounds,
@@ -849,7 +861,10 @@ class Workshop:
                         or any(d.kind == "funnel_assumption" for d in board.decisions))
         else:
             require_review = risk
-        if funnel.state(board) and not require_review and not state.get("plan_action"):
+        explicit = kind == "requirements_confirm" and (
+            state.get("tier") in {"direct", "modular"} or self.model.config.deliberation_tier == "deliberate"
+        )
+        if funnel.state(board) and not require_review and not state.get("plan_action") and not explicit:
             answer = self.automatic({"approve": True, "snapshot": expected}, "冻结范围校验通过")
         else:
             answer = self.ask(state, kind, expected[:12], {
@@ -1106,7 +1121,13 @@ class Workshop:
                 return self.scope_stop(state, board, "plan_review", exc)
         ids = {t.id for t in engineering.plan.tasks}
 
+        facts = quality_metrics(engineering.plan, engineering.design) if (
+            self.model.config.plan_quality and self.flow_mode(state) in {"full", "planning"}
+        ) else None
+
         def check(review):
+            if facts:
+                review.check_quality(facts, legacy_mock=self.model.config.mode == "mock")
             if any(f.task_id is not None and f.task_id not in ids for f in review.findings):
                 raise ValueError("评审必须引用实际任务编号。")
 
@@ -1114,6 +1135,9 @@ class Workshop:
         unchanged = action == "unchanged" and engineering.plan_review is not None
         if not unchanged:
             payload = {"设计规格": engineering.design.model_dump(), "任务计划": engineering.plan.model_dump()}
+            if facts:
+                payload["质量指标"] = facts
+                payload["评分要求"] = "返回总分 score 和 dimensions 各项分数与问题，键为 coverage, granularity, description, acceptance, duplication"
             if engineering.plan_repair_snapshot == self.plan_repair_snapshot(engineering):
                 repair_note = next((item.reason for item in reversed(board.decisions)
                                     if item.kind == "plan_repair"
@@ -1144,7 +1168,7 @@ class Workshop:
         upstream = any(f.upstream_conflict for f in findings)
         revise = bool(findings and automatic and not (
             manual or unchanged or upstream
-        ) and engineering.plan_revisions < 2)
+        ) and engineering.plan_revisions < (1 if facts else 2))
         if revise:
             engineering.plan_revisions += 1
         next_action = ""
@@ -1470,7 +1494,23 @@ class Workshop:
                     return self.user_stop(state, "frame", board, answer)
                 board.frame = Frame.model_validate(answer["value"])
                 self.log_decision(board, "frame", answer)
-        return self.commit(state, "frame", board)
+        tier = board.deliberation.selected_tier if board.deliberation else None
+        return self.commit(state, "frame", board, tier=tier or "deliberate")
+
+    def single_direction(self, state):
+        board = self.load(state, "diverge")
+        payload = self.divergence_input(board, "pm")
+        payload["candidate_limit"] = 1
+        payload.update(board.design_reference_context())
+
+        def validate(reply):
+            if len(reply.options) != 1:
+                raise ValueError("轻量流程只需一个可执行方案")
+            phases.validate_divergence(board, reply)
+
+        reply = self.model.run("diverge", "pm", payload, Divergence, validate)
+        rules.cluster({"pm": phases.grounded_divergence(board, reply)}, board)
+        return self.commit(state, "cluster", board)
 
     def problem_explore(self, state: GraphState) -> GraphState:
         board = self.load(state, "problem_explore")
@@ -1483,6 +1523,8 @@ class Workshop:
 
     def problem_definition(self, state: GraphState) -> GraphState:
         board = self.load(state, "problem_definition")
+        if state.get("tier") in {"direct", "modular"} and not board.deliberation.problem_views:
+            board.deliberation.problem_round += 1
         phases.define_problem(board, self.model)
         return self.commit(state, "problem_definition", board)
 
@@ -2593,7 +2635,7 @@ class Workshop:
                 *f.excluded_features, *scope_contract.exclusions(board).values(),
             ]))
             payload["selected_option"] = funnel.brief(board, option)
-            answer = (self.ask(state, "funnel_tradeoff", "round-3", payload) if f.open_questions
+            answer = (self.ask(state, "funnel_tradeoff", "round-3", payload) if f.open_questions or state.get("tier") in {"direct", "modular"}
                       else self.automatic({"choice": "accept"}, "没有需要人工裁决的产品分歧"))
             if answer["value"] == {"stop": True}:
                 return self.user_stop(state, "decision_gate", board, answer)

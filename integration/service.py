@@ -11,6 +11,7 @@ from pathlib import Path
 
 from assignment1 import decision_policy, funnel
 from assignment1.chat import chat_answer, question_text, structured_reply
+from assignment1.complexity_router import route
 from assignment1.convergence import (
     DeliberationController,
     candidate_deliberation,
@@ -29,6 +30,8 @@ from integration.human import validate_answer
 from integration.models import ModelError, ModelRunner, configured_model
 from integration.planning import Engineering, fingerprint
 from integration.schemas import (
+    MAX_MODEL_CALLS,
+    ROLE_NAMES,
     Blackboard,
     BudgetPhase,
     Deliberation,
@@ -50,6 +53,7 @@ else:
 
 logger = logging.getLogger(__name__)
 PROJECT_TOKEN_LIMIT = 1_500_000
+BUILD_CALL_LIMIT = 80
 
 
 class Busy(RuntimeError):
@@ -99,10 +103,17 @@ class Service:
         design_reference: DesignReference | None = None,
     ) -> str:
         idea = idea.strip()
+        tier, rationale = route(Blackboard(idea=idea, frame=frame, frame_hints=frame_hints,
+                                            design_reference=design_reference),
+                                config.deliberation_tier)
+        light = (tier != "deliberate" and config.workflow_mode == "full"
+                 and config.deliberation_mode == "complete" and not config.evaluation_only)
+        if light:
+            config = config.model_copy(update={"human_funnel": True})
         if design_reference:
             if config.workflow_mode != "full":
                 raise ValueError("请使用完整流程导入设计规格附件。")
-            if config.uses_funnel:
+            if config.uses_funnel and not light:
                 # A supplied baseline needs no idea funnel. Preserve main's idea + reference path.
                 config = config.model_copy(update={"human_funnel": False})
                 if not idea:
@@ -141,7 +152,10 @@ class Service:
             Blackboard(
                 idea=idea, frame=frame, frame_hints=frame_hints, engineering=engineering,
                 design_reference=design_reference,
-                deliberation=Deliberation(delegated_decisions=config.decision_policy, issue_limit=config.max_issue_revisions) if config.workflow_mode == "full"
+                deliberation=Deliberation(
+                    selected_tier=tier if light else "deliberate",
+                    tier_rationale=rationale if light or tier == "deliberate" else "沿用对照实验路径",
+                    delegated_decisions=config.decision_policy, issue_limit=config.max_issue_revisions) if config.workflow_mode == "full"
                 and config.deliberation_mode != "baseline" else None,
             ),
             config, name,
@@ -173,7 +187,7 @@ class Service:
         directory = str(project_destination(directory))
         config = configured_model().model_copy(
             update={
-                "max_calls": 80,
+                "max_calls": BUILD_CALL_LIMIT,
                 "max_tokens": PROJECT_TOKEN_LIMIT,
                 "max_seconds": 3600,
                 "max_output_tokens": 8192,
@@ -231,6 +245,29 @@ class Service:
         except sqlite3.Error:
             logger.warning("任务已移除，检查点将在下次启动任务时继续清理。", exc_info=True)
 
+    def estimate_stage_cost(self, run_id: str | None, action: str, *, config=None) -> dict:
+        """Preview the active provider configuration without reserving a call."""
+        if action not in {"start", "full", "build"}:
+            raise ValueError("未知的用量核对操作")
+        build = action == "build"
+        if config is None:
+            config = self.config(run_id) if run_id else configured_model()
+            if build and run_id and config.mode != "mock":
+                config = configured_model()
+        if build:
+            roles = ["tech", "devil"]
+            stages = ["构建澄清", "文件规划与生成", "独立审查", "验收与修复"]
+            initial = BUILD_CALL_LIMIT
+        else:
+            roles = list(ROLE_NAMES)
+            stages = ["问题定义与方案论证", "评分与签署", "需求和设计规格", "技术报告与任务编排"]
+            initial = config.max_calls if run_id or "max_calls" in config.model_fields_set else FULL_BUDGET["max_calls"]
+        automatic = config.auto_expand_budget
+        if automatic is None:
+            automatic = config.mode != "mock" and (build or not config.uses_funnel)
+        return {"stages": stages, "roles": roles, "models": {r: config.model for r in roles},
+                "initial_calls": initial, "max_calls": MAX_MODEL_CALLS if automatic else initial}
+
     def run_metrics(self, run_id: str) -> dict:
         board = self.store.board(run_id)
         run = self.store.run(run_id)
@@ -254,12 +291,15 @@ class Service:
                 ledger and ledger.funnel_state and ledger.funnel_state.deferred_features
             ):
                 outcome = "COMPLETED_WITH_DEFERRED_ITEMS"
+        inputs = sum(s["input_tokens"] for s in stages.values())
+        hits = sum(s["cached_tokens"] for s in stages.values())
         return {
+            "prompt_cache_hit_rate": hits / inputs if inputs else 0.0,
             "budget": config.model_dump(include={*FULL_BUDGET, "stage_budgets", "max_seconds", "max_output_tokens"}),
             "estimated": config.mode == "mock", "stages": stages,
             "roles": self.store.stage_metrics(run_id, by_role=True),
             "totals": {key: sum(s[key] for s in stages.values())
-                       for key in ("calls", "input_tokens", "output_tokens", "tokens", "unmetered")},
+                       for key in ("calls", "input_tokens", "output_tokens", "tokens", "unmetered", "cached_tokens")},
             "cache_hits": sum(a["kind"] == "cache_hit" for a in self.store.activities(run_id)),
             "review_reuse": len(ledger.review_reuse) if ledger else 0,
             "duplicates": sum(len(o.reports) for o in board.objections),

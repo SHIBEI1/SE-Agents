@@ -11,16 +11,16 @@ from openai import APIConnectionError, APIStatusError, APITimeoutError, OpenAI
 from pydantic import BaseModel, ValidationError
 
 from integration import prompts
+from integration.budgets import TASK_PHASE
+from integration.context_budget import ContextBudgetExceeded as ContextBudgetExceeded
+from integration.context_budget import ModelError as ModelError
+from integration.context_budget import compact_board_context, prepare_input
 from integration.mock import mock_reply
 from integration.presentation import STAGES
 from integration.schemas import ROLE_NAMES, RunConfig, canonical, digest
 from integration.storage import Store
 
 T = TypeVar("T", bound=BaseModel)
-
-
-class ModelError(RuntimeError):
-    pass
 
 
 class BuildModelTimeout(ModelError):
@@ -125,6 +125,7 @@ class ModelRunner:
     def __init__(self, store: Store, run_id: str, config: RunConfig, *, resuming: bool = False):
         self.store, self.run_id, self.config = store, run_id, config
         self.resuming = resuming
+        self.restored = set()
         self.funnel_context: dict = {}
         key = os.environ.get("DEEPSEEK_API_KEY", "").strip()
         base_url = "https://api.deepseek.com"
@@ -157,6 +158,9 @@ class ModelRunner:
         if self.funnel_context and not local:
             payload = {**payload, "funnel": self.funnel_context}
         input_hash = digest(payload)
+        if phase in {"respond", "review_revision", "revise_option_design", "score", "score_feedback",
+                     "revise_feedback_option", "signoff", "critique"}:
+            payload = compact_board_context(payload)
         file_stage = phase == "project_file"
         base = prompts.COMMON.rstrip("，") + "。" if file_stage else prompts.BASE
         system = f"{base}\n{prompts.ROLES[role]}\n{prompts.TASKS[phase]}"
@@ -165,8 +169,8 @@ class ModelRunner:
             "project_review", "project_runtime_repair", "project_patch", "project_html_tail", "project_test_outline", "project_test_case",
         }:
             system += "\n" + prompts.PRACTICAL_REVIEW
-        if self.funnel_context and not local:
-            system += ("\n仅处理 funnel.active_candidates 内的方向，遵守用户偏好、排除项及已冻结范围。"
+        if self.config.uses_funnel and not local:
+            system += ("\n若提供 funnel，仅处理 active_candidates 内的方向，遵守用户偏好、排除项及已冻结范围。"
                        "禁止把延期或排除功能纳入首版，禁止新增产品方向或扩大范围。")
         contract = schema.model_json_schema()
         if self.config.workflow_mode == "full" and not phase.startswith("project_"):
@@ -177,6 +181,11 @@ class ModelRunner:
         if local:
             task_prefix = f"{phase}:{role}:{payload['scope_hash']}:{input_hash}:"
         task = task_prefix + prompt_hash[:12]
+        # Existing task_results is transactionally populated only after all validators pass.
+        # Keep legacy prefixes readable by previous checkpoints and diagnostic tools.
+        if phase in {"diverge", "score", "score_feedback", "signoff"}:
+            stage = TASK_PHASE.get(phase, phase)
+            task = f"{phase}:{role}:{input_hash}:{prompt_hash}:{stage}:{self.config.model}"
         report_stage = phase.startswith("report_")
         repairable_stage = report_stage or file_stage or phase in {
             "project_plan", "project_probe", "project_review", "project_runtime_repair", "project_patch", "project_html_tail", "project_test_outline", "project_test_case",
@@ -190,27 +199,19 @@ class ModelRunner:
             "revise_option_design", "hard_block_review", "signoff",
         }
         cached = self.store.cached(self.run_id, task)
-        if cached is not None and phase in {
-            "project_file", "project_patch", "project_html_tail", "project_test_outline", "project_test_case",
-        } and validate:
+        if cached is not None:
             try:
-                validate(schema.model_validate_json(cached))
+                result = schema.model_validate_json(cached)
+                if validate:
+                    validate(result)
             except ValueError:
                 self.store.invalidate_cached(self.run_id, task, cached)
-                cached = None
-        if cached is not None:
-            result = schema.model_validate_json(cached)
-            if validate and phase in {
-                "synthesize", "feasibility_gate", "respond", "review_revision", "requirement_trace",
-                "problem_explore", "problem_definition", "semantic_cluster", "supplement_divergence",
-                "scope_refine", "diverge", "score_feedback", "feedback_impact",
-                "revise_feedback_option", "revise_feedback_wording",
-                "revise_option_design", "hard_block_review", "signoff", "score", "critique",
-                "project_plan", "project_patch", "project_html_tail", "project_test_outline", "project_test_case",
-            }:
-                validate(result)
-            self.store.activity(self.run_id, f"复用 {phase} 结果", kind="cache_hit", subject=role)
-            return result
+            else:
+                if self.resuming and task not in self.restored:
+                    self.store.record_cached(self.run_id, task, role, input_hash, prompt_hash)
+                    self.restored.add(task)
+                self.store.activity(self.run_id, f"复用 {phase} 结果", kind="cache_hit", subject=role)
+                return result
         if file_stage or (self.resuming and not self.config.uses_funnel and (report_stage or phase == "critique")):
             for saved_task, saved in self.store.cached_phase(self.run_id, phase):
                 if saved_task.startswith(task_prefix):
@@ -238,6 +239,9 @@ class ModelRunner:
         if self.config.uses_funnel:
             # A process restart cannot buy three more attempts on identical invalid output.
             first_attempt = sum(row["status"] == "invalid_output" for row in previous)
+        if self.resuming and phase == "score" and first_attempt == attempt_limit:
+            # One explicit recovery attempt after the failed batch, never a fresh retry loop.
+            attempt_limit += 1
         if local:
             prefix = f"{phase}:{role}:{payload['scope_hash']}:"
             spent = sum(r["task"].startswith(prefix) for r in self.store.call_log(self.run_id))
@@ -268,7 +272,7 @@ class ModelRunner:
         if first_attempt >= attempt_limit and phase == "signoff" and last_diagnostic:
             raise ModelInvalidOutput(f"{task_label}已停止重复校验：{last_diagnostic}")
         for attempt in range(first_attempt, attempt_limit):
-            content = canonical(payload) + repair
+            outgoing, content = prepare_input(system, payload, repair, self.config.max_context_tokens)
             request_estimate = estimate_input_tokens(system, content, provider=self.config.mode) + output_limit
             if local and request_estimate > self.config.scope_patch_tokens:
                 raise ModelInvalidOutput("局部补丁超过单次预算")
@@ -277,7 +281,7 @@ class ModelRunner:
                 task,
                 role,
                 input_hash,
-                digest(system + repair),
+                prompt_hash,
                 request_estimate,
                 self.config,
             )
@@ -286,7 +290,7 @@ class ModelRunner:
             truncated = False
             try:
                 if self.client is None:
-                    raw = canonical(mock_reply(phase, role, payload))
+                    raw = canonical(mock_reply(phase, role, outgoing))
                     total = max(1, (len(system) + len(content) + len(raw)) // 3)
                     usage = {
                         "total_tokens": total,
@@ -398,6 +402,7 @@ class ModelRunner:
             except BaseException:
                 self.store.end_call(call_id, "unknown", usage, time.monotonic() - started)
                 raise
+            self.restored.add(task)
             self.store.complete_call(call_id, result.model_dump_json(), usage, time.monotonic() - started)
             self.store.check_cancel(self.run_id)
             return result

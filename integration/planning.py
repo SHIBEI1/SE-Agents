@@ -8,6 +8,7 @@ from decimal import Decimal
 from graphlib import CycleError, TopologicalSorter
 from typing import Annotated, Literal
 
+from orchestrator.quality_checks import metrics, validate_review
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
 Line = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=1200)]
@@ -145,7 +146,34 @@ class PlanFinding(PlanningRecord):
     upstream_conflict: bool = Field(default=False, exclude_if=lambda value: not value)
 
 
+def quality_metrics(plan, spec):
+    return metrics({
+        "requirement_ids": [r.id for r in spec.requirements if r.priority == "Must"],
+        "tasks": [{"id": t.id, "name": t.title, "type": t.kind,
+                   "requirements": t.requirement_ids, "outputs": t.deliverables,
+                   "acceptance": t.done_criteria} for t in plan.tasks],
+    })
+
+
+class Dimension(PlanningRecord):
+    score: int = Field(strict=True, ge=0, le=100)
+    issues: list[Line]
+
+
 class PlanReview(PlanningRecord):
+    score: int | None = Field(default=None, strict=True, ge=0, le=100, exclude_if=lambda v: v is None)
+    dimensions: dict[str, Dimension] = Field(default_factory=dict, exclude_if=lambda v: not v)
+
+    def check_quality(self, facts, *, legacy_mock=False):
+        if legacy_mock and self.score is None and not self.dimensions:
+            return
+        validate_review(self.model_dump())
+        if self.score < 90 or facts["missing_implementation"] or facts["missing_verification"]:
+            if not any(f.severity == "major" for f in self.findings):
+                issue = f"五维评审 {self.score} 分，需达到 90 分并覆盖所有必需需求。"
+                self.findings.insert(0, PlanFinding(severity="major", issue=issue))
+                self.findings = self.findings[:16]
+
     findings: list[PlanFinding] = Field(default_factory=list, max_length=16)
 
 
@@ -192,6 +220,7 @@ class TaskAssessment(PlanningRecord):
 
 
 class TaskProgress(PlanningRecord):
+    sha256: dict[str, str] = Field(default_factory=dict, exclude_if=lambda v: not v)
     status: TaskStatus = "pending"
     attempts: int = 0
     evidence: str = ""

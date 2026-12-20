@@ -28,6 +28,8 @@ def cluster(replies: dict[Role, Divergence], board: Blackboard) -> None:
     groups: dict[str, Option] = {}
     first_claim = len(board.claims)
     for role in ROLES:
+        if role not in replies:
+            continue
         reply = replies[role]
         board.divergence_notes[role] = reply.note
         for seed in reply.options:

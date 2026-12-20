@@ -105,6 +105,7 @@ def main() -> None:
     commands = parser.add_subparsers(dest="command", required=True)
     start = commands.add_parser("start", help="读取软件想法并使用真实模型生成技术报告")
     start.add_argument("file", type=Path)
+    start.add_argument("--tier", choices=["auto", "direct", "modular", "deliberate"], default="auto")
     start.add_argument("--workflow", choices=["full", "planning", "legacy"], default="full")
     start.add_argument("--max-parallel", type=int, choices=range(1, 5), default=2)
     start.add_argument(
@@ -152,7 +153,7 @@ def main() -> None:
         service = Service(args.data_dir)
         if args.command == "start":
             config = configured_model().model_copy(update={
-                "workflow_mode": args.workflow, "max_parallel_tasks": args.max_parallel,
+                "workflow_mode": args.workflow, "deliberation_tier": args.tier, "max_parallel_tasks": args.max_parallel,
                 "chat_mode": args.workflow == "full", **FULL_BUDGET, "max_output_tokens": 8192,
                 "autonomous_intake": args.workflow == "full" and not args.no_autonomous_intake,
                 "human_funnel": args.workflow == "full" and not args.no_human_funnel,

@@ -874,6 +874,8 @@ def test_upload_design_and_edit_gantt_in_workbench(tmp_path, engineering_replies
     monkeypatch.setattr(st, "chat_input", submit_with_file)
     idea = "我想开发笔记社区，让用户查询和分享笔记"
     app.chat_input(key="new_idea").set_value(idea).run()
+    assert "work" not in app.session_state
+    next(b for b in app.button if b.label == "确认用量并启动").click().run()
     finish_turn()
     run = service.store.list_runs()[0]["id"]
     board = service.store.board(run)
@@ -1113,3 +1115,32 @@ def test_missing_critic_checks_are_reviewed_individually_and_resume(tmp_path, mo
         assert issue.author == "devil" and issue.status == "awaiting_evidence"
         assert issue.transitions[-1].to_status == "awaiting_evidence"
         assert "抽查五组" in issue.action
+
+
+@pytest.mark.parametrize("target", ["T001.py", "evidence.json"])
+def test_accept_requires_intact_files(tmp_path, engineering_replies, target):
+    from integration.task_execution import artifact_dir
+
+    service = Service(tmp_path)
+    run = planned(service)
+    execute_task(service, run, service.store.run(run)["revision"], "T001")
+    progress = service.store.board(run).engineering.tasks["T001"]
+    assert len(progress.sha256["T001.py"]) == 64
+    file = artifact_dir(service, run, "T001", progress) / target
+    if target == "evidence.json":
+        file.unlink()
+    else:
+        file.write_bytes(b"bad")
+    with pytest.raises(ValueError, match="证据|已变更"):
+        update_task(service, run, service.store.run(run)["revision"], "T001", "accept", "checked")
+    assert service.store.board(run).engineering.tasks["T001"].status == "review"
+
+
+def test_quality_threshold():
+    from orchestrator.quality import DIMENSIONS
+
+    from integration.planning import PlanReview
+
+    review = PlanReview(score=80, dimensions={k: dict(score=80, issues=[]) for k in DIMENSIONS})
+    review.check_quality({})
+    assert review.findings[0].severity == "major"

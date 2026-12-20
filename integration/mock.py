@@ -128,6 +128,9 @@ def mock_semantic(payload: dict) -> dict:
 
 def example_acceptance(name):
     examples = {
+        "四则运算": "Given 输入 2 和 3 When 选择加法 Then 显示结果 5",
+        "除零提示": "Given 输入 2 和 0 When 选择除法 Then 显示除数不能为零",
+        "清空输入": "Given 已输入 2 When 点击清空 Then 输入框为空",
         "浏览与筛选": "Given 目录中有开放和关闭的空间 When 筛选开放 Then 列表只含开放空间",
         "查看来源和更新时间": "Given 记录来源为校方、更新时间为九点 When 查看记录 Then 显示校方和九点",
         "提交纠错反馈": "Given 已选空间 A When 提交纠错文字 B Then 反馈记录包含空间 A 和原文 B",
@@ -204,6 +207,10 @@ def scope_reply(task, payload):
                                 "steps": ["选择开放状态", "查询空间", "显示匹配记录"]}
                                for ref in browsers]
         return design
+    if task == "plan_review" and "质量指标" in payload:
+        from orchestrator.quality_checks import DIMENSIONS
+        return {"findings": [], "score": 95,
+                "dimensions": {key: {"score": 95, "issues": []} for key in sorted(DIMENSIONS)}}
     if task in {"report_review", "plan_review"}:
         return {"findings": []}
     if task == "report_scope":
@@ -215,6 +222,10 @@ def scope_reply(task, payload):
                                  for ref, name in items.items()]}
     if task == "report_architecture":
         return {"content": prose}
+    if task == "report_delivery" and "架构目录" in payload:
+        return {"architecture": dict.fromkeys(payload["架构目录"], prose),
+                "plan": {"sections": dict.fromkeys(payload["目录"], prose)},
+                "delivery": scope_reply("report_tests", payload)}
     if task == "report_delivery":
         return {"sections": dict.fromkeys(payload["目录"], prose)}
     if task == "report_tests":
@@ -364,6 +375,10 @@ def mock_reply(task: str, role: str, payload: dict) -> dict:
             "devil": "服务需求可能不值得开发，建议先用人工方式检验。",
         }[role]
         option = OPTIONS[key]
+        if role == "pm" and "四则" in payload.get("idea", ""):
+            option = dict(title="四则计算器", approach="本机计算两个数的运算结果", value="即时得到结果",
+                          features=["四则运算", "除零提示", "清空输入"], limitations="仅支持两个操作数",
+                          assumptions=[])
         if "dimensions" in payload:
             index = ("directory", "integration", "manual").index(key)
             option = {

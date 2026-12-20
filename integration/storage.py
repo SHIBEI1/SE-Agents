@@ -9,6 +9,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from integration.budgets import PHASE_LABELS, PHASE_TASKS, TASK_PHASE
+from integration.context_budget import cached_tokens
 from integration.presentation import STAGES, STATUS
 from integration.schemas import Blackboard, BudgetPhase, DeliberationPause, RunConfig, canonical
 
@@ -82,6 +83,11 @@ class Store:
             if "name" not in columns:
                 db.execute("ALTER TABLE runs ADD COLUMN name TEXT")
             call_columns = {row["name"] for row in db.execute("PRAGMA table_info(calls)")}
+            if "cached_tokens" not in call_columns:
+                db.execute("ALTER TABLE calls ADD COLUMN cached_tokens INTEGER NOT NULL DEFAULT 0")
+                for row in db.execute("SELECT id,usage FROM calls WHERE usage IS NOT NULL"):
+                    db.execute("UPDATE calls SET cached_tokens=? WHERE id=?",
+                               (cached_tokens(json.loads(row["usage"])), row["id"]))
             if "diagnostic" not in call_columns:
                 db.execute("ALTER TABLE calls ADD COLUMN diagnostic TEXT")
             activity_columns = {row["name"] for row in db.execute("PRAGMA table_info(activities)")}
@@ -516,7 +522,7 @@ class Store:
     def _usage(db: sqlite3.Connection, run_id: str, tasks: tuple[str, ...] = ()) -> sqlite3.Row:
         query = (
             "SELECT COUNT(*) n, COALESCE(SUM(COALESCE(tokens, reserved)), 0) tokens"
-            " FROM calls WHERE run_id=?"
+            " FROM calls WHERE run_id=? AND status<>'cached'"
         )
         if tasks:
             placeholders = ", ".join("?" for _ in tasks)
@@ -539,13 +545,13 @@ class Store:
         tokens = self._actual_tokens(usage)
         with self.connect(write=True) as db:
             db.execute(
-                "UPDATE calls SET status=?, tokens=?, usage=?, elapsed=?, diagnostic=? WHERE id=?",
+                "UPDATE calls SET status=?, tokens=?, usage=?, elapsed=?, diagnostic=?, cached_tokens=? WHERE id=?",
                 (
                     status,
                     tokens,
                     canonical(usage) if usage is not None else None,
                     seconds,
-                    diagnostic,
+                    diagnostic, cached_tokens(usage),
                     call_id,
                 ),
             )
@@ -576,8 +582,9 @@ class Store:
         if receipt is None:
             return
         db.execute(
-            """UPDATE calls SET status='ok', tokens=?, usage=?, elapsed=?, diagnostic=NULL WHERE id=?""",
-            (receipt["tokens"], receipt["usage"], receipt["elapsed"], call_id),
+            """UPDATE calls SET status='ok', tokens=?, usage=?, elapsed=?, diagnostic=NULL, cached_tokens=? WHERE id=?""",
+            (receipt["tokens"], receipt["usage"], receipt["elapsed"],
+             cached_tokens(json.loads(receipt["usage"] or "{}")), call_id),
         )
         db.execute(
             "INSERT OR IGNORE INTO task_results VALUES(?, ?, ?)",
@@ -613,14 +620,24 @@ class Store:
                 )
             ]
 
-    def call_log(self, run_id: str) -> list[dict]:
+    def record_cached(self, run_id, task, role, input_hash, prompt_hash):
+        with self.connect(write=True) as db:
+            db.execute(
+                """INSERT INTO calls(run_id, task, role, input_hash, prompt_hash,
+                                    reserved, tokens, elapsed, status)
+                   VALUES(?, ?, ?, ?, ?, 0, 0, 0, 'cached')""",
+                (run_id, task, role, input_hash, prompt_hash),
+            )
+
+    def call_log(self, run_id: str, *, include_cached: bool = False) -> list[dict]:
+        """Budget and retry callers count provider attempts only by default."""
         with self.connect() as db:
             return [
                 dict(row)
                 for row in db.execute(
-                    """SELECT task, role, input_hash, prompt_hash, tokens, usage, status, elapsed, diagnostic
-                   FROM calls WHERE run_id=? ORDER BY id""",
-                    (run_id,),
+                    """SELECT task, role, input_hash, prompt_hash, tokens, usage, status, elapsed, diagnostic, cached_tokens
+                   FROM calls WHERE run_id=? AND (? OR status<>'cached') ORDER BY id""",
+                    (run_id, include_cached),
                 )
             ]
 
@@ -632,9 +649,10 @@ class Store:
             task = call["task"]
             stage = task.partition(":")[0]
             phase = call["role"] if by_role else TASK_PHASE.get(stage, "planning")
-            row = metrics.setdefault(phase, dict(calls=0, input_tokens=0, output_tokens=0,
+            row = metrics.setdefault(phase, dict(calls=0, cached_tokens=0, input_tokens=0, output_tokens=0,
                                                  tokens=0, elapsed=0, retries=0, unmetered=0))
             usage = json.loads(call["usage"] or "{}")
+            row["cached_tokens"] += call["cached_tokens"]
             row["calls"] += 1
             row["retries"] += int(task in seen)
             row["unmetered"] += int("prompt_tokens" not in usage or "completion_tokens" not in usage)

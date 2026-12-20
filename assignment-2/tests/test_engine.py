@@ -23,7 +23,7 @@ def make_engine(tmp_path: Path, *, recover_running: bool = False) -> Orchestrato
 
 def submit_evidence(engine: Orchestrator, task_id: str, tmp_path: Path, *, tamper: bool = False):
     """Create a minimal evidence file in the same layout as the executor."""
-    task = next(item for item in load_plan(plan_path())["tasks"] if item["id"] == task_id)
+    task = next(item for item in engine.plan["tasks"] if item["id"] == task_id)
     record = engine.records[task_id]
     target = tmp_path / "state.sqlite3.artifacts" / task_id / f"attempt-{record.attempts}"
     target.mkdir(parents=True, exist_ok=True)
@@ -153,3 +153,20 @@ def test_local_template_evidence_has_hash_and_accepts(tmp_path):
     assert data["executor"] == "local-template"
     engine.accept("T-001", "reviewer", "template checked")
     assert engine.records["T-001"].status == TaskStatus.DONE
+
+
+def test_assemble_custom_outputs(tmp_path):
+    from orchestrator.assembly import assemble
+
+    plan = load_plan(plan_path())
+    plan["plan_id"] = "PLAN-TODO-001"
+    plan["tasks"][0]["outputs"] = ["src/todo.py"]
+    engine = Orchestrator(plan, tmp_path / "todo.sqlite")
+    engine.start("T-001")
+    evidence = submit_evidence(engine, "T-001", tmp_path)
+    engine.accept("T-001", "reviewer", "checked")
+    root = evidence.parents[2]
+    assert (assemble(engine, root, project_name="todo") / "src/todo.py").is_file()
+    (evidence.parent / "src/todo.py").write_bytes(b"changed")
+    with pytest.raises(PlanError):
+        assemble(engine, root)

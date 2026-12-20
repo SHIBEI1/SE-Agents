@@ -138,6 +138,7 @@ EVIDENCE = {
     "defer": "保留待核查",
 }
 CALL_STATUS = {
+    "cached": "已复用",
     "ok": "成功",
     "pending": "请求中",
     "unknown": "结果未知",

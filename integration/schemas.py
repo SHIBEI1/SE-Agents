@@ -49,6 +49,9 @@ class StageBudget(Record):
 
 
 class RunConfig(Record):
+    deliberation_tier: Literal["auto", "direct", "modular", "deliberate"] = "auto"
+    max_context_tokens: int = Field(default=48_000, ge=1)
+    plan_quality: bool = True
     mode: Literal["mock", "deepseek", "api"] = "mock"
     chat_mode: bool = False
     technical_mode: bool = False
@@ -723,6 +726,8 @@ class FunnelState(Record):
 
 
 class Deliberation(Record):
+    selected_tier: Literal["direct", "modular", "deliberate"] | None = Field(default=None, exclude_if=lambda v: v is None)
+    tier_rationale: str = Field(default="", exclude_if=lambda v: not v)
     issue_limit: int = 2
     review_policy_version: int = 0
     post_build_validation_ids: list[str] = Field(default_factory=list)

@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+import hashlib
+import json
 import time
 
 from assignment1.traceability import verify_delivery
 from assignment3.project import check_path
+from orchestrator.engine import Orchestrator
 
 from integration.models import ModelError, ModelRunner
 from integration.planning import (
@@ -37,6 +40,44 @@ def publish_event(service, run_id, base, board, task_id, before, action, actor, 
     return revision
 
 
+def artifact_dir(service, run_id, task_id, progress):
+    root = service.store.path.parent
+    folder = root / "artifacts" / run_id / task_id / f"attempt-{progress.attempts}"
+    if folder.resolve() != folder or not folder.is_relative_to(root):
+        raise ValueError("产物路径异常")
+    return folder
+
+
+def manifest(task, progress):
+    files = progress.output.files if progress.output else []
+    hashes = {f.path: hashlib.sha256(f.content.encode()).hexdigest() for f in files}
+    if not hashes or set(hashes) != set(task.deliverables):
+        raise ValueError("缺少完整产物证据")
+    return {"task": task.id, "attempt": progress.attempts, "files": list(hashes), "sha256": hashes}
+
+
+def save_output(folder, task, progress):
+    data = manifest(task, progress)
+    folder.mkdir(parents=True)
+    for item in progress.output.files:
+        check_path(item.path)
+        target = folder / item.path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with target.open("xb") as stream:
+            stream.write(item.content.encode())
+    with (folder / "evidence.json").open("x", encoding="utf8") as stream:
+        json.dump(data, stream)
+    progress.sha256 = data["sha256"]
+
+
+def verify_output(folder, task, progress):
+    data = manifest(task, progress)
+    path = folder / "evidence.json"
+    Orchestrator._verify_evidence({"id": task.id, "outputs": task.deliverables}, str(path))
+    if data["sha256"] != progress.sha256 or json.loads(path.read_text(encoding="utf8")) != data:
+        raise ValueError("交付证据与已保存的摘要不一致")
+
+
 def update_task(service, run_id, revision, task_id, action, evidence):
     with service.worker_lock():
         row = service.store.run(run_id)
@@ -48,6 +89,12 @@ def update_task(service, run_id, revision, task_id, action, evidence):
             raise ValueError("没有已确认的任务看板。")
         verify_delivery(board, with_plan=True)
         before = engineering.tasks[task_id].status
+        progress = engineering.tasks[task_id]
+        task = next(t for t in engineering.plan.tasks if t.id == task_id)
+        if action == "accept" and task.kind != "human":
+            verify_output(artifact_dir(service, run_id, task_id, progress), task, progress)
+        if action == "start":
+            progress.sha256 = {}
         transition(engineering, task_id, action, evidence)
         publish_event(service, run_id, revision, board, task_id, before, action, "human", evidence)
     return service.store.run(run_id)
@@ -107,6 +154,7 @@ def execute_task(service, run_id, revision, task_id):
                 TaskOutput, check,
             )
             progress.output = output
+            save_output(artifact_dir(service, run_id, task_id, progress), task, progress)
             service.store.set_stage(run_id, "task_review")
             review = runner.run(
                 "task_review", "devil",

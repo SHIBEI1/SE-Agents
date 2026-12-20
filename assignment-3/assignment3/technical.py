@@ -88,6 +88,12 @@ class Delivery(Record):
     tests: list[TestCase] = Field(min_length=1)
 
 
+class CompactReport(Record):
+    architecture: dict[str, Section]
+    plan: Chapters
+    delivery: Delivery
+
+
 class Finding(Record):
     severity: Literal["重大", "一般"]
     issue: Text
@@ -222,7 +228,26 @@ def build_report(model: ModelRunner, board: Blackboard) -> tuple[TechnicalReport
             raise scope_repair.ScopeViolation(str(exc)) from exc
     model.store.set_stage(model.run_id, "report_architecture")
     architecture = {}
-    for title, instruction in ARCHITECTURE.items():
+    compact = None
+    if f and board.deliberation.selected_tier == "direct":
+        def validate_compact(part):
+            if set(part.architecture) != set(ARCHITECTURE):
+                raise ValueError("请按架构目录逐章返回")
+            check_ruling_text(part.architecture)
+            require_sections(part.plan, DELIVERY)
+            check_ruling_text(part.plan.sections)
+            validate_delivery(part.delivery, scope.requirements)
+
+        compact = model.run(
+            "report_delivery", "tech",
+            {"已定需求": scope.model_dump(), "架构目录": ARCHITECTURE, "目录": DELIVERY,
+             "必须落实的重大裁决": source.get("必须落实的重大裁决", {})},
+            CompactReport, validate_compact,
+        )
+        architecture = compact.architecture
+        scope_repair.report_sections(model, board, architecture)
+        check_ruling_text(architecture)
+    for title, instruction in (() if compact else ARCHITECTURE.items()):
         chapter = model.run(
             "report_architecture",
             "tech",
@@ -245,7 +270,7 @@ def build_report(model: ModelRunner, board: Blackboard) -> tuple[TechnicalReport
         require_sections(part, DELIVERY)
         check_ruling_text(part.sections)
 
-    plan = model.run(
+    plan = compact.plan if compact else model.run(
         "report_delivery",
         "user",
         {"已定需求": scope.model_dump(), "架构": architecture, "目录": DELIVERY,
@@ -265,7 +290,7 @@ def build_report(model: ModelRunner, board: Blackboard) -> tuple[TechnicalReport
                 if not any(clause_present(clause, text) for text in expected):
                     raise ValueError(f"裁决 {ref} 的条款「{clause}」缺少对应测试预期。")
 
-    delivery = model.run(
+    delivery = compact.delivery if compact else model.run(
         "report_tests",
         "user",
         {"需求": [item.model_dump() for item in scope.requirements], "架构": architecture,
@@ -273,6 +298,8 @@ def build_report(model: ModelRunner, board: Blackboard) -> tuple[TechnicalReport
         Delivery,
         None if repair else check_tests,
     )
+    if compact and not repair:
+        check_tests(delivery)
     if repair:
         original_tests = delivery.model_dump()
         allowed = {row.id for row in scope.requirements}

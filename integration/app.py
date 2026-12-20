@@ -85,6 +85,9 @@ def remember_new_task_setting(key: str) -> None:
 def new_task_settings() -> tuple[str, int, bool, bool, bool]:
     with st.expander("更多设置", icon=":material/tune:"):
         name = st.text_input("任务名称（选填）", max_chars=60)
+        st.selectbox("论证档位", ["auto", "direct", "modular", "deliberate"], key="tier",
+                     format_func={"auto": "自动", "direct": "轻量", "modular": "模块化",
+                                  "deliberate": "完整研讨"}.get)
         parallel = st.number_input(
             "最大并行任务数", min_value=1, max_value=4,
             value=st.session_state.get("saved-max-parallel-tasks", 2), step=1,
@@ -351,6 +354,14 @@ def read_design_reference(upload) -> DesignReference | None:
     return DesignReference(name=name, text=content)
 
 
+def show_cost(estimate):
+    st.markdown("**模型用量核对**")
+    st.caption(" → ".join(estimate["stages"]))
+    st.write(" · ".join(f"{ROLE_NAMES[r]}（{estimate['models'][r]}）" for r in estimate["roles"]))
+    st.caption(f"初始上限 {estimate['initial_calls']} 次，含自动扩容最多 {estimate['max_calls']} 次。"
+               "按实际请求和服务商计价收费。")
+
+
 def new_chat(
     name: str, parallel: int, autonomous_intake: bool, human_funnel: bool = False,
     condition_attestation: bool = False,
@@ -361,6 +372,7 @@ def new_chat(
         config = configured_model()
         config = config.model_copy(update={
             "workflow_mode": "full", "max_parallel_tasks": parallel,
+            "deliberation_tier": st.session_state.get("tier", "auto"),
             "chat_mode": True, **FULL_BUDGET, "max_output_tokens": 8192,
             "autonomous_intake": bool(autonomous_intake),
             "human_funnel": bool(human_funnel),
@@ -376,12 +388,29 @@ def new_chat(
         accept_file=True, file_type=["txt", "md", "json"], max_upload_size=1,
         disabled=config is None,
     )
-    if not submission or config is None:
+    if config is None:
         return
-    idea = submission.text or ""
-    upload = submission.files[0] if submission.files else None
     try:
-        schedule(service.create(idea, config, name=name, design_reference=read_design_reference(upload)))
+        if submission:
+            upload = submission.files[0] if submission.files else None
+            st.session_state.pending_idea = (submission.text or "", read_design_reference(upload))
+        if "pending_idea" not in st.session_state:
+            return
+        idea, reference = st.session_state.pending_idea
+        if config.mode != "mock":
+            st.text(idea[:200] or "仅使用附件")
+            if reference:
+                st.caption(reference.name)
+            preview = config.model_copy(update={"human_funnel": False}) if reference else config
+            show_cost(service.estimate_stage_cost(None, "start", config=preview))
+            if st.button("取消本次启动"):
+                del st.session_state.pending_idea
+                st.rerun()
+            if not st.button("确认用量并启动", type="primary", key=f"confirm-usage-{config.model}-{preview.uses_funnel}"):
+                return
+        identifier = service.create(idea, config, name=name, design_reference=reference)
+        del st.session_state.pending_idea
+        schedule(identifier)
     except ValueError as exc:
         st.error(zh(str(exc)))
 
@@ -614,6 +643,8 @@ if plan_failed:
     if st.button("继续任务", key=f"resume-plan-{run_id}"):
         schedule(run_id)
 
+if board.deliberation and board.deliberation.selected_tier:
+    st.caption(f"论证档位 {board.deliberation.selected_tier} · {board.deliberation.tier_rationale}")
 request = service.request(run_id) if config.mode != "mock" or config.uses_funnel else None
 approval_slot = render_engineering(service, run_id, board, schedule_task, request=request)
 
@@ -1201,6 +1232,15 @@ if service.can_build(run, board):
     with st.expander("确认方案并构建项目", icon=":material/rocket_launch:"):
         if run["status"] == "partial":
             st.warning("这版报告标为待复核草案。请先查看其中的待处理事项。")
+        estimate = None
+        try:
+            build_config = configured_model()
+            if build_config.mode != "mock":
+                estimate = service.estimate_stage_cost(run_id, "build", config=build_config)
+                show_cost(estimate)
+        except ValueError as exc:
+            st.warning(zh(str(exc)))
+            build_config = None
         with st.form(f"build-{run_id}"):
             st.caption("工作台将在指定目录生成源码、测试和启动说明。目录不存在时会自动创建。")
             directory = st.text_input("项目目录", placeholder="~/Downloads/我的软件项目")
@@ -1210,12 +1250,17 @@ if service.can_build(run, board):
                 "只在信任生成内容时启用，本机运行仍可能访问网络和本机文件。",
             )
             approved = st.checkbox("我已审阅并确认这版技术方案")
+            cost_ok = not estimate or st.checkbox(
+                "确认上述模型用量和调用上限", key=f"usage-{run_id}-{run['revision']}-{build_config.model}",
+            )
             if st.form_submit_button(
                 "开始构建项目",
                 type="primary",
                 icon=":material/rocket_launch:",
             ):
-                if not approved:
+                if not cost_ok or build_config is None:
+                    st.error("请先配置模型并确认用量。")
+                elif not approved:
                     st.error("请先确认这版技术方案。")
                 else:
                     try:

@@ -57,6 +57,7 @@ class Orchestrator:
         recover_running: bool = False,
     ) -> None:
         validate_plan(plan)
+        self.plan = plan
         self.specification = plan.get("specification", "")
         self._tasks = {task["id"]: task for task in plan["tasks"]}
         self._db_path = Path(db_path)
@@ -510,7 +511,8 @@ class Orchestrator:
         with self._transaction() as db:
             return self._refresh_ready_db(db)
 
-    def _verify_evidence(self, task: dict[str, Any], result: str | None) -> None:
+    @staticmethod
+    def _verify_evidence(task: dict[str, Any], result: str | None) -> None:
         if not result or not result.strip():
             raise PlanError("缺少验收证据文件")
         evidence_path = Path(result)
@@ -526,7 +528,7 @@ class Orchestrator:
             raise PlanError("验收证据与任务编号不一致")
         outputs = list(task["outputs"])
         files = evidence.get("files")
-        if not isinstance(files, list) or set(files) != set(outputs):
+        if not isinstance(files, list) or not all(isinstance(f, str) for f in files) or len(files) != len(outputs) or set(files) != set(outputs):
             raise PlanError(
                 f"验收证据文件集合与任务 outputs 不一致：期望 {sorted(outputs)}，"
                 f"实际 {files!r}"

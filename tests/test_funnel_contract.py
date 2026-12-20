@@ -310,6 +310,8 @@ def test_workbench_three_forms(tmp_path, monkeypatch):
     ).run()
     assert app.checkbox(key="human-funnel").value
     app.chat_input(key="new_idea").set_value(IDEA).run()
+    assert "work" not in app.session_state
+    next(b for b in app.button if b.label == "确认用量并启动").click().run()
     s = Service(tmp_path)
     for kind in ("funnel_directions", "select", "funnel_tradeoff", "plan_confirm"):
         # Streamlit may already have collected a fast mock future on rerun.
