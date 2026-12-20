@@ -15,6 +15,7 @@ from assignment1 import (
     phases,
     revisions,
     scope_contract,
+    scope_repair,
     semantic,
     strategies,
     traceability,
@@ -34,6 +35,7 @@ from assignment1.convergence import (
     result,
     signoff_blockers,
     unfinished_ids,
+    unresolved,
     update_candidates,
 )
 from assignment1.options import next_id
@@ -58,6 +60,7 @@ from integration.planning import (
     refresh_ready,
     schedule,
     unique,
+    validate_baseline,
     validate_plan,
 )
 from integration.reporting import export_design_spec, export_markdown
@@ -158,6 +161,7 @@ class Workshop:
             "funnel_assumption": self.funnel_assumption,
             "recover_requirements": self.recover_requirements,
             "requirements_spec": self.requirements_spec,
+            "scope_validate": self.scope_validate,
             "requirements_confirm": self.requirements_confirm,
             "condition_attestation": self.condition_attestation,
             "engineering_design": self.engineering_design,
@@ -226,9 +230,13 @@ class Workshop:
         graph.add_conditional_edges(
             "requirements_spec",
             lambda state: "recover_requirements" if state.get("recovering_spec") else (
-                END if state.get("halt") else "requirements_confirm"
+                END if state.get("halt") else "scope_validate" if self.model.config.uses_funnel else "requirements_confirm"
             ),
-            [END, "recover_requirements", "requirements_confirm"],
+            [END, "recover_requirements", "requirements_confirm", "scope_validate"],
+        )
+        graph.add_conditional_edges(
+            "scope_validate", lambda state: END if state.get("halt") else "requirements_confirm",
+            [END, "requirements_confirm"],
         )
         graph.add_conditional_edges(
             "recover_requirements", lambda state: END if state.get("halt") else (
@@ -608,6 +616,7 @@ class Workshop:
                                     "change_ref": record.id},
             })
             ledger.funnel_state.decision_refs.append(selection.id)
+            funnel.seal(board)
         decision_policy.archive_reviews(board)
         for adr in ledger.design_decisions:
             adr.status = "superseded"
@@ -701,6 +710,8 @@ class Workshop:
             assumption_review.restore_draft(board, self.model.config)
         except ValueError as exc:
             return {**self.scope_stop(state, board, "requirements_spec", exc), "recovering_spec": False}
+        funnel.state(board).issues.clear()
+        funnel.state(board).spec_status = "FROZEN_WITH_NOTES"
         return self.start_assumption_review(state, board, "recover_requirements",
                                             assumption_review.draft_items(board))
 
@@ -735,8 +746,13 @@ class Workshop:
 
     def scope_stop(self, state, board, phase, error):
         board.outcome = "partial"
+        f = funnel.state(board)
+        if phase == "requirements_spec":
+            f.spec_status = "BLOCKED"
+        elif phase == "engineering_design":
+            board.engineering.design_approval = None
+        funnel.record_issue(board, phase, "INVALID_ARTIFACT", str(error))
         board.stop_reason = f"冻结范围校验未通过，已保留当前草稿。{error}"[:2300]
-        board.deliberation.convergence = result("STAGNATED", board.stop_reason)
         return self.commit(state, phase, board, halt=True)
 
     def requirements_spec(self, state: GraphState) -> GraphState:
@@ -744,23 +760,47 @@ class Workshop:
         board.outcome = None
         engineering = board.engineering
         context = traceability.specification_context(board)
+        f = funnel.state(board)
+        if f:
+            f.spec_status = "VALIDATING"
+            f.issues.clear()
         spec = self.model.run(
             "requirements_spec", "user",
-            {"想法": board.idea, "选定方案": traceability.proposal_for_specification(board, context),
+            funnel.scoped_input(board, context) if f else {"想法": board.idea, "选定方案": traceability.proposal_for_specification(board, context),
              "尚未解决的评审条件": board.proposal_review_issues,
              **board.design_reference_context(),
              "修改意见": engineering.feedback, **context,
              **({"对照实验": True} if self.model.config.evaluation_only else {})},
-            DesignSpecification, None if funnel.state(board) else lambda draft: scope_contract.validate_content(board, draft),
+            scope_repair.Draft if f else DesignSpecification,
+            None if f else lambda draft: scope_contract.validate_content(board, draft),
         )
-        if funnel.state(board):
-            engineering.requirements = spec
-            engineering.requirements_approval = None
-            try:
-                spec = funnel.local_repair(board, spec, self.model.config.max_scope_repairs, "requirements_spec")
-                funnel.validate_spec(board, spec, final=False)
-            except ValueError as exc:
-                return self.scope_stop(state, board, "requirements_spec", exc)
+        if f:
+            f.pending_draft = spec.model_dump()
+            engineering.requirements = engineering.requirements_approval = None
+            engineering.design = engineering.design_approval = None
+            engineering.plan = engineering.plan_approval = engineering.plan_review = None
+            board.technical_report = board.deliberation.trace = None
+            return self.commit(state, "requirements_spec", board, halt=False, revise=False)
+        return self.freeze_spec(state, board, spec)
+
+    def scope_validate(self, state):
+        board = self.load(state, "scope_validate")
+        f = funnel.state(board)
+        spec = scope_repair.complete(self.model, board, scope_repair.Draft.model_validate(f.pending_draft))
+        if spec is None:
+            reason = "；".join(f"{i.feature_id or i.field_path} {i.description}" for i in f.issues if i.blocking)
+            return self.scope_stop(state, board, "requirements_spec", reason or "验收缺口或必要模块无法补全")
+        board.engineering.requirements = spec
+        f.pending_draft = None
+        try:
+            funnel.validate_spec(board, spec, final=False)
+        except ValueError as exc:
+            return self.scope_stop(state, board, "requirements_spec", exc)
+        return self.freeze_spec(state, board, spec)
+
+    def freeze_spec(self, state, board, spec):
+        engineering = board.engineering
+        f = funnel.state(board)
         if board.deliberation:
             spec = traceability.retain_uncertainties(board, spec)
             if funnel.state(board):
@@ -768,7 +808,7 @@ class Workshop:
                     funnel.validate_spec(board, spec)
                 except ValueError as exc:
                     return self.scope_stop(state, board, "requirements_spec", exc)
-            trace = self.model.run(
+            trace = traceability.frozen_links(board, spec) or self.model.run(
                 "requirement_trace", "user",
                 {"requirements": [item.model_dump() for item in spec.requirements],
                  "user_sources": traceability.user_sources(board),
@@ -779,6 +819,15 @@ class Workshop:
             traceability.save_trace(board, spec, trace)
         engineering.requirements = spec
         engineering.requirements_approval = None
+        if f:
+            for issue in f.issues:
+                if issue.severity == "scope":
+                    issue.blocking = False
+            if (spec.assumptions or any(r.verification_gaps for r in spec.requirements)
+                    or spec.decision_context.verification_conditions):
+                funnel.record_issue(board, "requirements_spec", "OPEN_QUESTIONS", "假设与验证缺口见规格",
+                                    severity="note", action="retain")
+            f.spec_status = "FROZEN_WITH_NOTES" if any(i.severity == "note" for i in f.issues) else "FROZEN"
         return self.commit(state, "requirements_spec", board, halt=False, revise=False)
 
     def confirm_engineering(self, state: GraphState, kind: str, document) -> GraphState:
@@ -787,6 +836,10 @@ class Workshop:
         expected = fingerprint(document)
         risk = kind == "design_confirm" and engineering.design_review_pending
         items = []
+        if kind == "design_confirm" and funnel.state(board):
+            funnel.validate_spec(board, document)
+            validate_baseline(engineering.requirements, document)
+            scope_repair.validate_outputs(board)
         if kind == "requirements_confirm" and funnel.state(board):
             funnel.validate_spec(board, document)
             traceability.verify_baseline_trace(board)
@@ -825,6 +878,12 @@ class Workshop:
         if (approved and kind == "requirements_confirm" and document.decision_context
                 and document.decision_context.execution_status == "conditional"):
             conditions = scope_contract.unresolved_conditions(board)
+            if funnel.state(board):
+                option = assumption_review.selected(board)
+                blocked = (assumption_review.facts(board) or constraint_pending(board, option)
+                           or any(issue.blocking_level == "P0" for issue in unresolved(board, option)))
+                if not blocked:
+                    return self.commit(state, kind, board, halt=False, revise=False)
             if self.model.config.uses_condition_attestation and conditions and not state.get("attest_confirmed"):
                 # 人工书面确认节点：门禁不放宽，仍要求 supported 证据；这里停下请人把
                 # 待验证条件的合法依据写进来，而不是把条件性规格裸停在 partial。
@@ -920,7 +979,7 @@ class Workshop:
         engineering = board.engineering
         baseline = engineering.requirements
         if board.deliberation:
-            if baseline and baseline.decision_context and baseline.decision_context.execution_status == "conditional":
+            if not funnel.state(board) and baseline and baseline.decision_context and baseline.decision_context.execution_status == "conditional":
                 raise ValueError("条件性需求规格尚不可进入实施设计。")
             if engineering.requirements_approval != fingerprint(baseline):
                 raise ValueError("当前需求尚未确认。")
@@ -933,32 +992,43 @@ class Workshop:
             if board.deliberation:
                 traceability.validate_ruling_links(board, spec, board.deliberation.trace.links)
 
-        engineering.design = self.model.run(
+        draft = self.model.run(
             "engineering_design", "tech",
             {"输入设计规格": engineering.source_text or (
                  baseline.model_dump() if self.model.config.evaluation_only else board.technical_report.sections
              ),
              "已确认需求": baseline.model_dump() if baseline else None,
-             **board.design_reference_context(),
-             "修改意见": engineering.feedback, **traceability.specification_context(board),
+             **({} if funnel.state(board) else board.design_reference_context()),
+             "修改意见": engineering.feedback,
+             **(funnel.scoped_input(board, traceability.specification_context(board))
+                if funnel.state(board) else traceability.specification_context(board)),
              **({"对照实验": True} if self.model.config.evaluation_only else {})},
-            DesignSpecification, None if funnel.state(board) else check,
+            scope_repair.Draft if funnel.state(board) else DesignSpecification,
+            None if funnel.state(board) else check,
         )
-        if funnel.state(board):
-            engineering.design_approval = None
+        if f := funnel.state(board):
+            engineering.design = engineering.design_approval = None
             try:
-                spec = funnel.local_repair(board, engineering.design, self.model.config.max_scope_repairs,
-                                           "engineering_design")
+                spec = scope_repair.design(self.model, board, draft)
                 funnel.validate_spec(board, spec, final=False)
                 check(spec)
                 if assumption_review.reviewed_texts(board, baseline):
                     spec.assumptions = baseline.assumptions.copy()
                 engineering.design = spec
             except ValueError as exc:
+                f.pending_draft = draft.model_dump()
                 return self.scope_stop(state, board, "engineering_design", exc)
+        else:
+            engineering.design = draft
         if board.deliberation:
             engineering.design = traceability.retain_uncertainties(board, engineering.design)
-        funnel.validate_spec(board, engineering.design)
+        try:
+            funnel.validate_spec(board, engineering.design)
+            validate_baseline(baseline, engineering.design)
+        except ValueError as exc:
+            if not funnel.state(board):
+                raise
+            return self.scope_stop(state, board, "engineering_design", exc)
         engineering.design_approval = None
         return self.commit(state, "engineering_design", board, halt=False, revise=False)
 
@@ -969,14 +1039,12 @@ class Workshop:
     def task_decompose(self, state: GraphState) -> GraphState:
         board = self.load(state, "task_decompose")
         engineering = board.engineering
-        if engineering.design_approval != fingerprint(engineering.design):
-            raise ValueError("当前设计规格尚未确认。")
-        if funnel.state(board):
-            try:
-                funnel.validate_spec(board, engineering.design)
-                traceability.verify_baseline_trace(board)
-            except ValueError as exc:
+        try:
+            traceability.verify_delivery(board)
+        except ValueError as exc:
+            if funnel.state(board):
                 return self.scope_stop(state, board, "task_decompose", exc)
+            raise
         old_plan, old_review = engineering.plan, engineering.plan_review
         latest_feedback = next(
             (item.value["feedback"] for item in reversed(board.decisions)
@@ -987,6 +1055,12 @@ class Workshop:
         engineering.plan = self.model.run(
             "task_decompose", "pm",
             {"设计规格": engineering.design.model_dump(),
+             "报告测试用例": [c.model_dump() for c in board.technical_report.test_cases]
+                              if board.technical_report else [],
+             "验收映射": {r.id: {"id": r.acceptance_id, "condition": r.acceptance,
+                                  "gaps": r.verification_gaps} for r in engineering.design.requirements},
+             "需求来源": [link.model_dump() for link in board.deliberation.trace.links]
+                         if board.deliberation and board.deliberation.trace else [],
              "需求到模块的映射": {
                  req.id: [module.id for module in engineering.design.modules
                           if req.id in module.requirement_ids]
@@ -996,8 +1070,18 @@ class Workshop:
              "上一版评审意见": old_review.model_dump() if old_review else {},
              "最大并行任务数": engineering.max_parallel,
              "修改意见": [latest_feedback] if latest_feedback else []},
-            DevelopmentPlan, lambda plan: validate_plan(plan, engineering.design),
+            DevelopmentPlan, None if funnel.state(board) else lambda plan: validate_plan(plan, engineering.design),
         )
+        if funnel.state(board):
+            engineering.plan_approval = None
+            try:
+                engineering.plan = scope_repair.clean_plan(board, engineering.plan, self.model.config)
+            except ValueError as exc:
+                engineering.plan = None
+                return self.scope_stop(state, board, "task_decompose", exc)
+        for task in engineering.plan.tasks:
+            if not task.acceptance_ids:
+                task.acceptance_ids = ["AC-" + ref for ref in task.requirement_ids]
         engineering.plan_approval = None
         # An unchanged revision cannot resolve its existing review findings.
         unchanged = old_plan is not None and old_plan.tasks == engineering.plan.tasks
@@ -1015,6 +1099,11 @@ class Workshop:
     def plan_review(self, state: GraphState) -> GraphState:
         board = self.load(state, "plan_review")
         engineering = board.engineering
+        if funnel.state(board):
+            try:
+                scope_repair.validate_outputs(board, with_plan=True)
+            except ValueError as exc:
+                return self.scope_stop(state, board, "plan_review", exc)
         ids = {t.id for t in engineering.plan.tasks}
 
         def check(review):
@@ -1149,10 +1238,10 @@ class Workshop:
             edits = {item.id: item for item in repair.tasks}
             if edits.keys() - {item.id for item in plan.tasks}:
                 raise ValueError("只能修复已有任务。")
-            target_engineering.plan = plan.model_copy(update={
+            target_engineering.plan = plan.model_copy(deep=True, update={
                 "tasks": [
                     item.model_copy(update=edits[item.id].model_dump(exclude={"id"}, exclude_none=True))
-                    if item.id in edits else item for item in plan.tasks
+                    if item.id in edits else item.model_copy(deep=True) for item in plan.tasks
                 ],
             })
             funnel.validate_spec(target, target_engineering.design)
@@ -1169,8 +1258,17 @@ class Workshop:
                         raise ValueError("报告补丁需引用当前章节中唯一且未被覆盖的原文。")
                     sections[edit.section] = sections[edit.section].replace(edit.before, edit.after, 1)
                 if sections != report.sections:
-                    target.technical_report = report.model_copy(update={"sections": sections})
+                    stale = changes or sections.get("需求与测试追踪") != report.sections.get("需求与测试追踪")
+                    target.technical_report = report.model_copy(update={
+                        "sections": sections, "test_cases": [] if stale else report.test_cases,
+                    })
+                    if changes:
+                        for task in target_engineering.plan.tasks:
+                            task.test_cases = [c for c in task.test_cases
+                                               if c.acceptance_id not in {"AC-" + ref for ref in changes}]
                     target_engineering.design_approval = None
+            if funnel.state(target):
+                scope_repair.validate_outputs(target, with_plan=True)
             return target
 
         try:
@@ -1274,16 +1372,12 @@ class Workshop:
         engineering = board.engineering
         if engineering.plan_approval != fingerprint(engineering.plan):
             raise ValueError("当前任务计划尚未确认。")
-        if engineering.design_approval != fingerprint(engineering.design):
-            raise ValueError("当前设计规格尚未确认。")
-        if funnel.state(board):
-            try:
-                funnel.validate_spec(board, engineering.design)
-                traceability.verify_baseline_trace(board)
-                funnel.validate_text(board, [(t.id, "。".join([t.title, *t.done_criteria, *t.deliverables]))
-                                             for t in engineering.plan.tasks])
-            except ValueError as exc:
+        try:
+            traceability.verify_delivery(board, with_plan=True)
+        except ValueError as exc:
+            if funnel.state(board):
                 return self.scope_stop(state, board, "orchestrate", exc)
+            raise
         engineering.tasks = {task.id: TaskProgress() for task in engineering.plan.tasks}
         engineering.schedule_rows = [
             ScheduledTask.model_validate(row)
@@ -1315,6 +1409,11 @@ class Workshop:
 
     def commit(self, state: GraphState, phase: str, board: Blackboard, **updates) -> GraphState:
         funnel.guard(board)
+        if self.model.config.uses_funnel and phase != "funnel_reopen":
+            expected = self.model.funnel_context.get("scope_hash")
+            if expected and (not funnel.state(board) or not funnel.state(board).baseline
+                             or funnel.state(board).baseline.scope_hash != expected):
+                raise funnel.BaselineViolation("普通节点不能更换 H3 基线")
         revision = self.store.publish(state["run_id"], state["revision"], phase, board)
         return {"revision": revision, **updates}
 
@@ -1484,10 +1583,23 @@ class Workshop:
 
     def technical_report(self, state: GraphState) -> GraphState:
         board = self.load(state, "technical_report")
-        board.technical_report, needs_review = build_report(self.model, board)
-        if funnel.state(board):
+        f = funnel.state(board)
+        if f:
+            baseline = board.engineering.requirements
+            if board.engineering.requirements_approval != fingerprint(baseline):
+                raise ValueError("报告生成前需求审批已失效")
+            traceability.verify_baseline_trace(board)
+            funnel.validate_spec(board, baseline)
+        try:
+            board.technical_report, needs_review = build_report(self.model, board)
+        except (ModelInvalidOutput, scope_repair.ScopeViolation) as exc:
+            if not f:
+                raise
+            return self.scope_stop(state, board, "technical_report", exc)
+        if f:
+            board.technical_report.scope_hash = f.baseline.scope_hash
             try:
-                funnel.validate_text(board, board.technical_report.sections.items())
+                scope_repair.validate_outputs(board)
             except ValueError as exc:
                 return self.scope_stop(state, board, "technical_report", exc)
         board.outcome = "partial" if needs_review else "completed"

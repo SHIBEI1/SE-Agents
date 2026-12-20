@@ -318,11 +318,11 @@ class Service:
     @staticmethod
     def can_recover_requirements(run: dict, board: Blackboard) -> bool:
         f = funnel.state(board)
-        return bool(run["status"] == "partial" and run["stage"] == "requirements_spec"
+        return bool(run["status"] == "partial" and run["stage"] in {"requirements_spec", "scope_validate"}
                     and f and f.scope_frozen and board.proposal and board.engineering
                     and board.engineering.requirements and not board.engineering.requirements_approval
                     and not board.deliberation.pause and board.stop_reason
-                    and board.stop_reason.startswith("冻结范围校验未通过"))
+                    and (f.spec_status == "BLOCKED" or board.stop_reason.startswith("冻结范围校验未通过")))
 
     @staticmethod
     def can_reopen_conditional(run: dict, board: Blackboard) -> bool:
@@ -787,6 +787,16 @@ class Service:
                             self.store.finish(run_id, board.outcome)
                         else:
                             raise RuntimeError("流程结束但未保存结果。")
+                    except funnel.BaselineViolation as exc:
+                        # Use the last stored revision. Never persist an agent's attempted replacement.
+                        current = self.store.run(run_id)["revision"]
+                        board = self.store.board(run_id, current)
+                        if f := funnel.state(board):
+                            f.spec_status = "BLOCKED"
+                            funnel.record_issue(board, "baseline", "BASELINE_INTEGRITY", str(exc))
+                            board.outcome, board.stop_reason = "partial", str(exc)
+                            self.store.publish(run_id, current, "scope_integrity", board)
+                        self.store.finish(run_id, "failed", str(exc))
                     except (BudgetLimit, GraphRecursionError) as exc:
                         current = self.store.run(run_id)["revision"]
                         board = self.store.board(run_id, current)

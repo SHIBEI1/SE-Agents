@@ -5,7 +5,7 @@ from assignment1.argumentation import option_ref, record_event
 from assignment1.convergence import DeliberationController, assumption_pending, unresolved
 from assignment1.options import constraints, next_id
 from integration.planning import fingerprint
-from integration.schemas import Blackboard, Evidence, RequirementLink, digest
+from integration.schemas import Blackboard, Evidence, digest
 
 
 def selected(board):
@@ -174,20 +174,9 @@ def restore_draft(board, config):
     funnel.validate_spec(board, spec, final=False)
     spec = traceability.retain_uncertainties(board, spec)
     funnel.validate_spec(board, spec)
-    decisions = traceability.approved_decisions(board)
-    if len(decisions) != 1 or traceability.approved_rulings(board):
+    trace = traceability.frozen_links(board, spec)
+    if trace is None:
         raise ValueError("存在多项来源，需单独核对需求追踪映射。")
-    # validate_spec already proved an exact one-to-one frozen feature mapping.
-    trace = traceability.RequirementSources(
-        links=[
-            RequirementLink(
-                requirement_id=r.id,
-                source_ids=[decisions[0].id],
-                rationale=f"已选方案的首版冻结功能「{r.description}」，对应 {r.id}。",
-            )
-            for r in spec.requirements
-        ]
-    )
     traceability.save_trace(board, spec, trace)
     board.engineering.requirements = spec
     board.engineering.requirements_approval = None

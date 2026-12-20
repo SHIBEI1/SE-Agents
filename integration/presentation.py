@@ -48,6 +48,8 @@ STAGES = {
     "internal_resolution": "Agent 处理方案取舍",
     "proposal_confirm": "确认推荐方案",
     "reopen_discussion": "按用户意见重新论证",
+    "scope_validate": "校验冻结范围",
+    "scope_repair": "局部修复",
     "requirements_spec": "整理需求规格",
     "requirements_confirm": "确认需求基线",
     "engineering_design": "整理设计规格",

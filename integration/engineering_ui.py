@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import io
+import json
 import zipfile
 
 import streamlit as st
@@ -209,6 +210,13 @@ def render_engineering(service, run_id, board, dispatch_task, *, live=False, req
         with st.expander("查看完整技术报告", icon=":material/article:"):
             for title, body in board.technical_report.sections.items():
                 st.markdown(f"### {title}\n\n{technical_body(title, body)}")
+    if engineering.design or engineering.requirements:
+        st.download_button("下载需求追踪矩阵 JSON",
+                           json.dumps(acceptance.trace_matrix(board), ensure_ascii=False, indent=2),
+                           file_name="trace-matrix.json", mime="application/json", key=f"trace-json-{run_id}")
+        if not engineering.plan:
+            st.download_button("下载需求追踪矩阵 Markdown", acceptance.render_markdown(engineering, board=board),
+                               file_name="trace-matrix.md", key=f"trace-md-{run_id}")
     if engineering.plan is None:
         return
     approved = engineering.plan_approval == fingerprint(engineering.plan)
@@ -280,7 +288,7 @@ def render_engineering(service, run_id, board, dispatch_task, *, live=False, req
         else:
             render_board(service, run_id, board, dispatch_task, live)
     with export_tab:
-        acceptance_view = acceptance.matrix(engineering)
+        acceptance_view = acceptance.trace_matrix(board)
         st.markdown("**需求—设计—任务—测试验收矩阵**")
         if acceptance_view["planned"]:
             st.caption(
@@ -289,6 +297,8 @@ def render_engineering(service, run_id, board, dispatch_task, *, live=False, req
             )
             st.dataframe(
                 [{"需求": f"{row['requirement_id']} {row['description']}",
+                  "来源": "、".join(row["source_ids"]), "人工确认规格": row["user_confirmed"],
+                  "验收条件": row["acceptance"], "用例": "、".join(c["id"] for c in row["test_cases"]),
                   "优先级": row["priority"], "模块": "、".join(row["modules"]) or "无",
                   "开发任务": "、".join(row["development_tasks"]) or "无",
                   "验收任务": "；".join(
@@ -324,7 +334,7 @@ def render_engineering(service, run_id, board, dispatch_task, *, live=False, req
             icon=":material/description:", width="stretch",
         )
         ex_cols[2].download_button(
-            "下载需求验收矩阵", acceptance.render_markdown(engineering),
+            "下载需求验收矩阵", acceptance.render_markdown(engineering, board=board),
             file_name="acceptance-matrix.md", mime="text/markdown",
             key=f"acceptance-md-{run_id}", icon=":material/fact_check:", width="stretch",
         )

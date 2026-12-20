@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import re
 from typing import Annotated, ClassVar, Literal
 
+from assignment1 import funnel, scope_repair
 from assignment1.scope_contract import (
     clause_present,
     ruling_clauses,
@@ -12,8 +14,8 @@ from assignment1.traceability import approved_rulings
 from pydantic import Field, StringConstraints, field_validator
 
 from integration.models import ModelError, ModelRunner
-from integration.planning import Reference, SpecRequirement
-from integration.schemas import Blackboard, Record, TechnicalReport, Text
+from integration.planning import Reference, SpecRequirement, VerificationCase, weak_acceptance
+from integration.schemas import Blackboard, Record, TechnicalReport, Text, digest
 from integration.storage import BudgetLimit
 
 Section = Annotated[str, StringConstraints(strip_whitespace=True, min_length=160, max_length=4800)]
@@ -83,7 +85,7 @@ class TestCase(Record):
 
 
 class Delivery(Record):
-    tests: list[TestCase] = Field(min_length=5)
+    tests: list[TestCase] = Field(min_length=1)
 
 
 class Finding(Record):
@@ -111,6 +113,9 @@ def validate_scope(part: Scope) -> None:
 
 
 def validate_delivery(part: Delivery, requirements: list[Requirement]) -> None:
+    for case in part.tests:
+        if weak_acceptance(case.expected):
+            raise ValueError("测试预期需给出可检查的状态或返回内容")
     referenced = {key for case in part.tests for key in case.requirements}
     available = {item.id for item in requirements}
     required = {item.id for item in requirements if item.priority == "必须"}
@@ -155,6 +160,13 @@ def context(board: Blackboard) -> dict:
 
 def build_report(model: ModelRunner, board: Blackboard) -> tuple[TechnicalReport, bool]:
     source = context(board)
+    f = funnel.state(board)
+    repair = f and model.config.max_scope_repairs
+    if f:
+        source.pop("已评审选定的建设方案", None)
+        source["用户原始想法"] = funnel.clean_text(board, board.idea) or funnel.context(board)["title"]
+        source["范围规则"] = "按已确认需求编号组织能力。延期和排除项不得生成模块、接口或交付任务。"
+
     rulings = approved_rulings(board)
     bindings = {ref: {row.requirement_id for row in board.deliberation.trace.links if ref in row.source_ids}
                 for ref in rulings}
@@ -177,6 +189,14 @@ def build_report(model: ModelRunner, board: Blackboard) -> tuple[TechnicalReport
             expected = {item.id for item in baseline}
             if {item.id for item in part.requirements} != expected:
                 raise ValueError("报告需求编号必须与已确认的需求基线一致。")
+            by_id = {r.id: r for r in baseline}
+            levels = {"Must": "必须", "Should": "建议", "Could": "可选"}
+            for row in part.requirements:
+                confirmed = by_id[row.id]
+                if (row.behavior, row.acceptance, row.priority) != (
+                    confirmed.description, confirmed.acceptance, levels[confirmed.priority]
+                ):
+                    raise ValueError(f"{row.id} 未保留已确认需求、验收条件或优先级")
         check_ruling_text(part.sections | {item.id: f"{item.behavior}。{item.acceptance}"
                                          for item in part.requirements})
         for ref, choice in rulings.items():
@@ -185,7 +205,21 @@ def build_report(model: ModelRunner, board: Blackboard) -> tuple[TechnicalReport
                 for item in part.requirements if item.id in bindings[ref] and item.priority == "必须"
             ))
 
-    scope = model.run("report_scope", "pm", {"输入": source, "目录": SCOPE}, Scope, check_scope)
+    scope = model.run("report_scope", "pm", {"输入": source, "目录": SCOPE}, Scope,
+                      None if repair else check_scope)
+    if repair:
+        scope_repair.report_sections(model, board, scope.sections)
+        actors = {r.id: r.actor for r in scope.requirements if not funnel.restricted(board, r.actor)}
+        rows = [Requirement(id=r.id, actor=actors.get(r.id, "用户"), behavior=r.description,
+                            priority="必须", acceptance=r.acceptance)
+                for r in board.engineering.requirements.requirements]
+        if rows != scope.requirements:
+            f.repairs.append({"stage": "report_scope", "action": "restore_signed"})
+            scope.requirements = rows
+        try:
+            check_scope(scope)
+        except ValueError as exc:
+            raise scope_repair.ScopeViolation(str(exc)) from exc
     model.store.set_stage(model.run_id, "report_architecture")
     architecture = {}
     for title, instruction in ARCHITECTURE.items():
@@ -202,7 +236,10 @@ def build_report(model: ModelRunner, board: Blackboard) -> tuple[TechnicalReport
             Chapter,
             lambda part, name=title: check_ruling_text({name: part.content}),
         )
-        architecture[title] = chapter.content
+        section = {title: chapter.content}
+        scope_repair.report_sections(model, board, section, maximum=12000)
+        check_ruling_text(section)
+        architecture.update(section)
     model.store.set_stage(model.run_id, "report_delivery")
     def check_plan(part: Chapters) -> None:
         require_sections(part, DELIVERY)
@@ -216,6 +253,7 @@ def build_report(model: ModelRunner, board: Blackboard) -> tuple[TechnicalReport
         Chapters,
         check_plan,
     )
+    scope_repair.report_sections(model, board, plan.sections)
     model.store.set_stage(model.run_id, "report_tests")
     def check_tests(part: Delivery) -> None:
         validate_delivery(part, scope.requirements)
@@ -233,8 +271,30 @@ def build_report(model: ModelRunner, board: Blackboard) -> tuple[TechnicalReport
         {"需求": [item.model_dump() for item in scope.requirements], "架构": architecture,
          **({"必须落实的重大裁决": source["必须落实的重大裁决"]} if rulings else {})},
         Delivery,
-        check_tests,
+        None if repair else check_tests,
     )
+    if repair:
+        original_tests = delivery.model_dump()
+        allowed = {row.id for row in scope.requirements}
+        for case in delivery.tests:
+            case.requirements = [key for key in case.requirements if key in allowed]
+        delivery.tests = [case for case in delivery.tests if case.requirements and not funnel.restricted(
+            board, "。".join([case.scenario, case.action, case.expected]))]
+        covered = {key for case in delivery.tests for key in case.requirements}
+        for row in scope.requirements:
+            if row.id in covered:
+                continue
+            # An approved scenario can be copied verbatim. Never infer missing outcomes.
+            match = re.fullmatch(r"Given (.+) When (.+) Then (.+)", row.acceptance, re.I)
+            if match:
+                delivery.tests.append(TestCase(requirements=[row.id], scenario=match[1],
+                                              action=match[2], expected=match[3]))
+        if delivery.model_dump() != original_tests:
+            f.repairs.append({"stage": "report_tests", "action": "restore_signed"})
+        try:
+            check_tests(delivery)
+        except ValueError as exc:
+            raise scope_repair.ScopeViolation(str(exc)) from exc
     model.store.set_stage(model.run_id, "report_review")
     review_error = None
     try:
@@ -250,6 +310,8 @@ def build_report(model: ModelRunner, board: Blackboard) -> tuple[TechnicalReport
             Review,
         )
     except (ModelError, BudgetLimit) as exc:
+        if f and isinstance(exc, BudgetLimit):
+            raise
         review_error = str(exc)
         review = Review(findings=[])
 
@@ -280,8 +342,21 @@ def build_report(model: ModelRunner, board: Blackboard) -> tuple[TechnicalReport
         )
         or "本轮静态审查未报告问题。请在实现后执行上面的验收测试。"
     )
+    if repair:
+        for title in ("默认设计决策与待验证假设", "独立审查与遗留问题"):
+            if funnel.restricted(board, sections[title]):
+                # Keep the review finding auditable without turning a suggestion into a V1 task.
+                funnel.record_issue(board, "technical_report", "OUT_OF_SCOPE_NOTE",
+                                    sections[title], severity="note", path=title, action="isolate")
+                sections[title] = "本节含非首版建议，已隔离到范围校验记录，不作为开发依据。"
+    cases = {}
+    for case in delivery.tests:
+        for ref in case.requirements:
+            key = "RT-" + digest([ref, case.scenario, case.action, case.expected])[:20]
+            cases[key] = VerificationCase(id=key, acceptance_id="AC-" + ref, given=case.scenario,
+                                          when=case.action, then=case.expected)
     model.store.set_stage(model.run_id, "technical_report")
     return (
-        TechnicalReport(model=model.config.model, sections=sections),
+        TechnicalReport(model=model.config.model, sections=sections, test_cases=list(cases.values())),
         review_error is not None or any(item.severity == "重大" for item in review.findings),
     )

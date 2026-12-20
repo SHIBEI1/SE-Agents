@@ -153,7 +153,8 @@ class ModelRunner:
         validate: Callable[[T], None] | None = None,
     ) -> T:
         task_label = f"{ROLE_NAMES[role]}在{STAGES[phase]}阶段"
-        if self.funnel_context:
+        local = phase == "scope_repair"
+        if self.funnel_context and not local:
             payload = {**payload, "funnel": self.funnel_context}
         input_hash = digest(payload)
         file_stage = phase == "project_file"
@@ -164,7 +165,7 @@ class ModelRunner:
             "project_review", "project_runtime_repair", "project_patch", "project_html_tail", "project_test_outline", "project_test_case",
         }:
             system += "\n" + prompts.PRACTICAL_REVIEW
-        if self.funnel_context:
+        if self.funnel_context and not local:
             system += ("\n仅处理 funnel.active_candidates 内的方向，遵守用户偏好、排除项及已冻结范围。"
                        "禁止把延期或排除功能纳入首版，禁止新增产品方向或扩大范围。")
         contract = schema.model_json_schema()
@@ -173,6 +174,8 @@ class ModelRunner:
         system += "\nJSON Schema: " + canonical(contract)
         prompt_hash = digest(system)
         task_prefix = f"{phase}:{role}:{input_hash[:20]}:"
+        if local:
+            task_prefix = f"{phase}:{role}:{payload['scope_hash']}:{input_hash}:"
         task = task_prefix + prompt_hash[:12]
         report_stage = phase.startswith("report_")
         repairable_stage = report_stage or file_stage or phase in {
@@ -208,7 +211,7 @@ class ModelRunner:
                 validate(result)
             self.store.activity(self.run_id, f"复用 {phase} 结果", kind="cache_hit", subject=role)
             return result
-        if file_stage or (self.resuming and (report_stage or phase == "critique")):
+        if file_stage or (self.resuming and not self.config.uses_funnel and (report_stage or phase == "critique")):
             for saved_task, saved in self.store.cached_phase(self.run_id, phase):
                 if saved_task.startswith(task_prefix):
                     try:
@@ -235,6 +238,12 @@ class ModelRunner:
         if self.config.uses_funnel:
             # A process restart cannot buy three more attempts on identical invalid output.
             first_attempt = sum(row["status"] == "invalid_output" for row in previous)
+        if local:
+            prefix = f"{phase}:{role}:{payload['scope_hash']}:"
+            spent = sum(r["task"].startswith(prefix) for r in self.store.call_log(self.run_id))
+            if previous or spent >= self.config.max_scope_repairs:
+                raise ModelInvalidOutput("范围修复次数已用尽或相同请求已失败")
+            attempt_limit = 1
         if phase == "signoff" and self.config.uses_practical_review:
             # Reopening the same snapshot must not repeat corrections already tried.
             first_attempt = sum(row["status"] == "invalid_output" for row in previous)
@@ -246,6 +255,8 @@ class ModelRunner:
             else ""
         )
         output_limit = self.config.max_output_tokens
+        if local:
+            output_limit = min(output_limit, 2048)
         if phase == "project_patch":
             output_limit = min(output_limit, 3072)
         if phase == "project_test_outline":
@@ -259,6 +270,8 @@ class ModelRunner:
         for attempt in range(first_attempt, attempt_limit):
             content = canonical(payload) + repair
             request_estimate = estimate_input_tokens(system, content, provider=self.config.mode) + output_limit
+            if local and request_estimate > self.config.scope_patch_tokens:
+                raise ModelInvalidOutput("局部补丁超过单次预算")
             call_id, timeout = self.store.reserve(
                 self.run_id,
                 task,

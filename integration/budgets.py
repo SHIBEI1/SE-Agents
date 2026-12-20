@@ -13,7 +13,7 @@ PHASE_TASKS: dict[BudgetPhase, tuple[str, ...]] = {
                     "revise_option_design"),
     "trade_study": ("score", "score_feedback", "signoff", "revise"),
     "refinement": ("scope_refine",),
-    "specification": ("requirements_spec", "requirement_trace", "engineering_design", "report_scope",
+    "specification": ("scope_repair", "requirements_spec", "requirement_trace", "engineering_design", "report_scope",
                       "report_architecture", "report_tests", "report_review", "report_delivery",
                       "benchmark_direct_spec"),
 }

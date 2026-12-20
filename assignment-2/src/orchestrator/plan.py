@@ -36,6 +36,13 @@ def validate_plan(plan: dict[str, Any]) -> None:
     if len(declared) != len(set(declared)):
         raise PlanError("requirement_ids 中存在重复编号")
 
+    specification = plan.get("specification")
+    source = None
+    if isinstance(specification, str) and specification.lstrip("\ufeff \r\n\t").startswith("{"):
+        from .contracts import parse_design_spec
+        source = parse_design_spec(specification)
+        if set(declared) != {r["id"] for r in source["requirements"]}:
+            raise PlanError("需求集合与基线不一致")
     by_id: dict[str, dict[str, Any]] = {}
     for index, task in enumerate(tasks):
         if not isinstance(task, dict):
@@ -54,6 +61,25 @@ def validate_plan(plan: dict[str, Any]) -> None:
                 raise PlanError(f"{task_id} 的 {key} 必须是列表")
         if task["type"] not in {"code", "test", "doc", "research", "human"}:
             raise PlanError(f"{task_id} 的任务类型不支持：{task['type']}")
+        if source:
+            refs = task["requirements"]
+            if not refs or not all(isinstance(x, str) and x in declared for x in refs):
+                raise PlanError(f"{task_id} 缺少有效来源需求")
+            modules = [m["id"] for m in source["modules"] if set(refs).intersection(m["requirement_ids"])]
+            conditions = {"AC-" + r["id"]: r["acceptance"] for r in source["requirements"] if r["id"] in refs}
+            selected = task.setdefault("module_ids", modules)
+            if not isinstance(selected, list) or not all(
+                isinstance(key, str) and key in modules for key in selected
+            ):
+                raise PlanError(f"{task_id} 的 module_ids 与设计规格不符")
+            for ref in refs:
+                owners = {m["id"] for m in source["modules"] if ref in m["requirement_ids"]}
+                if owners and owners.isdisjoint(selected):
+                    raise PlanError(f"{task_id} 的模块未承接 {ref}")
+            for key, expected in (("test_requirements", conditions),
+                                  ("acceptance_ids", list(conditions))):
+                if task.setdefault(key, expected) != expected:
+                    raise PlanError(f"{task_id} 的 {key} 与设计规格不符")
         if not task["acceptance"]:
             raise PlanError(f"{task_id} 必须声明验收条件")
         if not task["outputs"]:

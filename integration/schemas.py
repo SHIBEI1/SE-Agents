@@ -7,7 +7,7 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
-from integration.planning import Engineering
+from integration.planning import Engineering, VerificationCase
 
 Role = Literal["pm", "user", "tech", "devil"]
 ROLES: tuple[Role, ...] = ("pm", "user", "tech", "devil")
@@ -70,7 +70,8 @@ class RunConfig(Record):
     funnel_target: int = Field(default=8, ge=1, le=8)
     max_issue_revisions: int = Field(default=2, ge=1, le=6)
     max_option_revisions: int = Field(default=2, ge=0, le=6)
-    max_scope_repairs: int = Field(default=1, ge=0, le=3)
+    scope_patch_tokens: int = Field(default=8192, ge=1, le=32000)
+    max_scope_repairs: int = Field(default=2, ge=0, le=3)
     max_reopens: int = Field(default=2, ge=0, le=5)
 
     decision_policy: bool = Field(default=False, exclude_if=lambda value: not value)
@@ -572,6 +573,7 @@ class RequirementLink(Record):
 
 
 class RequirementTrace(Record):
+    source_hash: str = Field(default="", exclude_if=lambda value: not value)
     spec_hash: str
     links: list[RequirementLink]
     unresolved_conditions: dict[str, str] = Field(default_factory=dict)
@@ -641,6 +643,29 @@ class ScopeDraft(Record):
     tradeoffs: list[ProductTradeoff] = Field(max_length=5)
 
 
+class ScopeBaseline(Record, frozen=True):
+    baseline_id: str
+    version: int
+    scope_hash: str
+    frozen_option: str
+    frozen_version: int
+    required_features: tuple[tuple[str, str], ...]
+    excluded_features: tuple[tuple[str, str], ...]
+    deferred_features: tuple[tuple[str, str], ...]
+    decision_refs: tuple[str, ...]
+
+
+class ValidationIssue(Record):
+    code: str
+    severity: Literal["scope", "core", "note"]
+    artifact_type: str
+    description: str
+    field_path: str = ""
+    feature_id: str = ""
+    repair_action: str = ""
+    blocking: bool = True
+
+
 class FunnelSnapshot(Record):
     stage: str
     round: int
@@ -651,6 +676,8 @@ class FunnelSnapshot(Record):
     decision_ref: str
     timestamp: float
     features: dict[str, list[str]]
+    scope_hash: str = Field(default="", exclude_if=lambda v: not v)
+    registry_hash: str = Field(default="", exclude_if=lambda v: not v)
     negotiation_round: int
     score_round: int
 
@@ -671,7 +698,18 @@ class FunnelState(Record):
     excluded_features: list[ShortText] = Field(default_factory=list)
     direction_frozen: bool = False
     scope_frozen: bool = False
+    baseline: ScopeBaseline | None = Field(default=None, exclude_if=lambda v: v is None)
+    pending_draft: dict | None = None
+    legacy_documents: list[str] = Field(default_factory=list)
+    spec_status: Literal["DRAFT", "VALIDATING", "FROZEN", "FROZEN_WITH_NOTES", "BLOCKED"] = "DRAFT"
+    issues: list[ValidationIssue] = Field(default_factory=list)
+
+    @property
+    def scope_status(self):
+        return "FROZEN" if self.scope_frozen and self.baseline else "DRAFT"
+
     stage_snapshots: list[FunnelSnapshot] = Field(default_factory=list)
+    feature_registry: dict[str, dict] = Field(default_factory=dict, exclude_if=lambda v: not v)
     scope_draft: ScopeDraft | None = None
     reopen_history: list[dict] = Field(default_factory=list)
     repairs: list[dict] = Field(default_factory=list)
@@ -761,6 +799,8 @@ class DesignProbe(Record):
 
 
 class TechnicalReport(Record):
+    scope_hash: str = Field(default="", exclude_if=lambda v: not v)
+    test_cases: list[VerificationCase] = Field(default_factory=list, exclude_if=lambda v: not v)
     model: ShortText
     sections: dict[str, str]
 

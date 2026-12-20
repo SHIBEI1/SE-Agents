@@ -167,7 +167,17 @@ class Store:
             row = db.execute("SELECT * FROM runs WHERE id=?", (run_id,)).fetchone()
         if row is None:
             raise ValueError("找不到该任务。")
-        return dict(row)
+        run = dict(row)
+        run["execution_status"] = {
+            "waiting_input": "WAITING_HUMAN", "partial": "PAUSED", "interrupted": "PAUSED",
+            "completed": "COMPLETED", "failed": "FAILED", "cancelled": "CANCELLED",
+        }.get(run["status"], "RUNNING")
+        if run["status"] == "partial":
+            board = self.board(run_id, run["revision"])
+            f = board.deliberation.funnel_state if board.deliberation else None
+            if f and any(issue.blocking for issue in f.issues) and not board.deliberation.pause:
+                run["execution_status"] = "FAILED"
+        return run
 
     def list_runs(self) -> list[dict]:
         with self.connect() as db:

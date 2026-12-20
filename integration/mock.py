@@ -126,6 +126,33 @@ def mock_semantic(payload: dict) -> dict:
     return {"relations": rows}
 
 
+def example_acceptance(name):
+    examples = {
+        "浏览与筛选": "Given 目录中有开放和关闭的空间 When 筛选开放 Then 列表只含开放空间",
+        "查看来源和更新时间": "Given 记录来源为校方、更新时间为九点 When 查看记录 Then 显示校方和九点",
+        "提交纠错反馈": "Given 已选空间 A When 提交纠错文字 B Then 反馈记录包含空间 A 和原文 B",
+        "同步公开状态": "Given 公开来源中 A 为开放 When 同步 Then A 的本地状态为开放",
+        "统一查询与操作入口": "Given 入口已打开 When 查询 A Then 可在该入口看到 A 的可用操作",
+        "收集请求": "Given 请求正文为 A When 提交 Then 收件记录包含原文 A",
+        "人工响应": "Given 已收到请求 A When 人工回复 B Then A 的回复内容为 B",
+        "记录需求与响应时间": "Given 请求 A 在九点收到回复 When 查看 A Then 响应时间显示九点",
+        "订阅条件": "Given 用户选择条目 A When 保存订阅 Then 订阅条件显示 A",
+        "状态变更提醒": "Given 已订阅 A When A 由关闭变为开放 Then 提醒包含 A 和开放状态",
+        "每日摘要": "Given 当日 A 变为开放 When 查看当日摘要 Then 摘要包含 A 的开放状态",
+        "提交观察": "Given 观察内容为 A When 提交 Then 观察记录包含 A",
+        "核对时间": "Given 观察记录时间为九点 When 核对记录 Then 显示九点",
+        "纠错反馈": "Given 记录 A When 提交纠错 B Then 反馈中关联 A 和 B",
+        "保存清单": "Given 清单含 A When 保存并重新打开 Then 清单仍包含 A",
+        "离线筛选": "Given 已缓存开放和关闭记录 When 断网筛选开放 Then 只显示缓存中的开放记录",
+        "导出记录": "Given 记录 A When 导出 Then 导出内容包含 A 的原始字段",
+        "时段对比": "Given 两个时段分别有一条和两条记录 When 比较 Then 分别显示一条和两条",
+        "标注样本量": "Given 数据含两条样本 When 查看统计 Then 标注样本量为二",
+        "自定义图表": "Given 有两个时段 When 选择第一个时段 Then 图表只展示第一个时段的数据",
+        "收藏": "Given 记录 A 未收藏 When 收藏 A Then 收藏列表包含 A",
+    }
+    return examples.get(name, f"验证缺口：{name} 的输入和预期状态尚待确认")
+
+
 def scope_reply(task, payload):
     scope = payload["funnel"]
     if task == "scope_refine":
@@ -148,17 +175,35 @@ def scope_reply(task, payload):
     if not scope.get("scope_frozen"):
         return None
     items = scope["requirements"]
+    aliases = scope.get("aliases", {})
+
+    def condition(ref, name):
+        return example_acceptance(next(iter(aliases.get(ref, [])), name))
     prose = ("用户按首版需求发起操作，系统核对输入并返回带来源的结果。失败时给出错误原因，"
              "用户可以更正后重试。验收时核对返回内容和原始记录一致，异常输入不能修改原记录。") * 3
     if task == "requirements_spec":
         return {"title": payload["候选方案及版本"]["title"], "overview": payload["想法"],
                 "requirements": [{"id": ref, "description": name, "priority": "Must",
-                                  "acceptance": f"执行{name}，核对返回结果与样例数据一致。"}
+                                  "acceptance": condition(ref, name),
+                                  "verification_gaps": ["缺少开放状态字段时的筛选行为待确认"]
+                                  if "浏览与筛选" in [name, *aliases.get(ref, [])] else []}
                                  for ref, name in items.items()],
                 "modules": [{"id": "M1", "name": "首版服务", "responsibility": "处理已确认功能",
                              "requirement_ids": list(items)}]}
     if task == "engineering_design":
-        return payload["已确认需求"]
+        design = payload["已确认需求"]
+        browsers = [ref for ref, name in items.items()
+                    if "浏览与筛选" in [name, *aliases.get(ref, [])]]
+        if browsers:
+            design["entities"] = [{"id": "E1", "name": "空间", "module_id": "M1",
+                                   "fields": ["空间编号", "开放状态"]}]
+            design["interfaces"] = [{"id": "IF1", "name": "筛选空间", "source_module": "M1",
+                                     "contract": "输入开放状态，返回匹配的空间编号与状态"}]
+            design["flows"] = [{"id": "FLOW1", "requirement_id": ref, "module_ids": ["M1"],
+                                "entity_ids": ["E1"], "interface_ids": ["IF1"],
+                                "steps": ["选择开放状态", "查询空间", "显示匹配记录"]}
+                               for ref in browsers]
+        return design
     if task in {"report_review", "plan_review"}:
         return {"findings": []}
     if task == "report_scope":
@@ -166,28 +211,49 @@ def scope_reply(task, payload):
                 "assumptions": [{"topic": "数据", "recommendation": "使用样例",
                                  "rationale": "验证", "verify": "核对记录", "alternative": "导入"}],
                 "requirements": [{"id": ref, "priority": "必须", "actor": "用户",
-                                  "behavior": name, "acceptance": f"执行{name}后结果与样例一致"}
+                                  "behavior": name, "acceptance": condition(ref, name)}
                                  for ref, name in items.items()]}
     if task == "report_architecture":
         return {"content": prose}
     if task == "report_delivery":
         return {"sections": dict.fromkeys(payload["目录"], prose)}
     if task == "report_tests":
-        return {"tests": [{"requirements": list(items), "scenario": case,
-                           "action": "提交样例", "expected": "与预期一致"}
-                          for case in ("正常", "空记录", "缺失字段", "重复", "超时")]}
+        return {"tests": [{"requirements": [ref], "scenario": m[1], "action": m[2], "expected": m[3]}
+                          for ref, name in items.items()
+                          if (m := re.fullmatch(r"Given (.+) When (.+) Then (.+)", condition(ref, name)))]}
     if task == "task_decompose":
+        cases = []
+        for ref, check in payload["验收映射"].items():
+            match = re.fullmatch(r"Given (.+) When (.+) Then (.+)", check["condition"])
+            if match:
+                cases.append(dict(id="TC-" + ref, acceptance_id=check["id"],
+                                  given=match[1], when=match[2], then=match[3]))
         return {"tasks": [
             {"id": kind, "title": title, "kind": kind, "owner": "开发组", "requirement_ids": list(items),
              "module_ids": [m["id"] for m in payload["设计规格"]["modules"]],
              "depends_on": [] if kind == "code" else ["code"], "deliverables": [kind + ".py"],
-             "done_criteria": ["逐条核对首版验收结果"], "estimate_hours": 2, "priority": "Must"}
+             "test_cases": cases if kind == "test" else [],
+             "done_criteria": [v["condition"] for v in payload["验收映射"].values()][:16], "estimate_hours": 2, "priority": "Must"}
             for kind, title in (("code", "实现首版"), ("test", "验收首版"))
         ], "rationale": "按已确认的需求编号实现并验收。"}
     return None
 
 
 def mock_reply(task: str, role: str, payload: dict) -> dict:
+    if task == "scope_repair":
+        if "chapter" in payload:
+            return {"content": "。".join(
+                f"{key} 的{name}沿用已确认的验收条件，输入无效时拒绝请求并返回错误原因。"
+                "测试对照输入记录和返回字段，验证请求失败后原记录不变，重试不会重复写入。"
+                for key, name in payload["features"].items()
+            )}
+        return {"modules": [
+            {"id": "MOD-" + ref, "name": name, "responsibility": "校验输入并执行" + name,
+             "requirement_ids": [ref]} for ref, name in payload.get("modules_needed", {}).items()
+        ], "requirements": [
+            {"id": ref, "description": name, "priority": "Must", "acceptance": example_acceptance(name)}
+            for ref, name in payload.get("targets", {}).items()
+        ]}
     if payload.get("funnel") and (answer := scope_reply(task, payload)) is not None:
         return answer
     # 正常完整流程（无对照实验标志）走到任务一末端也会调用 requirements_spec。

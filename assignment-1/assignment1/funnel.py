@@ -8,7 +8,15 @@ from collections import Counter
 from assignment1 import exploration, scope_contract
 from assignment1.convergence import candidate_deliberation, unresolved
 from assignment1.options import constraints, normalized
-from integration.schemas import Blackboard, FunnelSnapshot, FunnelState, ScopeDraft, digest
+from integration.schemas import (
+    Blackboard,
+    FunnelSnapshot,
+    FunnelState,
+    ScopeBaseline,
+    ScopeDraft,
+    ValidationIssue,
+    digest,
+)
 
 BUCKETS = ("required_features", "excluded_features", "deferred_features")
 TECHNICAL = re.compile(
@@ -30,6 +38,47 @@ def features(f: FunnelState) -> dict:
     return {field: list(getattr(f, field)) for field in BUCKETS}
 
 
+def registry(f):
+    # Existing snapshots used a name digest. Allocate it once, keeping retired IDs reserved.
+    records = {key: dict(row) for key, row in f.feature_registry.items()}
+    for name in sum(features(f).values(), []):
+        if any(row["name"] == name and not row["retired"] for row in records.values()):
+            continue
+        key = feature_id(name)
+        if key in records:
+            key = "F" + digest([name, sorted(records)])[:16]
+        if key in records:
+            raise ValueError("功能编号冲突")
+        records[key] = dict(name=name, retired=False, parents=[], aliases=[])
+    return records
+
+
+def identities(f):
+    return {row["name"]: key for key, row in registry(f).items() if not row["retired"]}
+
+
+def make_baseline(board):
+    f = state(board)
+    ids = identities(f)
+    data = {key: tuple((ids[name], name) for name in getattr(f, key)) for key in BUCKETS}
+    data.update(version=sum(s.scope_frozen for s in f.stage_snapshots),
+                frozen_option=board.deliberation.frozen_option,
+                frozen_version=f.stage_snapshots[-1].versions[board.deliberation.frozen_option],
+                decision_refs=tuple(s.decision_ref for s in f.stage_snapshots))
+    key = digest(data)
+    return ScopeBaseline(**data, scope_hash=key, baseline_id="H3-" + key[:16])
+
+
+def seal(board):
+    f = state(board)
+    f.baseline = make_baseline(board)
+    f.stage_snapshots[-1].scope_hash = f.baseline.scope_hash
+    f.spec_status = "DRAFT"
+    f.issues.clear()
+    f.pending_draft = None
+    f.legacy_documents.clear()
+
+
 def context(board: Blackboard) -> dict:
     f = state(board)
     if not f:
@@ -45,12 +94,17 @@ def context(board: Blackboard) -> dict:
         "scope_frozen": f.scope_frozen,
     }
     if f.scope_frozen:
+        if f.baseline:
+            result["scope_hash"] = f.baseline.scope_hash
         result["title"] = next(
             x.title for x in board.options if x.id == board.deliberation.frozen_option
         )
-        result["requirements"] = {feature_id(x): x for x in f.required_features}
+        ids = identities(f)
+        result["aliases"] = {ref: row["aliases"] for ref, row in registry(f).items()
+                             if row["aliases"] and row["name"] in f.required_features}
+        result["requirements"] = {ids[x]: x for x in f.required_features}
         result["out_of_scope"] = {
-            feature_id(x): x for x in f.excluded_features + f.deferred_features
+            ids[x]: x for x in f.excluded_features + f.deferred_features
         }
         result["rule"] = (
             "设计规格标题原样使用 funnel.title。每项首版功能对应一项 Must 需求，逐字复制 requirements 的键和功能名作为 id 和 description，验收写出可观察结果。不得新增需求。"
@@ -167,6 +221,8 @@ def directions(board, target):
 def snapshot(board, decision, stage):
     ledger = board.deliberation
     f = state(board)
+    if f.scope_frozen:
+        f.feature_registry = registry(f)
     f.current_stage = stage
     f.decision_refs.append(decision.id)
     f.stage_snapshots.append(
@@ -180,10 +236,15 @@ def snapshot(board, decision, stage):
             scope_frozen=f.scope_frozen,
             decision_ref=decision.id,
             features=features(f),
+            registry_hash=digest(f.feature_registry) if f.scope_frozen else "",
             negotiation_round=ledger.negotiation_round,
             score_round=ledger.score_round,
         )
     )
+
+
+    if f.scope_frozen:
+        seal(board)
 
 
 def narrow(board, ids, decision, round_no):
@@ -225,8 +286,15 @@ def narrow(board, ids, decision, round_no):
     snapshot(board, decision, "compare" if round_no == 1 else "refine")
 
 
+class BaselineViolation(ValueError):
+    """The authenticated funnel snapshots and the working state no longer agree."""
+
+
 def guard(board):
     f = state(board)
+    if f and f.scope_frozen and (not f.stage_snapshots or
+                                 board.deliberation.frozen_option not in f.stage_snapshots[-1].versions):
+        raise BaselineViolation("缺少冻结快照")
     if not f or not f.stage_snapshots:
         return
     active = set(f.active_candidates)
@@ -240,7 +308,7 @@ def guard(board):
             for x in f.reopen_history
         )
         if not approved and not set(snap.active_candidates) <= prior:
-            raise ValueError("候选历史不是单调子集")
+            raise BaselineViolation("候选历史不是单调子集")
         prior = set(snap.active_candidates)
     live = {x.id for x in board.options if x.status not in {"merged", "superseded", "rejected"}}
     if (
@@ -251,23 +319,42 @@ def guard(board):
         or active.intersection(f.eliminated_candidates)
         or {x.id for x in board.options} != set(f.initial_candidates)
     ):
-        raise ValueError("检测到未经批准的候选变化")
+        raise BaselineViolation("检测到未经批准的候选变化")
     if f.direction_frozen:
         ledger = board.deliberation
         if active != {ledger.frozen_option}:
-            raise ValueError("产品方向发生变化")
+            raise BaselineViolation("产品方向发生变化")
         option = next(x for x in board.options if x.id == ledger.frozen_option)
         if option.version != ledger.frozen_version:
-            raise ValueError("方案版本与冻结记录不符")
+            raise BaselineViolation("方案版本与冻结记录不符")
     last = f.stage_snapshots[-1]
     if (
         f.scope_frozen != last.scope_frozen
         or f.direction_frozen != last.direction_frozen
         or features(f) != last.features
+        or (last.registry_hash and last.registry_hash != digest(f.feature_registry))
+        or (not last.registry_hash and bool(f.feature_registry))
         or len(active) != len(f.active_candidates)
         or set(f.eliminated_candidates) != set(f.initial_candidates) - active
     ):
-        raise ValueError("功能范围未经批准发生变化")
+        raise BaselineViolation("功能范围未经批准发生变化")
+
+    if f.scope_frozen:
+        if not {s.decision_ref for s in f.stage_snapshots} <= set(f.decision_refs):
+            raise BaselineViolation("冻结基线决策引用变化")
+        if not f.required_features or not set(f.decision_refs) <= {d.id for d in board.decisions}:
+            raise BaselineViolation("冻结基线缺失功能或决策")
+        if not last.scope_hash and f.baseline is None and "baseline" not in f.model_fields_set:
+            seal(board)
+            if board.engineering:
+                for doc in (board.engineering.requirements, board.engineering.design,
+                            board.engineering.plan, board.technical_report):
+                    if doc and not doc.scope_hash:
+                        f.legacy_documents.append(digest(doc.model_dump()))
+                if board.engineering.requirements_approval:
+                    f.spec_status = "FROZEN_WITH_NOTES"
+        if f.baseline != make_baseline(board) or last.scope_hash != f.baseline.scope_hash:
+            raise BaselineViolation("冻结基线未经批准发生变化")
 
 
 def product_question(item):
@@ -441,6 +528,8 @@ def outside_scope_mention(part, label):
     term = normalized(label)
     for match in re.finditer(re.escape(term), text):
         prefix = text[:match.start()]
+        if re.search(r"(?:后续版本|未来版本|下个版本|二期|未来规划|v2)(?:再|将|考虑|计划|支持|实现|提供|新增|开发|引入|加入|可)*$", prefix):
+            continue
         actions = list(re.finditer(
             r"(?:不|不得|禁止|无需)(?:再|直接|额外|强制)?(?:新增|引入|包含|纳入|支持|提供|实现|开发|启用|含|做)|禁止|不得|无需|"
             r"排除|延期|推迟|后续版本|暂缓|新增|引入|纳入|支持|提供|实现|开发|启用|必须|改为|但是|而是",
@@ -455,10 +544,14 @@ def outside_scope_mention(part, label):
 
 
 def validate_text(board, surfaces):
-    validate_scope_text(features(state(board)), constraints(board), surfaces)
+    f = state(board)
+    for location, text in surfaces:
+        validate_scope_text(features(f), constraints(board), [(location, text)], identities(f))
+        if restricted(board, text):
+            raise ValueError(f"{location} 引用非首版功能或历史别名")
 
 
-def validate_scope_text(scope, hard_constraints, surfaces):
+def validate_scope_text(scope, hard_constraints, surfaces, ids=None):
     for location, text in surfaces:
         for ref, rule in hard_constraints.items():
             # Numeric caps with an explicit unit. Match the same subject only.
@@ -479,11 +572,17 @@ def validate_scope_text(scope, hard_constraints, surfaces):
                 if float(found[1]) < float(value) if lower else float(found[1]) > float(value):
                     raise ValueError(f"{location} 违反硬约束 {ref} {rule}")
         for label in scope["excluded_features"] + scope["deferred_features"]:
-            if feature_id(label) in text:
-                raise ValueError(f"{location} 引用非首版功能编号 {feature_id(label)}")
+            if (ref := ids[label] if ids else feature_id(label)) in text:
+                raise ValueError(f"{location} 引用非首版功能编号 {ref}")
             for part in re.split(r"[。；;！？!?，,\n]", text):
                 if outside_scope_mention(part, label):
                     raise ValueError(f"{location} 引入非首版功能 {label}")
+
+
+def bound(f, doc):
+    return doc.scope_hash == f.baseline.scope_hash or (
+        not doc.scope_hash and digest(doc.model_dump()) in f.legacy_documents
+    )
 
 
 def validate_spec(board, spec, *, final=True):
@@ -492,6 +591,8 @@ def validate_spec(board, spec, *, final=True):
         return
     guard(board)
     ledger = board.deliberation
+    if f.baseline and not bound(f, spec):
+        raise ValueError("文档范围版本不一致")
     if (
         not f.scope_frozen
         or not board.proposal
@@ -532,54 +633,144 @@ def validate_spec(board, spec, *, final=True):
         ],
     )
     scope_contract.validate_content(board, spec)
+    if final:
+        from assignment1.traceability import decision_snapshot
+        if spec.decision_context != decision_snapshot(board, current):
+            raise ValueError("签署决策、需求或约束与当前规格不一致")
+
+
+def record_issue(board, stage, code, description, *, feature="", path="", severity="core", action=""):
+    issue = ValidationIssue(code=code, severity=severity, artifact_type=stage, feature_id=feature,
+                            field_path=path, description=description, repair_action=action,
+                            blocking=severity != "note")
+    if issue not in state(board).issues:
+        state(board).issues.append(issue)
+    return issue
+
+
+def restricted(board, text):
+    f = state(board)
+    records = registry(f)
+    allowed = dict(f.baseline.required_features) if f.baseline else set(identities(f).values())
+    if any(ref not in allowed for ref in re.findall(r"F[a-f0-9]{10,16}(?![a-f0-9])", text)):
+        return True
+    for label, ref in identities(f).items():
+        if label in f.required_features:
+            continue
+        terms = [label, *records[ref]["aliases"], *scope_contract.scope_terms(label)]
+        if normalized(label) in {"ai推荐", "ai推荐功能", "智能推荐"}:
+            terms.extend(["智能推荐", "AI推荐", "个性化推荐"])
+        if normalized(label) in {"预约", "预约功能", "在线预约", "自动预约"} and not any("预约" in name for name in f.required_features):
+            terms.extend(["预约", "预订", "预定座位"])
+        if ref in text or any(outside_scope_mention(part, term) for term in terms if term
+                              for part in re.split(r"[。；;！？!?，,\n]", text)):
+            return True
+    return False
+
+
+def clean_text(board, text):
+    return "".join(part for part in re.findall(r"[^。；;！？!?，,\n]+[。；;！？!?，,\n]*", text)
+                   if not restricted(board, part)).strip()
+
+
+def scoped_input(board, source):
+    scope = context(board)
+    references = {k: source[k] for k in ("已确认设计决策", "关联证据", "当前方案的人工裁决",
+                                         "重大裁决落实规则", "硬约束原文") if k in source}
+    references.update(board.design_reference_context())
+    return {
+        "想法": clean_text(board, board.idea) or scope["title"],
+        "候选方案及版本": {"title": scope["title"], "id": scope["option_id"], "version": scope["version"]},
+        "唯一首版骨架": scope["requirements"],
+        "仅供实现参考，不得增加功能": references,
+        "仅作风险，不得转为需求": [source["待验证条件"], source["关联异议"], board.proposal_review_issues],
+        "修改意见": board.engineering.feedback,
+    }
+
+
+def dependency_conflict(board, spec):
+    surfaces = [*scope_contract.spec_sections(spec), *(("约束", v) for v in spec.constraints)]
+    for path, text in surfaces:
+        for sentence in re.split(r"[。；;\n]", text):
+            if restricted(board, sentence) and re.search(
+                r"无(?:法替代|替代(?:方案|实现)?)|唯一(?:依赖|路径|途径)|必须依赖|只能依赖|不可替代", sentence
+            ):
+                return path, sentence
+    return None
+
+
+def normalize_rows(board, spec, signed=None):
+    required = context(board)["requirements"]
+    inverse = {name: ref for ref, name in required.items()}
+    revised = spec.model_copy(deep=True)
+    rows, rebound = {}, {}
+    for row in revised.requirements:
+        ref = inverse.get(row.description)
+        if ref and ref not in rows and (row.id == ref or row.id not in required):
+            if row.id != ref:
+                rebound[row.id] = ref
+            row.id, row.priority = ref, "Must"
+            rows[ref] = row
+    if signed:
+        rows = {r.id: r.model_copy(deep=True) for r in signed.requirements}
+    revised.requirements = [rows[k] for k in required if k in rows]
+    revised.title = context(board)["title"]
+    revised.overview = clean_text(board, revised.overview) or "、".join(required.values())[:1200]
+    revised.assumptions = [v for x in revised.assumptions if (v := clean_text(board, x))]
+    revised.constraints = [v for x in revised.constraints if (v := clean_text(board, x))]
+    for module in revised.modules:
+        module.requirement_ids = list(dict.fromkeys(rebound.get(k, k) for k in module.requirement_ids
+                                                    if rebound.get(k, k) in required))
+        module.responsibility = clean_text(board, module.responsibility)
+    revised.modules = [m for m in revised.modules if m.requirement_ids and m.responsibility
+                       and not restricted(board, m.name)]
+    if signed:
+        revised.constraints = list(dict.fromkeys([*signed.constraints, *revised.constraints]))
+        for original in signed.modules:
+            uncovered = set(original.requirement_ids) - {k for m in revised.modules for k in m.requirement_ids}
+            if uncovered:
+                existing = next((m for m in revised.modules if m.id == original.id), None)
+                if not existing:
+                    revised.modules.append(original.model_copy(deep=True))
+                elif (existing.name, existing.responsibility) == (original.name, original.responsibility):
+                    existing.requirement_ids.extend(sorted(uncovered))
+    modules = {m.id for m in revised.modules}
+    revised.interfaces = [i for i in revised.interfaces if i.source_module in modules
+                          and i.target_module in modules | {None} and not restricted(board, i.name+"。"+i.contract)]
+    revised.entities = [e for e in revised.entities if e.module_id in modules
+                        and not restricted(board, "。".join([e.name, *e.fields]))]
+    for flow in revised.flows:
+        flow.requirement_id = rebound.get(flow.requirement_id, flow.requirement_id)
+    revised.flows = [v for v in revised.flows if v.requirement_id in required and set(v.module_ids) <= modules
+                     and set(v.interface_ids) <= {i.id for i in revised.interfaces}
+                     and set(v.entity_ids) <= {e.id for e in revised.entities}
+                     and not restricted(board, "。".join(v.steps))]
+    return revised, rebound
 
 
 def local_repair(board, spec, limit, stage):
     """Restore only missing rows, map their modules and retain all unrelated content."""
-    from integration.planning import DesignModule, SpecRequirement
+    from integration.planning import DesignSpecification, fingerprint
 
     f = state(board)
     required = context(board)["requirements"]
-    missing = required.keys() - {x.id for x in spec.requirements}
+    spec = spec.model_copy(update={"scope_hash": f.baseline.scope_hash})
     baseline = board.engineering.requirements if stage == "engineering_design" else None
-    if len(f.repairs) >= limit:
+    if not limit:
         return spec
-    revised = spec.model_copy(deep=True)
-    # Rebind an otherwise exact name when a model used R01 instead of its frozen ID.
-    inverse = {name: ref for ref, name in required.items()}
-    rebound = {}
-    for item in revised.requirements:
-        ref = inverse.get(item.description)
-        if ref in missing and item.id not in required and item.priority == "Must":
-            rebound[item.id] = ref
-            item.id = ref
-            missing = missing - {ref}
-    for module in revised.modules:
-        module.requirement_ids = [rebound.get(ref, ref) for ref in module.requirement_ids]
-    if not missing and not rebound:
-        return spec
-    for ref in sorted(missing):
-        name = required[ref]
-        restored = (
-            next(x for x in baseline.requirements if x.id == ref)
-            if baseline
-            else SpecRequirement(
-                id=ref,
-                description=name,
-                priority="Must",
-                acceptance=f"用户完成「{name}」后可查看操作结果，失败时显示失败原因。",
-            )
-        )
-        revised.requirements.append(restored)
-        if not any(ref in m.requirement_ids for m in revised.modules):
-            revised.modules.append(
-                DesignModule(id="M" + ref, name=name, responsibility=name, requirement_ids=[ref])
-            )
-    if baseline:
-        order = {x.id: i for i, x in enumerate(baseline.requirements)}
-        revised.requirements.sort(key=lambda x: order.get(x.id, 100))
-    f.repairs.append({"stage": stage, "restored": sorted(missing), "rebound": rebound})
-    return type(spec).model_validate(revised.model_dump())
+    if baseline and board.engineering.requirements_approval != fingerprint(baseline):
+        raise ValueError("未确认的需求不能用于修复")
+    if conflict := dependency_conflict(board, spec):
+        raise ValueError(f"{conflict[0]} 存在排除项依赖：{conflict[1]}")
+    revised, rebound = normalize_rows(board, spec, baseline)
+    missing = required.keys() - {r.id for r in revised.requirements}
+    if missing:
+        for ref in sorted(missing):
+            record_issue(board, stage, "MISSING_REQUIRED", "验收缺口", feature=ref, path="requirements")
+        raise ValueError(f"验收缺口：{sorted(missing)} 缺少可核对的验收行为")
+    if revised.model_dump() != spec.model_dump():
+        f.repairs.append({"stage": stage, "rebound": rebound, "action": "normalize"})
+    return DesignSpecification.model_validate(revised.model_dump())
 
 
 REOPEN_CAUSES = {
@@ -622,9 +813,35 @@ def change_request(board, change, limit):
         or not 4 <= len(evidence.strip()) <= 1200
     ):
         raise ValueError("需要允许的变更原因和明确证据")
+    guard(board)
     key = change.get("target")
     name = change.get("name")
-    if key == "direction":
+    extra = {}
+    if key in ("rename", "split", "merge", "delete"):
+        old, new = change.get("sources"), change.get("names", [])
+        if not isinstance(old, list) or not isinstance(new, list) or not old or any(
+            not isinstance(x, str) or x not in f.required_features for x in old
+        ) or len(set(old)) != len(old):
+            raise ValueError("请选择当前首版的来源功能")
+        if (len(old) > 1) != (key == "merge") or (
+            len(new) < 2 if key == "split" else len(new) != int(key != "delete")
+        ):
+            raise ValueError("变更的来源与目标数量不符")
+        updated = features(f)
+        updated["required_features"] = [x for x in f.required_features if x not in old] + new
+        check_lists(updated)
+        if not 1 <= len(updated["required_features"]) <= 32 or any(
+            x.strip() != x or x in old for x in new
+        ):
+            raise ValueError("请保留 1 到 32 项功能且新名称不能与来源相同")
+        validate_text(board, [("范围变更", x) for x in new])
+        if any(normalized(label) in normalized(x)
+               for x in new for label in scope_contract.exclusions(board).values()):
+            raise ValueError("不得绕过用户排除的范围")
+        extra = dict(sources=old, names=new, source_ids=[identities(f)[x] for x in old])
+        name = "、".join(old) + " → " + ("、".join(new) or "删除")
+        affected = [s.decision_ref for s in f.stage_snapshots if s.round == 3]
+    elif key == "direction":
         if not isinstance(name, str) or name not in reopen_targets(board):
             raise ValueError("只能明确改选首轮保留且已评审可行的方向")
         affected = [s.decision_ref for s in f.stage_snapshots if s.round >= 2]
@@ -655,6 +872,7 @@ def change_request(board, change, limit):
         "evidence": evidence,
         "target": key,
         "name": name,
+        **extra,
         "affected": affected,
         "before": features(f),
         "direction": board.deliberation.frozen_option,
@@ -664,6 +882,10 @@ def change_request(board, change, limit):
 def apply_change(board, request, record):
     ledger = board.deliberation
     f = state(board)
+    if record.kind != "funnel_reopen" or record.actor != "human":
+        raise ValueError("变更需要人工批准")
+    if request != change_request(board, request, len(f.reopen_history) + 1):
+        raise ValueError("范围变更与当前版本不一致")
     approved = record.value["approve"]
     f.reopen_history.append(
         {
@@ -676,7 +898,24 @@ def apply_change(board, request, record):
     if not approved:
         return
     name, target = request["name"], request["target"]
-    if target == "direction":
+    if "source_ids" in request:
+        records = registry(f)
+        for ref in request["source_ids"]:
+            row = records[ref]
+            if target == "rename":
+                row["aliases"] = [*row["aliases"], row["name"]]
+                row["name"] = request["names"][0]
+            else:
+                row["retired"] = True
+        f.feature_registry = records
+        f.required_features = [x for x in f.required_features if x not in request["sources"]] + request["names"]
+        records = registry(f)
+        new_ids = {row["name"]: key for key, row in records.items() if not row["retired"]}
+        if target != "rename":
+            for label in request["names"]:
+                records[new_ids[label]]["parents"] = list(request["source_ids"])
+        f.feature_registry = records
+    elif target == "direction":
         prior = next(x for x in board.options if x.id == ledger.frozen_option)
         winner = next(x for x in board.options if x.id == name)
         prior.status, prior.elimination_reason = "superseded", f"人工变更 {record.id}"

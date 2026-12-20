@@ -626,17 +626,26 @@ if (f := funnel.state(board)) and f.scope_frozen:
         if (len(f.reopen_history) < config.max_reopens and not board.deliberation.pause
                 and (run["status"] == "partial" or (request and request["kind"] in APPROVAL_QUESTIONS))):
             targets = {"required_features": "纳入首版", "deferred_features": "推迟", "excluded_features": "排除"}
+            edits = {"rename": "改名", "split": "拆分", "merge": "合并", "delete": "删除"}
+            targets.update(edits)
             alternatives = funnel.reopen_targets(board)
             if alternatives:
                 targets["direction"] = "改选已评审的方向"
             target = st.selectbox("最小变更范围", list(targets), format_func=targets.get)
             with st.form(f"change-{run_id}-{run['revision']}"):
-                name = (st.selectbox("改选方向", list(alternatives), format_func=alternatives.get)
+                extra = {}
+                if target in edits:
+                    sources = st.multiselect("来源功能", f.required_features)
+                    labels = "" if target == "delete" else st.text_area("新功能名，每行一个")
+                    extra = dict(sources=sources, names=[x.strip() for x in labels.splitlines() if x.strip()])
+                    name = ""
+                else:
+                    name = (st.selectbox("改选方向", list(alternatives), format_func=alternatives.get)
                         if target == "direction" else st.text_input("单项功能名称", max_chars=120))
                 cause = st.selectbox("变更原因", list(funnel.REOPEN_CAUSES), format_func=funnel.REOPEN_CAUSES.get)
                 evidence = st.text_area("变更依据或用户新要求", max_chars=1200)
                 if st.form_submit_button("提交变更申请"):
-                    change = dict(revision=run["revision"], name=name, target=target, cause=cause, evidence=evidence)
+                    change = dict(revision=run["revision"], name=name, target=target, cause=cause, evidence=evidence, **extra)
                     try:
                         funnel.change_request(board, change, config.max_reopens)
                     except ValueError as exc:

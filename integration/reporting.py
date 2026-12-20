@@ -40,6 +40,7 @@ def export_json(board: Blackboard, config: RunConfig, run: dict, calls: list[dic
             "status": run["status"],
             "config": config.model_dump(),
             "blackboard": board.model_dump(),
+            "trace_matrix": acceptance.trace_matrix(board),
             "rankings": rules.rankings(board, config.weights),
             "calls": calls,
             "user_review": "not_reviewed" if not review else (
@@ -75,10 +76,22 @@ def export_design_spec(
             (m.id, m.name, m.responsibility, "、".join(m.requirement_ids)) for m in spec.modules
         ]),
     ]
+    gaps = [(r.id, gap) for r in spec.requirements for gap in r.verification_gaps]
+    if gaps:
+        sections.extend(["## 待确认的验收缺口", table(["需求", "问题"], gaps)])
     if spec.interfaces:
         sections.extend(["## 接口契约", table(["编号", "名称", "调用方", "被调用方", "约定"], [
             (i.id, i.name, i.source_module, i.target_module or "外部", i.contract)
             for i in spec.interfaces
+        ])])
+    if spec.entities:
+        sections.extend(["## 数据实体", table(["编号", "名称", "模块", "字段"], [
+            (e.id, e.name, e.module_id, "、".join(e.fields)) for e in spec.entities
+        ])])
+    if spec.flows:
+        sections.extend(["## 业务流程", table(["编号", "需求", "模块", "接口", "实体", "步骤"], [
+            (f.id, f.requirement_id, "、".join(f.module_ids), "、".join(f.interface_ids),
+             "、".join(f.entity_ids), " → ".join(f.steps)) for f in spec.flows
         ])])
     for title, items in (("约束", spec.constraints), ("待验证假设", spec.assumptions)):
         if items:
@@ -98,6 +111,10 @@ def export_design_spec(
             if values:
                 sections.extend([f"### {title}", table(["编号", "内容"], list(values.items()))])
     if deliberation and (f := deliberation.funnel_state) and f.scope_frozen:
+        if f.baseline:
+            sections.append(f"H3 范围版本 {f.baseline.version} · `{f.baseline.scope_hash}` · {f.spec_status}")
+            if f.spec_status == "BLOCKED":
+                sections.append("阻断草稿，不能用于交付。")
         sections.extend(["## 首版范围与人工决策", table(["范围", "内容"], [
             ("必需", "、".join(f.required_features)), ("排除", "、".join(f.excluded_features) or "无"),
             ("延期", "、".join(f.deferred_features) or "无"), ("决策引用", "、".join(f.decision_refs)),
@@ -150,15 +167,17 @@ def export_technical_report(board: Blackboard, name: str) -> str:
 def export_markdown(board: Blackboard, config: RunConfig, run: dict, calls: list[dict]) -> str:
     if board.engineering and board.engineering.plan and not board.project_build:
         return export_plan(board.engineering) + "\n\n" + acceptance.render_markdown(
-            board.engineering
+            board.engineering, board=board
         ) + "\n"
+    appendix = ("\n\n" + acceptance.render_markdown(board.engineering, board=board)
+                if board.engineering and (board.engineering.requirements or board.engineering.design) else "")
     if board.technical_report:
-        return export_technical_report(board, run["name"])
+        return export_technical_report(board, run["name"]) + appendix
     if board.engineering and board.engineering.design:
         spec = board.engineering.design
         return export_design_spec(
             spec, confirmed=bool(board.engineering.design_approval), deliberation=board.deliberation,
-        )
+        ) + appendix
     mode = "模拟演示" if config.mode == "mock" else config.model
     status = "可供用户审阅" if run["status"] == "completed" else "部分结果"
     lines = [
@@ -245,4 +264,6 @@ def export_markdown(board: Blackboard, config: RunConfig, run: dict, calls: list
     known = sum(row["tokens"] or 0 for row in calls)
     unknown = sum(row["tokens"] is None for row in calls)
     lines.append(f"请求 {len(calls)} 次，已知词元 {known} 个，用量未知请求 {unknown} 次。")
+    if appendix:
+        lines.append(appendix)
     return "\n\n".join(lines) + "\n"

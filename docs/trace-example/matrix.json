@@ -1,0 +1,604 @@
+{
+  "planned": true,
+  "rows": [
+    {
+      "acceptance_id": "AC-Fdc8e6c8117",
+      "test_cases": [
+        {
+          "id": "TC-Fdc8e6c8117",
+          "acceptance_id": "AC-Fdc8e6c8117",
+          "given": "目录中有开放和关闭的空间",
+          "when": "筛选开放",
+          "then": "列表只含开放空间",
+          "task_id": "test"
+        }
+      ],
+      "verification_gaps": [
+        "缺少开放状态字段时的筛选行为待确认"
+      ],
+      "flows": [
+        "FLOW1"
+      ],
+      "interfaces": [
+        "IF1"
+      ],
+      "entities": [
+        "E1"
+      ],
+      "source_ids": [
+        "USER-IDEA",
+        "ADR-001"
+      ],
+      "user_confirmed": false,
+      "requirement_id": "Fdc8e6c8117",
+      "priority": "Must",
+      "description": "浏览与筛选",
+      "acceptance": "Given 目录中有开放和关闭的空间 When 筛选开放 Then 列表只含开放空间",
+      "modules": [
+        "M1"
+      ],
+      "development_tasks": [
+        "code"
+      ],
+      "verification_tasks": [
+        {
+          "id": "test",
+          "kind": "test",
+          "status": "pending",
+          "status_label": "待开始"
+        }
+      ],
+      "verification_ids": [
+        "test"
+      ],
+      "state": "pending",
+      "state_label": "待验收",
+      "blocked_tasks": [],
+      "evidence": [],
+      "source_reason": "原始目标经方案选择与范围确认，冻结为「浏览与筛选」。",
+      "decision_ids": [
+        "ADR-001"
+      ],
+      "proposal_id": "OPT-001@1/r0",
+      "feature_id": "Fdc8e6c8117",
+      "scope_confirmed": true
+    },
+    {
+      "acceptance_id": "AC-Fc3a15a2bf0",
+      "test_cases": [
+        {
+          "id": "TC-Fc3a15a2bf0",
+          "acceptance_id": "AC-Fc3a15a2bf0",
+          "given": "记录来源为校方、更新时间为九点",
+          "when": "查看记录",
+          "then": "显示校方和九点",
+          "task_id": "test"
+        }
+      ],
+      "verification_gaps": [],
+      "flows": [],
+      "interfaces": [],
+      "entities": [],
+      "source_ids": [
+        "USER-IDEA",
+        "ADR-001"
+      ],
+      "user_confirmed": false,
+      "requirement_id": "Fc3a15a2bf0",
+      "priority": "Must",
+      "description": "查看来源和更新时间",
+      "acceptance": "Given 记录来源为校方、更新时间为九点 When 查看记录 Then 显示校方和九点",
+      "modules": [
+        "M1"
+      ],
+      "development_tasks": [
+        "code"
+      ],
+      "verification_tasks": [
+        {
+          "id": "test",
+          "kind": "test",
+          "status": "pending",
+          "status_label": "待开始"
+        }
+      ],
+      "verification_ids": [
+        "test"
+      ],
+      "state": "pending",
+      "state_label": "待验收",
+      "blocked_tasks": [],
+      "evidence": [],
+      "source_reason": "原始目标经方案选择与范围确认，冻结为「查看来源和更新时间」。",
+      "decision_ids": [
+        "ADR-001"
+      ],
+      "proposal_id": "OPT-001@1/r0",
+      "feature_id": "Fc3a15a2bf0",
+      "scope_confirmed": true
+    }
+  ],
+  "summary": {
+    "total": 2,
+    "verified": 0,
+    "in_progress": 0,
+    "pending": 2,
+    "failed": 0,
+    "blocked": 0,
+    "uncovered": 0
+  },
+  "gaps": [
+    "Fdc8e6c8117 缺少开放状态字段时的筛选行为待确认"
+  ],
+  "complete": false,
+  "stage": "plan",
+  "spec_hash": "20a4c893d490a5ca79c40b41b6803b85faac4e92da52aa43a3358a9c7b1d8a57",
+  "title": "轻量信息目录",
+  "overview": "查找校园开放自习空间，减少白跑",
+  "plan_hash": "1213ebbbd31ada02a70c20d00a2ab1b9a66eb93fd633f0042679fdb69e785ed5",
+  "signoffs": {
+    "pm": {
+      "verdict": "approve",
+      "reason": "范围、验证计划及未决事项已经列明。",
+      "condition_ids": []
+    },
+    "user": {
+      "verdict": "approve",
+      "reason": "范围、验证计划及未决事项已经列明。",
+      "condition_ids": []
+    },
+    "tech": {
+      "verdict": "approve",
+      "reason": "范围、验证计划及未决事项已经列明。",
+      "condition_ids": []
+    },
+    "devil": {
+      "verdict": "approve",
+      "reason": "范围、验证计划及未决事项已经列明。",
+      "condition_ids": []
+    }
+  },
+  "sources": {
+    "USER-IDEA": "查找校园开放自习空间，减少白跑"
+  },
+  "tasks": [
+    {
+      "id": "code",
+      "title": "实现首版",
+      "kind": "code",
+      "owner": "开发组",
+      "requirement_ids": [
+        "Fdc8e6c8117",
+        "Fc3a15a2bf0"
+      ],
+      "module_ids": [
+        "M1"
+      ],
+      "acceptance_ids": [
+        "AC-Fdc8e6c8117",
+        "AC-Fc3a15a2bf0"
+      ],
+      "depends_on": [],
+      "deliverables": [
+        "code.py"
+      ],
+      "done_criteria": [
+        "Given 目录中有开放和关闭的空间 When 筛选开放 Then 列表只含开放空间",
+        "Given 记录来源为校方、更新时间为九点 When 查看记录 Then 显示校方和九点"
+      ],
+      "estimate_hours": 2.0,
+      "priority": "Must"
+    },
+    {
+      "id": "test",
+      "title": "验收首版",
+      "kind": "test",
+      "owner": "开发组",
+      "requirement_ids": [
+        "Fdc8e6c8117",
+        "Fc3a15a2bf0"
+      ],
+      "module_ids": [
+        "M1"
+      ],
+      "acceptance_ids": [
+        "AC-Fdc8e6c8117",
+        "AC-Fc3a15a2bf0"
+      ],
+      "test_cases": [
+        {
+          "id": "TC-Fdc8e6c8117",
+          "acceptance_id": "AC-Fdc8e6c8117",
+          "given": "目录中有开放和关闭的空间",
+          "when": "筛选开放",
+          "then": "列表只含开放空间"
+        },
+        {
+          "id": "TC-Fc3a15a2bf0",
+          "acceptance_id": "AC-Fc3a15a2bf0",
+          "given": "记录来源为校方、更新时间为九点",
+          "when": "查看记录",
+          "then": "显示校方和九点"
+        }
+      ],
+      "depends_on": [
+        "code"
+      ],
+      "deliverables": [
+        "test.py"
+      ],
+      "done_criteria": [
+        "Given 目录中有开放和关闭的空间 When 筛选开放 Then 列表只含开放空间",
+        "Given 记录来源为校方、更新时间为九点 When 查看记录 Then 显示校方和九点"
+      ],
+      "estimate_hours": 2.0,
+      "priority": "Must"
+    }
+  ],
+  "design": {
+    "constraints": [],
+    "assumptions": [],
+    "modules": [
+      {
+        "id": "M1",
+        "name": "首版服务",
+        "responsibility": "处理已确认功能",
+        "requirement_ids": [
+          "Fdc8e6c8117",
+          "Fc3a15a2bf0"
+        ]
+      }
+    ],
+    "interfaces": [
+      {
+        "id": "IF1",
+        "name": "筛选空间",
+        "source_module": "M1",
+        "target_module": null,
+        "contract": "输入开放状态，返回匹配的空间编号与状态"
+      }
+    ],
+    "entities": [
+      {
+        "id": "E1",
+        "name": "空间",
+        "module_id": "M1",
+        "fields": [
+          "空间编号",
+          "开放状态"
+        ]
+      }
+    ],
+    "flows": [
+      {
+        "id": "FLOW1",
+        "requirement_id": "Fdc8e6c8117",
+        "module_ids": [
+          "M1"
+        ],
+        "interface_ids": [
+          "IF1"
+        ],
+        "entity_ids": [
+          "E1"
+        ],
+        "steps": [
+          "选择开放状态",
+          "查询空间",
+          "显示匹配记录"
+        ]
+      }
+    ]
+  },
+  "baseline_hash": "9d7978f8955d87916f8fa5a3b75bfc6c9403c3c5e3a5f079eb052472a7794d4f",
+  "decisions": {
+    "ADR-001": {
+      "id": "ADR-001",
+      "title": "轻量信息目录",
+      "context": "改善目标待确定",
+      "considered_options": {
+        "OPT-001": 1,
+        "OPT-002": 1,
+        "OPT-003": 1,
+        "OPT-004": 1,
+        "OPT-005": 1,
+        "OPT-006": 1,
+        "OPT-007": 1
+      },
+      "selected_option": "OPT-001",
+      "option_version": 1,
+      "rejected_options": {
+        "OPT-002": "第 1 轮未选中",
+        "OPT-003": "第 1 轮未选中",
+        "OPT-004": "第 1 轮未选中",
+        "OPT-005": "第 2 轮未选中",
+        "OPT-006": "第 1 轮未选中",
+        "OPT-007": "第 1 轮未选中"
+      },
+      "rationale": "用户指定测试范围",
+      "tradeoffs": [],
+      "source_claim_ids": [
+        "CLM-001",
+        "CLM-003"
+      ],
+      "source_decision_ids": [],
+      "objection_ids": [
+        "OBJ-001"
+      ],
+      "evidence_ids": [],
+      "affected_requirement_ids": [
+        "Fdc8e6c8117",
+        "Fc3a15a2bf0"
+      ],
+      "consequences": [
+        "以人工维护的信息目录作为可独立验证的课程原型。",
+        "浏览与筛选",
+        "查看来源和更新时间",
+        "提交纠错反馈",
+        "仅模拟已授权或公开数据，不承诺实时同步。"
+      ],
+      "remaining_risks": [],
+      "status": "approved",
+      "approved_by": "DEC-004",
+      "version": 1
+    }
+  },
+  "claims": {
+    "CLM-001": "先用最小功能验证价值，避免提前承担集成成本。",
+    "CLM-002": "先用最小功能验证价值，避免提前承担集成成本。",
+    "CLM-003": "先确认信息查找的痛点与频率，需要实际用户任务验证。",
+    "CLM-004": "先确认信息查找的痛点与频率，需要实际用户任务验证。",
+    "CLM-005": "接口集成收益较大，需把依赖和验证条件写清。",
+    "CLM-006": "接口集成收益较大，需把依赖和验证条件写清。",
+    "CLM-007": "服务需求可能不值得开发，建议先用人工方式检验。",
+    "CLM-008": "服务需求可能不值得开发，建议先用人工方式检验。"
+  },
+  "issues": {
+    "OBJ-001": "便利性与数据维护成本之间需要明确优先级。"
+  },
+  "evidence": {},
+  "decision_log": {
+    "DEC-001": {
+      "id": "DEC-001",
+      "kind": "shortlist",
+      "value": {
+        "option_ids": [
+          "OPT-001",
+          "OPT-005"
+        ],
+        "preferences": "降低成本",
+        "excluded_features": [
+          "自动预约"
+        ],
+        "round": 1,
+        "recommended_ids": [
+          "OPT-001",
+          "OPT-005"
+        ]
+      },
+      "reason": "用户指定测试范围",
+      "actor": "human",
+      "answered_at": 1797566224.409019
+    },
+    "DEC-002": {
+      "id": "DEC-002",
+      "kind": "select",
+      "value": {
+        "option_id": "OPT-001",
+        "option_version": 1,
+        "recommended_id": "OPT-001"
+      },
+      "reason": "用户指定测试范围",
+      "actor": "human",
+      "answered_at": 1797566225.2927637
+    },
+    "DEC-003": {
+      "id": "DEC-003",
+      "kind": "funnel_tradeoff",
+      "value": {
+        "choice": "accept",
+        "required_features": [
+          "浏览与筛选",
+          "查看来源和更新时间"
+        ],
+        "excluded_features": [
+          "自动预约"
+        ],
+        "deferred_features": [
+          "提交纠错反馈"
+        ],
+        "choices": {
+          "D1": "A"
+        },
+        "round": 3
+      },
+      "reason": "用户指定测试范围",
+      "actor": "human",
+      "answered_at": 1797566225.6628995
+    },
+    "DEC-004": {
+      "id": "DEC-004",
+      "kind": "proposal_confirm",
+      "value": {
+        "approve": true,
+        "snapshot": "2374e40c0cffac43d4ffa3d8fa8fb5ffb3b22f0e0dba9902f9778ae03b3a5046"
+      },
+      "reason": "已冻结范围且通过多角色签署",
+      "actor": "orchestrator",
+      "answered_at": 1797566225.9090636
+    },
+    "DEC-005": {
+      "id": "DEC-005",
+      "kind": "requirements_confirm",
+      "value": {
+        "approve": true,
+        "snapshot": "9d7978f8955d87916f8fa5a3b75bfc6c9403c3c5e3a5f079eb052472a7794d4f"
+      },
+      "reason": "冻结范围校验通过",
+      "actor": "orchestrator",
+      "answered_at": 1797566226.0086176
+    },
+    "DEC-006": {
+      "id": "DEC-006",
+      "kind": "design_confirm",
+      "value": {
+        "approve": true,
+        "snapshot": "20a4c893d490a5ca79c40b41b6803b85faac4e92da52aa43a3358a9c7b1d8a57"
+      },
+      "reason": "冻结范围校验通过",
+      "actor": "orchestrator",
+      "answered_at": 1797566226.6334946
+    },
+    "DEC-007": {
+      "id": "DEC-007",
+      "kind": "plan_confirm",
+      "value": {
+        "approve": true,
+        "snapshot": "1213ebbbd31ada02a70c20d00a2ab1b9a66eb93fd633f0042679fdb69e785ed5"
+      },
+      "reason": "用户指定测试范围",
+      "actor": "human",
+      "answered_at": 1797566227.0522482
+    }
+  },
+  "decision_context": {
+    "option_id": "OPT-001",
+    "option_version": 1,
+    "execution_status": "ready",
+    "user_requirements": {
+      "PS-001": "查找校园开放自习空间，减少白跑",
+      "PG-001": "查找校园开放自习空间，减少白跑"
+    },
+    "inferred_requirements": {
+      "SC-001": "使用者在开始任务前确认当前可用信息。",
+      "AC-001": "记录示例任务是否完成及用时。"
+    },
+    "inference_reasons": {
+      "SC-001": "根据用户描述和独立需求分析推断。",
+      "AC-001": "根据用户描述和独立需求分析推断。"
+    },
+    "hard_constraints": {},
+    "decision_ids": [
+      "ADR-001",
+      "DEC-001",
+      "DEC-002",
+      "DEC-003"
+    ],
+    "accepted_risks": {},
+    "verification_conditions": {}
+  },
+  "proposal": {
+    "option_id": "OPT-001",
+    "sections": {
+      "背景与问题": "查找校园开放自习空间，减少白跑",
+      "目标用户": "目标用户待确定",
+      "价值主张": "先验证目标用户是否能更快找到需要的信息。",
+      "范围与非目标": "选定方向：轻量信息目录\n\n约束：范围与限制待确定\n\n边界：仅模拟已授权或公开数据，不承诺实时同步。",
+      "核心功能": "浏览与筛选\n查看来源和更新时间",
+      "技术方案概要": "以人工维护的信息目录作为可独立验证的课程原型。",
+      "商业模式或资源方式": "课程原型。记录数据、开发和维护所需资源，商业假设待单独验证。",
+      "成功指标": "目标：改善目标待确定\n\n先采集当前做法的基线，再与原型任务结果对比。",
+      "风险与关键假设": "- ASM-001-1 [unverified] 目标用户有重复查找信息的场景。。验证：请三位目标用户完成同一信息查找任务，记录耗时与反馈。",
+      "里程碑": "1. 确认范围与验证标准\n2. 构建最小原型\n3. 验证主要假设并复核方向",
+      "未决问题与分歧": "- OBJ-001 [deferred] 便利性与数据维护成本之间需要明确优先级。。下一步：由用户明确本轮是优先快速验证，还是优先功能覆盖。",
+      "决策依据": "DEC-002 选择 OPT-001。用户指定测试范围\n\n关联论点：CLM-001, CLM-003",
+      "产品目标": "- 查找校园开放自习空间，减少白跑",
+      "核心场景": "- 使用者在开始任务前确认当前可用信息。",
+      "验收标准": "- 记录示例任务是否完成及用时。",
+      "自主推断的需求": "- 使用者在开始任务前确认当前可用信息。（根据用户描述和独立需求分析推断。，可调整）",
+      "范围决策": "DEC-001、DEC-002、DEC-003",
+      "首版之外": "自动预约、提交纠错反馈"
+    },
+    "dependency_hash": "7a572bbf90851588165ab4ffe9f2336c8e2ee94892b3a4b0a1014733dee3daba",
+    "option_version": 1,
+    "revision": 0
+  },
+  "proposal_id": "OPT-001@1/r0",
+  "features": {
+    "Fdc8e6c8117": {
+      "name": "浏览与筛选",
+      "retired": false,
+      "parents": [],
+      "aliases": []
+    },
+    "Fc3a15a2bf0": {
+      "name": "查看来源和更新时间",
+      "retired": false,
+      "parents": [],
+      "aliases": []
+    },
+    "Fe663a1b89f": {
+      "name": "自动预约",
+      "retired": false,
+      "parents": [],
+      "aliases": []
+    },
+    "F0aac1fb1f9": {
+      "name": "提交纠错反馈",
+      "retired": false,
+      "parents": [],
+      "aliases": []
+    }
+  },
+  "scope_changes": [],
+  "scope_decisions": [
+    {
+      "id": "DEC-001",
+      "kind": "shortlist",
+      "value": {
+        "option_ids": [
+          "OPT-001",
+          "OPT-005"
+        ],
+        "preferences": "降低成本",
+        "excluded_features": [
+          "自动预约"
+        ],
+        "round": 1,
+        "recommended_ids": [
+          "OPT-001",
+          "OPT-005"
+        ]
+      },
+      "reason": "用户指定测试范围",
+      "actor": "human",
+      "answered_at": 1797566224.409019
+    },
+    {
+      "id": "DEC-002",
+      "kind": "select",
+      "value": {
+        "option_id": "OPT-001",
+        "option_version": 1,
+        "recommended_id": "OPT-001"
+      },
+      "reason": "用户指定测试范围",
+      "actor": "human",
+      "answered_at": 1797566225.2927637
+    },
+    {
+      "id": "DEC-003",
+      "kind": "funnel_tradeoff",
+      "value": {
+        "choice": "accept",
+        "required_features": [
+          "浏览与筛选",
+          "查看来源和更新时间"
+        ],
+        "excluded_features": [
+          "自动预约"
+        ],
+        "deferred_features": [
+          "提交纠错反馈"
+        ],
+        "choices": {
+          "D1": "A"
+        },
+        "round": 3
+      },
+      "reason": "用户指定测试范围",
+      "actor": "human",
+      "answered_at": 1797566225.6628995
+    }
+  ]
+}

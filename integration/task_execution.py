@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import time
 
+from assignment1.traceability import verify_delivery
 from assignment3.project import check_path
 
 from integration.models import ModelError, ModelRunner
@@ -45,6 +46,7 @@ def update_task(service, run_id, revision, task_id, action, evidence):
         engineering = board.engineering
         if engineering is None or task_id not in engineering.tasks:
             raise ValueError("没有已确认的任务看板。")
+        verify_delivery(board, with_plan=True)
         before = engineering.tasks[task_id].status
         transition(engineering, task_id, action, evidence)
         publish_event(service, run_id, revision, board, task_id, before, action, "human", evidence)
@@ -60,6 +62,7 @@ def execute_task(service, run_id, revision, task_id):
         engineering = board.engineering
         if engineering is None or engineering.plan is None:
             raise ValueError("请先生成任务编排。")
+        verify_delivery(board, with_plan=True)
         task = next((t for t in engineering.plan.tasks if t.id == task_id), None)
         if task is None or task.kind == "human":
             raise ValueError("此任务应由人工执行。")

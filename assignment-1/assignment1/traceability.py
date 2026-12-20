@@ -19,6 +19,8 @@ from integration.planning import (
     DesignSpecification,
     SpecificationDecisionContext,
     fingerprint,
+    validate_baseline,
+    validate_plan,
     validate_spec,
 )
 from integration.schemas import (
@@ -31,6 +33,7 @@ from integration.schemas import (
     RequirementLink,
     RequirementTrace,
     RunConfig,
+    digest,
 )
 
 
@@ -180,7 +183,9 @@ def review_backed_decisions(board: Blackboard, option: Option, related: list) ->
 def approved_decisions(board: Blackboard) -> list[DesignDecision]:
     if not board.deliberation or not board.proposal:
         return []
-    selected = next(item for item in board.options if item.id == board.proposal.option_id)
+    selected = next((item for item in board.options if item.id == board.proposal.option_id), None)
+    if selected is None:
+        return []
     return [
         item for item in board.deliberation.design_decisions if item.status == "approved"
         and item.selected_option == selected.id and item.option_version == selected.version
@@ -273,15 +278,48 @@ def user_sources(board: Blackboard) -> dict[str, str]:
     return source_texts(board)
 
 
+def frozen_links(board, spec):
+    """A single approved option and a bijective frozen scope need no semantic matching."""
+    from assignment1 import funnel
+
+    decisions = approved_decisions(board)
+    if not funnel.state(board) or len(decisions) != 1 or approved_rulings(board):
+        return None
+    expected = funnel.context(board).get("requirements")
+    if expected != {r.id: r.description for r in spec.requirements}:
+        raise ValueError("冻结功能与需求映射不一致")
+    return RequirementSources(links=[
+        RequirementLink(requirement_id=r.id, source_ids=["USER-IDEA", decisions[0].id],
+                        rationale=f"原始目标经方案选择与范围确认，冻结为「{r.description}」。")
+        for r in spec.requirements
+    ])
+
+
 def validate_trace(
     board: Blackboard, spec: DesignSpecification, reply: RequirementSources,
 ) -> None:
     validate_spec(spec)
+    if board.proposal and not any(
+        option.id == board.proposal.option_id and board.proposal.option_version in {None, option.version}
+        for option in board.options
+    ):
+        raise ValueError("方案版本已失效")
     required = {item.id for item in spec.requirements}
     linked = [item.requirement_id for item in reply.links]
     if set(linked) != required or len(linked) != len(required):
         raise ValueError("每条正式需求必须有且仅有一条追踪映射。")
-    decisions = {item.id for item in approved_decisions(board)}
+    approved = approved_decisions(board)
+    decisions = {item.id for item in approved}
+    if len(decisions) != len(approved):
+        raise ValueError("已批准的设计决策编号重复")
+    for item in approved:
+        for refs, records in (
+            (item.source_claim_ids, board.claims), (item.source_decision_ids, board.decisions),
+            (item.evidence_ids, board.evidence),
+            (item.objection_ids, [*board.objections, *board.deliberation.objection_history]),
+        ):
+            if set(refs) - {record.id for record in records}:
+                raise ValueError(f"{item.id} 存在无法解析的决策来源")
     allowed = decisions | user_sources(board).keys()
     used = set()
     for item in reply.links:
@@ -294,9 +332,22 @@ def validate_trace(
     validate_ruling_links(board, spec, reply.links)
 
 
+def source_hash(board, links):
+    return digest({
+        "sources": user_sources(board),
+        "links": [item.model_dump() for item in links],
+        "proposal": board.proposal.model_dump() if board.proposal else None,
+        "signoffs": {key: item.model_dump() for key, item in board.signoffs.items()},
+        "decisions": [item.model_dump(exclude={"affected_requirement_ids"})
+                      for item in approved_decisions(board)],
+        "constraints": constraints(board),
+    })
+
+
 def save_trace(board: Blackboard, spec: DesignSpecification, reply: RequirementSources) -> None:
     validate_trace(board, spec, reply)
     board.deliberation.trace = RequirementTrace(
+        source_hash=source_hash(board, reply.links),
         spec_hash=fingerprint(spec), links=reply.links, unresolved_conditions=unresolved_conditions(board),
     )
     for item in approved_decisions(board):
@@ -310,9 +361,46 @@ def verify_baseline_trace(board: Blackboard) -> None:
         return
     trace = board.deliberation.trace
     baseline = board.engineering.requirements
-    if trace is None or trace.spec_hash != fingerprint(baseline):
+    if baseline is None or trace is None or trace.spec_hash != fingerprint(baseline):
         raise ValueError("已确认需求的追踪记录缺失或版本已变化。")
     validate_trace(board, baseline, RequirementSources(links=trace.links))
+    if trace.source_hash and trace.source_hash != source_hash(board, trace.links):
+        raise ValueError("来源、方案签署版本或需求映射已变化，请重新确认。")
+    for item in approved_decisions(board):
+        if item.affected_requirement_ids != [
+            link.requirement_id for link in trace.links if item.id in link.source_ids
+        ]:
+            raise ValueError(f"{item.id} 的反向需求引用不一致")
+
+
+def verify_delivery(board, *, with_plan=False):
+    """Check the signed inputs again at decomposition, scheduling and task execution."""
+    from assignment1 import funnel
+
+    eng = board.engineering
+    if not eng.design or eng.design_approval != fingerprint(eng.design):
+        raise ValueError("当前设计规格尚未确认。")
+    validate_baseline(eng.requirements, eng.design)
+    funnel.validate_spec(board, eng.design)
+    if eng.requirements:
+        if eng.requirements_approval != fingerprint(eng.requirements):
+            raise ValueError("需求基线未确认或已变化")
+        verify_baseline_trace(board)
+    if board.technical_report:
+        known = {r.acceptance_id for r in eng.design.requirements}
+        if any(case.acceptance_id not in known for case in board.technical_report.test_cases):
+            raise ValueError("技术报告用例引用了不存在的验收条件")
+    if funnel.state(board):
+        from assignment1.scope_repair import validate_outputs
+        validate_outputs(board, with_plan=with_plan)
+    if with_plan:
+        validate_plan(eng.plan, eng.design)
+        if funnel.state(board):
+            funnel.validate_text(board, [
+                (t.id, "。".join([t.title, *t.done_criteria, *t.deliverables,
+                                *(v for case in t.test_cases for v in (case.given, case.when, case.then))]))
+                for t in eng.plan.tasks
+            ])
 
 
 def retain_uncertainties(board: Blackboard, spec: DesignSpecification) -> DesignSpecification:

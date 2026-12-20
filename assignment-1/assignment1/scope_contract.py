@@ -5,7 +5,12 @@ from collections.abc import Iterable
 
 from assignment1.convergence import assumption_pending, constraint_pending, unresolved
 from assignment1.options import constraints, normalized
-from integration.planning import DesignSpecification, SpecRequirement, validate_spec
+from integration.planning import (
+    DesignSpecification,
+    SpecRequirement,
+    validate_spec,
+    weak_acceptance,
+)
 from integration.schemas import Blackboard
 
 NON_GOAL = re.compile(
@@ -110,7 +115,7 @@ def scope_terms(label: str) -> list[str]:
 def is_placeholder_acceptance(requirement: SpecRequirement) -> bool:
     acceptance = normalized(requirement.acceptance)
     return (
-        not acceptance or acceptance in PLACEHOLDERS
+        weak_acceptance(requirement.acceptance) or acceptance in PLACEHOLDERS
         or acceptance == normalized(requirement.description)
         or bool(re.fullmatch(r"(?:待定|todo|tbd|同上|待补充)(?:[a-z0-9]+)?", acceptance))
     )
@@ -119,6 +124,8 @@ def is_placeholder_acceptance(requirement: SpecRequirement) -> bool:
 def spec_sections(spec: DesignSpecification) -> list[tuple[str, str]]:
     return [
         ("规格概述", spec.overview),
+        *((f"实体 {e.id}", "。".join([e.name, *e.fields])) for e in spec.entities),
+        *((f"流程 {f.id}", "。".join(f.steps)) for f in spec.flows),
         *((f"需求 {item.id}", f"{item.description}。{item.acceptance}") for item in spec.requirements),
         *((f"模块 {item.id}", f"{item.name}。{item.responsibility}") for item in spec.modules),
         *((f"接口 {item.id}", f"{item.name}。{item.contract}") for item in spec.interfaces),
@@ -163,8 +170,8 @@ def validate_ruling_requirements(adr: str, choice: str, requirements: Iterable[S
 
 
 def validate_content(board: Blackboard, spec: DesignSpecification) -> None:
-    validate_spec(spec)
     if not board.deliberation or not board.deliberation.problem:
+        validate_spec(spec)
         return
     for requirement in spec.requirements:
         if requirement.priority == "Must" and is_placeholder_acceptance(requirement):
@@ -175,6 +182,7 @@ def validate_content(board: Blackboard, spec: DesignSpecification) -> None:
         for scope_id, description in features:
             if any(positive_reference(description, term) for term in terms):
                 raise ValueError(f"{scope_id} 引入了用户排除的范围 {ref}（{label}）。")
+    validate_spec(spec)
     for ref, label in excluded_dependencies(board).items():
         for scope_id, description in features:
             if any(required_dependency(description, term) for term in scope_terms(label)):

@@ -168,6 +168,9 @@ def parse_design_spec(data: str | bytes) -> dict[str, Any]:
     identity = content_hash(fields).split(":")[1][:16]
     project_id = f"project-{identity}"
     extensions = {"overview": native.overview}
+    for key in ("flows", "entities"):
+        if key in fields:
+            extensions[key] = fields[key]
     if native.decision_context:
         extensions["decision_context"] = fields["decision_context"]
     return validate_design_spec({
@@ -324,7 +327,9 @@ def plan_contract(plan: dict[str, Any]) -> dict[str, Any]:
                 "depends_on": list(task["depends_on"]),
                 "inputs": task.get("inputs", []),
                 "expected_artefacts": list(task.get("outputs", [])),
-                "done_criteria": list(task.get("acceptance", [])),
+                "done_criteria": list(task.get("acceptance", [])) + [
+                    f"{ref} {text}" for ref, text in task.get("test_requirements", {}).items()
+                ],
                 "verification": task.get(
                     "verification",
                     {

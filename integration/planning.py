@@ -23,11 +23,21 @@ class PlanningRecord(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
+def optional_list():
+    # Preserve fingerprints for persisted records predating these fields.
+    return Field(default_factory=list, exclude_if=lambda value: not value)
+
+
 class SpecRequirement(PlanningRecord):
     id: Reference
     description: Line
     priority: Literal["Must", "Should", "Could"]
     acceptance: Line
+    verification_gaps: list[Line] = optional_list()
+
+    @property
+    def acceptance_id(self):
+        return "AC-" + self.id
 
 
 class DesignModule(PlanningRecord):
@@ -45,6 +55,22 @@ class DesignInterface(PlanningRecord):
     contract: Line
 
 
+class DataEntity(PlanningRecord):
+    id: Reference
+    name: Line
+    module_id: Reference
+    fields: list[Line] = Field(min_length=1)
+
+
+class BusinessFlow(PlanningRecord):
+    id: Reference
+    requirement_id: Reference
+    module_ids: list[Reference] = Field(min_length=1)
+    interface_ids: list[Reference] = optional_list()
+    entity_ids: list[Reference] = optional_list()
+    steps: list[Line] = Field(min_length=1)
+
+
 class SpecificationDecisionContext(PlanningRecord):
     option_id: str
     option_version: int
@@ -59,16 +85,27 @@ class SpecificationDecisionContext(PlanningRecord):
 
 
 class DesignSpecification(PlanningRecord):
+    scope_hash: str = Field(default="", exclude_if=lambda v: not v)
     title: Line
     overview: Line
     requirements: list[SpecRequirement] = Field(min_length=1, max_length=32)
     modules: list[DesignModule] = Field(min_length=1, max_length=24)
     interfaces: list[DesignInterface] = Field(default_factory=list, max_length=48)
+    entities: list[DataEntity] = optional_list()
+    flows: list[BusinessFlow] = optional_list()
     constraints: list[Line] = Field(default_factory=list, max_length=16)
     assumptions: list[Line] = Field(default_factory=list, max_length=16)
     decision_context: SpecificationDecisionContext | None = Field(
         default=None, exclude_if=lambda value: value is None,
     )
+
+
+class VerificationCase(PlanningRecord):
+    id: Reference
+    acceptance_id: Line
+    given: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=4800)]
+    when: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=4800)]
+    then: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=4800)]
 
 
 class DevelopmentTask(PlanningRecord):
@@ -78,6 +115,8 @@ class DevelopmentTask(PlanningRecord):
     owner: Line
     requirement_ids: list[Reference] = Field(min_length=1)
     module_ids: list[Reference] = Field(min_length=1)
+    acceptance_ids: list[Line] = optional_list()
+    test_cases: list[VerificationCase] = optional_list()
     depends_on: list[Reference] = Field(default_factory=list)
     deliverables: list[Line] = Field(min_length=1, max_length=8)
     done_criteria: list[Line] = Field(min_length=1, max_length=16)
@@ -86,6 +125,7 @@ class DevelopmentTask(PlanningRecord):
 
 
 class DevelopmentPlan(PlanningRecord):
+    scope_hash: str = Field(default="", exclude_if=lambda v: not v)
     tasks: list[DevelopmentTask] = Field(min_length=1, max_length=48)
     rationale: Line
 
@@ -215,12 +255,86 @@ def unique(items, label):
     return set(ids)
 
 
+def weak_acceptance(text, description=""):
+    value = re.sub(r"[\W_]", "", text).lower()
+    if re.match(r"given\b", text, re.I) and not re.fullmatch(
+        r"given\b.+?\bwhen\b.+?\bthen\b.+", text, re.I | re.S
+    ):
+        return True
+    if text.startswith(("验证缺口", "待确认", "待补充")):
+        return True
+    outcome = re.split(r"\bthen\b|则应|那么", text, flags=re.I)
+    if len(outcome) > 1:
+        return weak_acceptance(outcome[-1])
+    return not value or value == re.sub(r"[\W_]", "", description).lower() or bool(re.fullmatch(
+        r"(?:暂无|同需求|符合要求|达到预期|按预期工作|能够使用|可用|na|none|显示失败原因|可查看操作结果|与预期一致|待定|todo|tbd|同上|待补充|正常|成功|通过|符合预期|(?:系统)?(?:可以|能够|能)?正常运行|"
+        r"(?:用户)?完成.*后(?:可以|可|能)?查看(?:操作)?结果(?:失败时显示失败原因)?|"
+        r"(?:操作)?失败时?(?:能够|可以|可|能)?显示失败原因|执行.*核对返回结果与样例数据一致)", value
+    ))
+
+
+_LIMIT = re.compile(
+    r"([\u4e00-\u9fffA-Za-z]{2,20}?)(不得超过|不超过|至多|最多|≤|<=|至少|不少于|≥|>=|上限为?|下限为?)"
+    r"\s*(\d+(?:\.\d+)?)\s*(毫秒|分钟|小时|秒|天|周|人|个|次|条|件|MB|KB|GB|ms|s)", re.I
+)
+
+
+def compare_bounds(sections):
+    units = {
+        "ms": ("时间", 1), "毫秒": ("时间", 1), "秒": ("时间", 1000), "s": ("时间", 1000),
+        "分钟": ("时间", 60000), "小时": ("时间", 3600000), "天": ("时间", 86400000),
+        "周": ("时间", 604800000), "kb": ("容量", 1), "mb": ("容量", 1024), "gb": ("容量", 1048576),
+    }
+    bounds = {}
+    for text in sections:
+        for subject, op, amount, unit in _LIMIT.findall(text):
+            subject = re.sub(r"^(?:系统|要求|规定|限制|每个|单个|必须|支持)+", "", subject)
+            dimension, scale = units.get(unit.lower(), (unit, 1))
+            lower = op in {"至少", "不少于", "≥", ">=", "下限", "下限为"}
+            value = Decimal(amount) * scale
+            pair = bounds.setdefault((subject, dimension), {})
+            if lower in pair and value != pair[lower]:
+                raise ValueError(f"{subject} 的限制在不同章节不一致")
+            pair[lower] = value
+            if len(pair) == 2 and pair[True] > pair[False]:
+                raise ValueError(f"{subject} 上下限冲突")
+
+
+def validate_limits(spec):
+    rules = list(spec.constraints)
+    if spec.decision_context:
+        rules.extend(spec.decision_context.hard_constraints.values())
+    sections = [spec.overview, *rules, *(r.description + "。" + r.acceptance for r in spec.requirements),
+                *(m.responsibility for m in spec.modules), *(i.contract for i in spec.interfaces),
+                *(step for f in spec.flows for step in f.steps)]
+    compare_bounds(sections)
+    # Only unqualified policy clauses with the same actor and action are comparable.
+    permissions = {}
+    for section in sections:
+        for clause in re.split(r"[。；;\n]", section):
+            match = re.fullmatch(
+                r"(?:首版|系统)?(游客|访客|未登录用户|普通用户|管理员|匿名用户|用户)?"
+                r"(允许|禁止|不得|不允许|不支持|支持|可以|不可)([\w]{2,32})", clause.strip()
+            )
+            if match:
+                actor, mode, action = match.groups()
+                key = (actor, action)
+                allowed = mode in {"允许", "支持", "可以"}
+                if permissions.setdefault(key, allowed) != allowed:
+                    raise ValueError(f"{actor or '系统'}对「{action}」的权限或范围描述冲突")
+
+
 def validate_spec(spec: DesignSpecification) -> None:
     requirements = unique(spec.requirements, "需求")
     modules = unique(spec.modules, "模块")
-    unique(spec.interfaces, "接口")
+    interfaces = unique(spec.interfaces, "接口")
+    entities = unique(spec.entities, "实体")
+    # Legacy IDs are unique within a type. Every reference has a typed target.
+    unique(spec.flows, "流程")
     covered = set()
     for module in spec.modules:
+        if len(set(module.requirement_ids)) != len(module.requirement_ids):
+            raise ValueError(f"{module.id} 的需求引用重复")
         if set(module.requirement_ids) - requirements:
             raise ValueError(f"{module.id} 引用了不存在的需求。")
         covered.update(module.requirement_ids)
@@ -233,14 +347,47 @@ def validate_spec(spec: DesignSpecification) -> None:
         ):
             raise ValueError(f"{interface.id} 的接口端点模块不存在。")
 
+    for item in spec.requirements:
+        if item.priority == "Must" and weak_acceptance(item.acceptance, item.description):
+            raise ValueError(f"{item.id} 的验收标准需要实际可检查的结果，请补充前提、操作和可观察结果。")
+    validate_limits(spec)
+    for entity in spec.entities:
+        if entity.module_id not in modules:
+            raise ValueError(f"{entity.id} 所属模块不存在")
+    for flow in spec.flows:
+        if any(len(ids) != len(set(ids)) for ids in (flow.module_ids, flow.entity_ids, flow.interface_ids)):
+            raise ValueError(f"{flow.id} 存在重复引用")
+        used = set(flow.module_ids)
+        if (used - modules or set(flow.interface_ids) - interfaces or set(flow.entity_ids) - entities
+                or not any(flow.requirement_id in m.requirement_ids and m.id in used for m in spec.modules)):
+            raise ValueError(f"{flow.id} 流程引用不存在或与需求无关")
+        for api in spec.interfaces:
+            if api.id in flow.interface_ids and ({api.source_module, api.target_module} - {None} - used):
+                raise ValueError(f"{flow.id} 未覆盖接口端点 {api.id}")
+        for entity in spec.entities:
+            if entity.id in flow.entity_ids and entity.module_id not in used:
+                raise ValueError(f"{flow.id} 未覆盖实体所属模块 {entity.id}")
+
+
+def validate_baseline(baseline, design):
+    validate_spec(design)
+    if baseline and (baseline.requirements != design.requirements
+                     or set(baseline.constraints) - set(design.constraints)
+                     or baseline.decision_context != design.decision_context):
+        raise ValueError("设计规格与已确认需求、约束或决策版本不一致")
+
 
 def validate_plan(plan: DevelopmentPlan, spec: DesignSpecification) -> None:
+    validate_spec(spec)
     task_order(plan)
+    unique([case for task in plan.tasks for case in task.test_cases], "测试用例")
     requirements = {item.id for item in spec.requirements}
     modules = {item.id: item for item in spec.modules}
     covered = set()
     tested = set()
     for task in plan.tasks:
+        if any(len(ids) != len(set(ids)) for ids in (task.module_ids, task.requirement_ids)):
+            raise ValueError(f"{task.id} 的模块或需求引用重复")
         unknown_requirements = set(task.requirement_ids) - requirements
         unknown_modules = set(task.module_ids) - modules.keys()
         if unknown_requirements or unknown_modules:
@@ -250,6 +397,16 @@ def validate_plan(plan: DevelopmentPlan, spec: DesignSpecification) -> None:
                 f"照录设计中的需求编号 {'、'.join(sorted(requirements))}，"
                 f"模块编号 {'、'.join(sorted(modules))}。"
             )
+        expected = ["AC-" + key for key in task.requirement_ids]
+        if task.acceptance_ids and sorted(task.acceptance_ids) != sorted(expected):
+            raise ValueError(f"{task.id} 验收引用与需求不符")
+        for case in task.test_cases:
+            if (case.acceptance_id not in expected or task.kind not in {"test", "human"}
+                    or weak_acceptance(case.then)):
+                raise ValueError(f"{case.id} 测试用例无效或验收引用错误")
+        if any(not set(modules[key].requirement_ids).intersection(task.requirement_ids)
+               for key in task.module_ids):
+            raise ValueError(f"{task.id} 的模块与需求追溯不一致。")
         linked = {ref for key in task.module_ids for ref in modules[key].requirement_ids}
         if set(task.requirement_ids) - linked:
             missing = sorted(set(task.requirement_ids) - linked)
@@ -502,7 +659,7 @@ def export_plan(engineering: Engineering) -> str:
         lines.append("| " + " | ".join(map(clean, [
             f"{task.id} {task.title}", task.kind, task.owner, ", ".join(task.requirement_ids),
             ", ".join(task.module_ids), ", ".join(task.depends_on) or "无",
-            " / ".join(task.deliverables), " / ".join(task.done_criteria),
+            " / ".join(task.deliverables), " / ".join([*task.acceptance_ids, *task.done_criteria]),
         ])) + " |")
     lines.extend(["", "## 预计执行排期", "| 任务 | 批次 | 开始（小时） | 完成（小时） |",
                   "| --- | --- | --- | --- |"])

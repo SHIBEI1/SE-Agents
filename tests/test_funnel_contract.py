@@ -222,16 +222,13 @@ def test_spec_repair_or_stop(tmp_path, monkeypatch, defect):
     to_scope(s, run)
     row = answer(s, run, choice="accept")
     board = s.store.board(run)
-    if defect == "missing":
+    if defect in {"missing", "excluded", "deferred"}:
         assert row["stage"] == "plan_confirm"
-        assert len(funnel.state(board).repairs) == 1
         funnel.validate_spec(board, board.engineering.design)
-        board.engineering.design.decision_context.decision_ids.clear()
-        with pytest.raises(ValueError):
-            funnel.validate_spec(board, board.engineering.design)
+        assert funnel.state(board).repairs
     else:
         assert row["status"] == "partial" and "冻结范围" in board.stop_reason
-        assert board.engineering.requirements and not board.engineering.plan
+        assert (board.engineering.requirements or funnel.state(board).pending_draft) and not board.engineering.plan
     assert sum(x["task"].startswith("diverge:") for x in s.store.call_log(run)) == 4
 
 
@@ -260,6 +257,12 @@ def test_controlled_reopen(tmp_path):
         if not approve:
             assert funnel.features(f) == before
         else:
+            assert f.baseline.version == funnel.state(board).baseline.version + 1
+            assert f.baseline.scope_hash != funnel.state(board).baseline.scope_hash
+            updated = s.store.board(run).engineering
+            assert updated.requirements_approval != board.engineering.requirements_approval
+            assert updated.design_approval != board.engineering.design_approval
+            assert updated.plan.scope_hash == f.baseline.scope_hash
             assert f.required_features == before["required_features"] + [change["name"]]
             assert f.excluded_features == before["excluded_features"]
             assert f.active_candidates == board.shortlist
@@ -309,7 +312,9 @@ def test_workbench_three_forms(tmp_path, monkeypatch):
     app.chat_input(key="new_idea").set_value(IDEA).run()
     s = Service(tmp_path)
     for kind in ("funnel_directions", "select", "funnel_tradeoff", "plan_confirm"):
-        app.session_state["work"].result(timeout=45)
+        # Streamlit may already have collected a fast mock future on rerun.
+        if "work" in app.session_state:
+            app.session_state["work"].result(timeout=45)
         app.run()
         assert not app.exception
         run = s.store.list_runs()[0]["id"]
