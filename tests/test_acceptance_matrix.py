@@ -107,3 +107,43 @@ def test_markdown_export_appends_acceptance_matrix_after_plan():
     text = export_markdown(board, RunConfig(workflow_mode="planning"), run, [])
     assert text.index("开发任务与执行编排") < text.index("## 需求—设计—任务—测试验收矩阵")
     assert "验收进度：共 2 条需求；已验收 2。" in text
+
+
+def test_evidence_view_full_and_partial():
+    from integration.evidence_view import evidence_view
+    from integration.schemas import DIMENSIONS, Deliberation
+
+    assert evidence_view()["matrix"] == []
+    assert evidence_view(Blackboard(idea="旧任务"), [{}, {"usage": "不完整"}])["hit_rate"] == "—"
+    built = engineering({"T003": ("done", "本地通过")})
+    built.tasks["T003"].sha256 = {"test.py": "a" * 64}
+    assessment = dict(option_id="A", scores=dict.fromkeys(DIMENSIONS, 3),
+                      reasons=dict.fromkeys(DIMENSIONS, "已核对"), stance="support", rationale="符合")
+    board = Blackboard(
+        idea="笔记", engineering=built,
+        deliberation=Deliberation(selected_tier="modular", score_changes=[dict(
+            role="tech", option_id="A", option_version=2, prior_version=1, round_number=2,
+            before=assessment, after={**assessment, "scores": {**assessment["scores"], "cost": 4}},
+            changed_dimensions=["cost"], reason="缩小范围", original_quote="本地",
+            basis_quote="单机", source_id="SRC1")]),
+        objections=[dict(id="I1", option_id="A", author="pm", kind="technical", severity="major",
+                         status="resolved", reviewer="devil", reason="并发", action="核对",
+                         decision_id="D1", transitions=[dict(from_status="awaiting_review",
+                         to_status="resolved", actor="devil", rationale="有证据", evidence_ids=["E1"],
+                         option_version=2, created_at=1)])],
+        decisions=[dict(id="D1", kind="resolve", reason="已确认", actor="human", value={}, answered_at=1)],
+    )
+    view = evidence_view(board, [
+        dict(task="score:tech", usage=dict(prompt_tokens=8, completion_tokens=3, prompt_cache_hit_tokens=2)),
+        dict(task="score:pm", status="cached"),
+    ])
+    assert "a" * 64 in view["matrix"][0]["SHA-256"]
+    assert view["matrix"][0]["验收证据"] == "本地通过"
+    issue = view["issues"][0]
+    assert issue["证据 ID"] == "E1" and issue["独立评审"] == "质疑者"
+    assert "等待复核 → 已处理" in issue["状态流转"] and issue["裁决依据"] == "已确认"
+    score = view["scores"][0]
+    assert "3 → 4" in score["变动维度"] and score["来源 ID"] == "SRC1"
+    assert (score["原文"], score["依据引文"]) == ("本地", "单机")
+    assert view["tier"] == "modular" and view["hit_rate"] == "25.0%"
+    assert view["usage"][0]["调用"] == view["usage"][0]["结果复用"] == 1

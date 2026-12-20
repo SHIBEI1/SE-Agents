@@ -120,3 +120,33 @@ def test_late_model_response_cannot_publish_after_cancel(tmp_path, monkeypatch):
             release.set()
         assert future.result(timeout=10)["status"] == "cancelled"
     assert service.store.board(run_id).claims == []
+
+
+def test_demo_evidence_tabs(tmp_path):
+    from streamlit.testing.v1 import AppTest
+
+    from integration.demo_sessions import load_demo_sessions
+    from integration.ui_palettes import THEMES, palette_css
+
+    service = Service(tmp_path)
+    load_demo_sessions(service.store)
+    runs = service.store.list_runs()
+    assert runs
+    css = palette_css()
+    assert set(THEMES) == {"blueprint", "terminal", "editorial", "aurora", "lab"}
+    assert all(name in css for name in THEMES)
+    source = f"""
+from pathlib import Path
+from integration.service import Service
+from integration.engineering_ui import render_engineering
+from integration.ui_theme import inject_theme_system
+inject_theme_system()
+service = Service(Path({str(tmp_path)!r}))
+for run in service.store.list_runs():
+    rid = run["id"]
+    render_engineering(service, rid, service.store.board(rid), None)
+"""
+    app = AppTest.from_string(source, default_timeout=30).run()
+    assert not app.exception
+    assert sum(e.label == "可信证据与追溯" for e in app.expander) == len(runs)
+    assert sum(t.label == "效率与缓存" for t in app.tabs) == len(runs)

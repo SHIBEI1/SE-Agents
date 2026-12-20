@@ -8,6 +8,7 @@ import streamlit as st
 from assignment1.assumption_review import reviewed_texts
 
 from integration import acceptance
+from integration.evidence_view import evidence_view
 from integration.human import validate_answer
 from integration.planning import (
     STATUS_NAMES,
@@ -128,7 +129,43 @@ def edit_task_plan(service, run_id, engineering, request):
         st.rerun()
 
 
+def render_evidence(board, calls, *, simulated=False):
+    view = evidence_view(board, calls)
+    with st.expander("可信证据与追溯", icon=":material/fact_check:"):
+        labels = {"matrix": "需求与验收", "issues": "异议与裁决",
+                  "scores": "重评引证", "usage": "效率与缓存"}
+        for key, tab in zip(labels, st.tabs(list(labels.values())), strict=True):
+            with tab:
+                if key == "matrix":
+                    for gap in view["gaps"]:
+                        st.caption(gap)
+                    st.caption("摘要来自提交记录。验收状态与文件摘要分开显示。")
+                if key == "usage":
+                    st.text(f"论证档位 {view['tier']} · Prompt Cache 命中率 {view['hit_rate']}")
+                    if view["rationale"]:
+                        st.caption(view["rationale"])
+                    st.caption(("离线模拟估算。" if simulated else "") +
+                               "输入、输出和缓存输入均以 Token 计。结果复用不计入模型调用。")
+                if view[key]:
+                    st.dataframe(view[key], hide_index=True, width="stretch")
+                else:
+                    st.caption(f"暂无{labels[key]}记录。")
+                if key == "matrix" and board.project_result:
+                    result = board.project_result
+                    st.text("构建交付文件")
+                    st.dataframe([{"文件": p, "SHA-256": h} for p, h in result.files.items()],
+                                 hide_index=True, width="stretch")
+                    if result.acceptance:
+                        st.text(result.acceptance.summary)
+                        st.json(result.acceptance.browser_smoke)
+                        if result.acceptance.cold_start:
+                            st.json(result.acceptance.cold_start, expanded=False)
+
+
 def render_engineering(service, run_id, board, dispatch_task, *, live=False, request=None):
+    if not live:
+        render_evidence(board, service.store.call_log(run_id, include_cached=True),
+                        simulated=service.config(run_id).mode == "mock")
     engineering = board.engineering
     if engineering is None or board.project_build:
         return
