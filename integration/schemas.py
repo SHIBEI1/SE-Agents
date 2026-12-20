@@ -9,6 +9,7 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_vali
 
 from integration.planning import Engineering, VerificationCase
 
+ModelGroup = Literal["DRAFT", "REVIEW", "CODE"]
 Role = Literal["pm", "user", "tech", "devil"]
 ROLES: tuple[Role, ...] = ("pm", "user", "tech", "devil")
 ROLE_NAMES = {"pm": "产品经理", "user": "用户研究员", "tech": "技术架构师", "devil": "质疑者"}

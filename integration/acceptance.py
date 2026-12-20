@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 from integration.planning import Engineering, fingerprint, weak_acceptance
+from integration.secret_guard import protected_export
 
 VERIFICATION_KINDS = frozenset({"test", "human"})
 
@@ -292,6 +293,7 @@ def _cell(value: str) -> str:
     return " ".join(value.splitlines()).replace("|", r"\|") or "—"
 
 
+@protected_export
 def render_markdown(engineering: Engineering, *, board=None) -> str:
     result = trace_matrix(board) if board else matrix(engineering)
     lines = ["## 需求—设计—任务—测试验收矩阵"]

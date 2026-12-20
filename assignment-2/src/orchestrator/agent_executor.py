@@ -1,11 +1,17 @@
 """Generate task files using a configured model and preserve execution evidence."""
 import hashlib
 import json
+from functools import partial
 from pathlib import Path, PurePosixPath
 
-from .agent import ModelRequestError, request_json
+from integration.secret_guard import redact_secrets
+
+from .agent import ModelRequestError
+from .agent import request_json as model_request
 from .plan import PlanError
 from .source_checks import apply_patches, validate_syntax
+
+request_json = partial(model_request, group="CODE")
 
 
 def execute_agent(engine, task, root):
@@ -54,7 +60,7 @@ def execute_agent(engine, task, root):
             capture=True,
         )
         (target / "model-response.json").write_text(
-            json.dumps(response, ensure_ascii=False, indent=2), encoding="utf-8"
+            redact_secrets(json.dumps(response, ensure_ascii=False, indent=2)), encoding="utf-8"
         )
         files = response.get("files") if isinstance(response, dict) else None
         if isinstance(response, dict) and "patches" in response:
@@ -120,11 +126,11 @@ def _write_error(target: Path, raw: str | None, message: str) -> None:
     try:
         target.mkdir(parents=True, exist_ok=True)
         (target / "error.json").write_text(
-            json.dumps({"error": message, "raw_saved": raw is not None}, ensure_ascii=False, indent=2),
+            json.dumps({"error": redact_secrets(message), "raw_saved": raw is not None}, ensure_ascii=False, indent=2),
             encoding="utf-8",
         )
         if raw is not None:
-            (target / "model-response.raw.txt").write_text(raw, encoding="utf-8")
+            (target / "model-response.raw.txt").write_text(redact_secrets(raw), encoding="utf-8")
     except OSError:
         pass
 
@@ -132,6 +138,6 @@ def _write_error(target: Path, raw: str | None, message: str) -> None:
 def _fail_if_running(engine, task_id: str, reason: str) -> None:
     try:
         if engine.records[task_id].status.value == "running":
-            engine.fail(task_id, reason)
+            engine.fail(task_id, redact_secrets(reason))
     except Exception:
         pass

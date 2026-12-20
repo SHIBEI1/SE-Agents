@@ -27,6 +27,7 @@ from langgraph.types import Command
 
 from integration.budgets import FULL_BUDGET, PHASE_LABELS, default_stage_budgets
 from integration.human import validate_answer
+from integration.model_routes import resolve_model
 from integration.models import ModelError, ModelRunner, configured_model
 from integration.planning import Engineering, fingerprint
 from integration.schemas import (
@@ -265,7 +266,13 @@ class Service:
         automatic = config.auto_expand_budget
         if automatic is None:
             automatic = config.mode != "mock" and (build or not config.uses_funnel)
-        return {"stages": stages, "roles": roles, "models": {r: config.model for r in roles},
+        draft = resolve_model(config, "DRAFT").name
+        review = resolve_model(config, "REVIEW").name
+        code = resolve_model(config, "CODE").name
+        models = {r: " / ".join(dict.fromkeys([draft, review])) for r in roles}
+        if build:
+            models = {"tech": " / ".join(dict.fromkeys([draft, code])), "devil": review}
+        return {"stages": stages, "roles": roles, "models": models,
                 "initial_calls": initial, "max_calls": MAX_MODEL_CALLS if automatic else initial}
 
     def run_metrics(self, run_id: str) -> dict:

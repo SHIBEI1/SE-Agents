@@ -11,6 +11,8 @@ from typing import Annotated, Literal
 from orchestrator.quality_checks import metrics, validate_review
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
+from integration.secret_guard import protected_export
+
 Line = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=1200)]
 Reference = Annotated[str, StringConstraints(pattern=r"^[A-Za-z][A-Za-z0-9_-]{0,39}$")]
 TaskStatus = Literal["pending", "ready", "running", "review", "blocked", "done", "failed"]
@@ -675,6 +677,7 @@ def timeline_svg(engineering: Engineering) -> str:
     return "".join(parts) + "</svg>"
 
 
+@protected_export
 def export_plan(engineering: Engineering) -> str:
     if not engineering.plan:
         return ""

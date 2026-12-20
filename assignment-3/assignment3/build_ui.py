@@ -8,6 +8,7 @@ import streamlit as st
 
 from integration.presentation import CALL_STATUS, STAGES, STATUS
 from integration.schemas import ROLE_NAMES
+from integration.secret_guard import redact_secrets
 from integration.ui_theme import render_metric_strip, render_phase_list, render_section_header
 
 PHASES = (
@@ -176,7 +177,7 @@ def render_build_monitor(store, run, board, *, live: bool = False):
         "events": events,
         "model_calls": [
             {
-                "stage": row["task"].partition(":")[0], "role": row["role"],
+                "stage": row["task"].partition(":")[0], "role": row["role"], "model": row.get("model"),
                 "status": row["status"], "elapsed_seconds": row["elapsed"],
                 "tokens": row["tokens"], "diagnostic": row["diagnostic"],
             }
@@ -192,7 +193,7 @@ def render_build_monitor(store, run, board, *, live: bool = False):
         "delivery": result.model_dump() if result else None,
     }
     st.download_button(
-        "下载构建复盘记录", json.dumps(review, ensure_ascii=False, indent=2),
+        "下载构建复盘记录", redact_secrets(json.dumps(review, ensure_ascii=False, indent=2)),
         file_name=f"build-trace-{run_id}.json", mime="application/json",
         key=f"build-trace-{run_id}", icon=":material/download:", width="stretch",
     )

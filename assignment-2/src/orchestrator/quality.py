@@ -14,7 +14,7 @@ def review_plan(plan, facts):
         "Review this plan against its specification. Return JSON with score (integer 0-100), "
         "dimensions (exact keys coverage, granularity, description, acceptance, duplication, "
         "each with integer score and issues array), and findings (actionable strings). "
-        + json.dumps({"plan": plan, "metrics": facts}, ensure_ascii=False)
+        + json.dumps({"plan": plan, "metrics": facts}, ensure_ascii=False), group="REVIEW",
     )
     return validate_review(review)
 

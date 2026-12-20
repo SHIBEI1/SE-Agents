@@ -15,6 +15,7 @@ from integration.presentation import (
     zh,
 )
 from integration.schemas import ROLE_NAMES, Blackboard, Deliberation, RunConfig, canonical, digest
+from integration.secret_guard import protected_export
 
 
 def technical_body(title: str, body: str) -> str:
@@ -26,6 +27,7 @@ def technical_body(title: str, body: str) -> str:
     return body
 
 
+@protected_export
 def export_json(board: Blackboard, config: RunConfig, run: dict, calls: list[dict]) -> str:
     snapshot = digest(board.proposal.model_dump()) if board.proposal else None
     review = next(
@@ -50,6 +52,7 @@ def export_json(board: Blackboard, config: RunConfig, run: dict, calls: list[dic
     )
 
 
+@protected_export
 def export_design_spec(
     spec: DesignSpecification, *, confirmed: bool, deliberation: Deliberation | None = None,
 ) -> str:
@@ -140,6 +143,7 @@ def export_design_spec(
     return "\n\n".join(sections) + "\n"
 
 
+@protected_export
 def export_technical_report(board: Blackboard, name: str) -> str:
     report = board.technical_report
     if report is None:
@@ -164,6 +168,7 @@ def export_technical_report(board: Blackboard, name: str) -> str:
     return "\n\n".join(lines) + "\n"
 
 
+@protected_export
 def export_markdown(board: Blackboard, config: RunConfig, run: dict, calls: list[dict]) -> str:
     if board.engineering and board.engineering.plan and not board.project_build:
         return export_plan(board.engineering) + "\n\n" + acceptance.render_markdown(

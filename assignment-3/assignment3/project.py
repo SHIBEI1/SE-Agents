@@ -40,6 +40,7 @@ from integration.schemas import (
     canonical,
     digest,
 )
+from integration.secret_guard import redact_secrets
 from integration.storage import BudgetLimit
 from integration.windows_io import is_reparse_point, publish_windows_directory
 
@@ -937,9 +938,9 @@ def write_project(
     acceptance: ProjectAcceptance | None = None,
 ) -> ProjectBuildResult:
     destination = project_destination(build.directory)
-    payload = {**files, DESIGN: report, CHECKS: project_checks(notes, acceptance)}
+    payload = {**files, DESIGN: redact_secrets(report), CHECKS: redact_secrets(project_checks(notes, acceptance))}
     if contract is not None:
-        payload[CONTRACTS] = contract
+        payload[CONTRACTS] = redact_secrets(contract)
     result = ProjectBuildResult(
         files={
             path: hashlib.sha256(body.encode("utf-8")).hexdigest() for path, body in payload.items()

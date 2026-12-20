@@ -10,6 +10,7 @@ from integration.budgets import FULL_BUDGET
 from integration.models import configured_model
 from integration.reporting import export_json, export_markdown
 from integration.schemas import Frame, RunConfig
+from integration.secret_guard import redact_secrets
 from integration.service import Busy, Service
 
 
@@ -189,9 +190,9 @@ def main() -> None:
                 render = export_json if args.format == "json" else export_markdown
                 print(render(board, service.config(run_id), run, service.store.call_log(run_id)))
                 return
-        print(json.dumps(describe(service, run_id), ensure_ascii=False, indent=2))
+        print(redact_secrets(json.dumps(describe(service, run_id), ensure_ascii=False, indent=2)))
     except (ValueError, OSError, Busy) as exc:
-        parser.exit(2, f"{exc}\n")
+        parser.exit(2, redact_secrets(f"{exc}\n"))
 
 
 if __name__ == "__main__":

@@ -4,6 +4,7 @@ import json
 import os
 import time
 from collections.abc import Callable
+from threading import Lock
 from typing import TypeVar
 from urllib.parse import urlsplit
 
@@ -16,8 +17,10 @@ from integration.context_budget import ContextBudgetExceeded as ContextBudgetExc
 from integration.context_budget import ModelError as ModelError
 from integration.context_budget import compact_board_context, prepare_input
 from integration.mock import mock_reply
+from integration.model_routes import group_for, resolve_model
 from integration.presentation import STAGES
 from integration.schemas import ROLE_NAMES, RunConfig, canonical, digest
+from integration.secret_guard import guard_request, redact_secrets
 from integration.storage import Store
 
 T = TypeVar("T", bound=BaseModel)
@@ -137,11 +140,25 @@ class ModelRunner:
             key = os.environ.get("MODEL_API_KEY", "").strip()
         if config.mode == "deepseek" and not key:
             raise ValueError("请先在项目配置文件中填写深度求索的接口密钥。")
+        self.routes = {g: resolve_model(config, g) for g in ("DRAFT", "REVIEW", "CODE")}
+        self.default_provider = (base_url, key)
+        self.client_lock = Lock()
+        self.clients = {}
         self.client = (
             OpenAI(api_key=key, base_url=base_url, max_retries=0) if config.mode != "mock" else None
         )
 
+    def client_for(self, route):
+        if self.config.mode == "mock" or (route.endpoint, route.key) == self.default_provider:
+            return self.client
+        with self.client_lock:
+            if route not in self.clients:
+                self.clients[route] = OpenAI(api_key=route.key, base_url=route.endpoint, max_retries=0)
+            return self.clients[route]
+
     def close(self) -> None:
+        for client in self.clients.values():
+            client.close()
         if self.client:
             self.client.close()
 
@@ -153,6 +170,7 @@ class ModelRunner:
         schema: type[T],
         validate: Callable[[T], None] | None = None,
     ) -> T:
+        route = self.routes[group_for(phase, role)]
         task_label = f"{ROLE_NAMES[role]}在{STAGES[phase]}阶段"
         local = phase == "scope_repair"
         if self.funnel_context and not local:
@@ -180,12 +198,16 @@ class ModelRunner:
         task_prefix = f"{phase}:{role}:{input_hash[:20]}:"
         if local:
             task_prefix = f"{phase}:{role}:{payload['scope_hash']}:{input_hash}:"
+        if self.config.mode != "mock":
+            task_prefix += digest([route.name, route.endpoint])[:16] + ":"
         task = task_prefix + prompt_hash[:12]
         # Existing task_results is transactionally populated only after all validators pass.
         # Keep legacy prefixes readable by previous checkpoints and diagnostic tools.
         if phase in {"diverge", "score", "score_feedback", "signoff"}:
             stage = TASK_PHASE.get(phase, phase)
-            task = f"{phase}:{role}:{input_hash}:{prompt_hash}:{stage}:{self.config.model}"
+            task = f"{phase}:{role}:{input_hash}:{prompt_hash}:{stage}:{self.config.model if self.config.mode == 'mock' else route.name}"
+            if self.config.mode != "mock":
+                task += ":" + digest(route.endpoint)[:16]
         report_stage = phase.startswith("report_")
         repairable_stage = report_stage or file_stage or phase in {
             "project_plan", "project_probe", "project_review", "project_runtime_repair", "project_patch", "project_html_tail", "project_test_outline", "project_test_case",
@@ -273,9 +295,15 @@ class ModelRunner:
             raise ModelInvalidOutput(f"{task_label}已停止重复校验：{last_diagnostic}")
         for attempt in range(first_attempt, attempt_limit):
             outgoing, content = prepare_input(system, payload, repair, self.config.max_context_tokens)
-            request_estimate = estimate_input_tokens(system, content, provider=self.config.mode) + output_limit
+            provider = self.config.mode if route.deepseek or self.config.mode == "mock" else "api"
+            request_estimate = estimate_input_tokens(system, content, provider=provider) + output_limit
             if local and request_estimate > self.config.scope_patch_tokens:
                 raise ModelInvalidOutput("局部补丁超过单次预算")
+            try:
+                guard_request(system, content, route.name)
+            except ValueError as exc:
+                raise ModelError(str(exc)) from None
+            client = self.client_for(route)
             call_id, timeout = self.store.reserve(
                 self.run_id,
                 task,
@@ -283,13 +311,13 @@ class ModelRunner:
                 input_hash,
                 prompt_hash,
                 request_estimate,
-                self.config,
+                self.config, model=route.name,
             )
             started = time.monotonic()
             usage = None
             truncated = False
             try:
-                if self.client is None:
+                if client is None:
                     raw = canonical(mock_reply(phase, role, outgoing))
                     total = max(1, (len(system) + len(content) + len(raw)) // 3)
                     usage = {
@@ -299,8 +327,8 @@ class ModelRunner:
                         "simulated": True,
                     }
                 else:
-                    completion = self.client.chat.completions.create(
-                        model=self.config.model,
+                    completion = client.chat.completions.create(
+                        model=route.name,
                         messages=[
                             {"role": "system", "content": system},
                             {"role": "user", "content": content},
@@ -309,7 +337,7 @@ class ModelRunner:
                         max_tokens=output_limit,
                         **(
                             {"extra_body": {"thinking": {"type": "disabled"}}}
-                            if self.config.mode == "deepseek"
+                            if route.deepseek
                             else {}
                         ),
                         timeout=timeout,
@@ -325,6 +353,7 @@ class ModelRunner:
                     if not raw:
                         raise ValueError("模型返回空响应")
                 try:
+                    raw = redact_secrets(raw)
                     result = schema.model_validate_json(raw)
                 except ValidationError as exc:
                     errors = exc.errors(include_input=False, include_url=False)
@@ -377,7 +406,7 @@ class ModelRunner:
                     continue
                 raise ModelError(f"{task_label}调用模型失败（{label}）。") from None
             except ValueError as exc:
-                detail = validation_detail(exc)
+                detail = redact_secrets(validation_detail(exc))
                 self.store.end_call(
                     call_id,
                     "invalid_output",

@@ -19,6 +19,7 @@ from integration.planning import (
     timeline_svg,
 )
 from integration.reporting import export_design_spec, export_technical_report, technical_body
+from integration.secret_guard import redact_secrets
 from integration.task_execution import update_task
 from integration.ui_theme import (
     render_metric_strip,
@@ -186,7 +187,7 @@ def render_engineering(service, run_id, board, dispatch_task, *, live=False, req
             if confirmed:
                 dl_cols[1].download_button(
                     "下载已确认设计规格 JSON",
-                    spec.model_dump_json(indent=2),
+                    redact_secrets(spec.model_dump_json(indent=2)),
                     file_name="design-spec.json",
                     mime="application/json",
                     key=f"design-spec-json-{run_id}",
@@ -212,7 +213,7 @@ def render_engineering(service, run_id, board, dispatch_task, *, live=False, req
                 st.markdown(f"### {title}\n\n{technical_body(title, body)}")
     if engineering.design or engineering.requirements:
         st.download_button("下载需求追踪矩阵 JSON",
-                           json.dumps(acceptance.trace_matrix(board), ensure_ascii=False, indent=2),
+                           redact_secrets(json.dumps(acceptance.trace_matrix(board), ensure_ascii=False, indent=2)),
                            file_name="trace-matrix.json", mime="application/json", key=f"trace-json-{run_id}")
         if not engineering.plan:
             st.download_button("下载需求追踪矩阵 Markdown", acceptance.render_markdown(engineering, board=board),
@@ -324,7 +325,7 @@ def render_engineering(service, run_id, board, dispatch_task, *, live=False, req
         has_deliverables = any(p.output for p in engineering.tasks.values())
         ex_cols = st.columns(4 if has_deliverables else 3)
         ex_cols[0].download_button(
-            "下载任务计划 JSON", current.model_dump_json(indent=2),
+            "下载任务计划 JSON", redact_secrets(current.model_dump_json(indent=2)),
             file_name="development-plan.json", mime="application/json",
             key=f"plan-json-{run_id}", icon=":material/data_object:", width="stretch",
         )
@@ -344,7 +345,7 @@ def render_engineering(service, run_id, board, dispatch_task, *, live=False, req
                 for task_id, progress in engineering.tasks.items():
                     if progress.output:
                         for item in progress.output.files:
-                            z.writestr(f"{task_id}/{item.path}", item.content)
+                            z.writestr(f"{task_id}/{item.path}", redact_secrets(item.content))
             ex_cols[3].download_button(
                 "下载分任务交付物", archive.getvalue(), file_name="task-deliverables.zip",
                 mime="application/zip", key=f"deliverables-{run_id}",

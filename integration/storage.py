@@ -12,6 +12,7 @@ from integration.budgets import PHASE_LABELS, PHASE_TASKS, TASK_PHASE
 from integration.context_budget import cached_tokens
 from integration.presentation import STAGES, STATUS
 from integration.schemas import Blackboard, BudgetPhase, DeliberationPause, RunConfig, canonical
+from integration.secret_guard import redact_secrets
 
 
 class BudgetLimit(RuntimeError):
@@ -88,6 +89,8 @@ class Store:
                 for row in db.execute("SELECT id,usage FROM calls WHERE usage IS NOT NULL"):
                     db.execute("UPDATE calls SET cached_tokens=? WHERE id=?",
                                (cached_tokens(json.loads(row["usage"])), row["id"]))
+            if "model" not in call_columns:
+                db.execute("ALTER TABLE calls ADD COLUMN model TEXT")
             if "diagnostic" not in call_columns:
                 db.execute("ALTER TABLE calls ADD COLUMN diagnostic TEXT")
             activity_columns = {row["name"] for row in db.execute("PRAGMA table_info(activities)")}
@@ -347,7 +350,7 @@ class Store:
             db.execute(
                 """INSERT INTO activities(run_id, created, detail, elapsed, stage, kind, state, subject)
                    SELECT id, ?, ?, ?, stage, ?, ?, ? FROM runs WHERE id=?""",
-                (time.time(), detail, elapsed, kind, state, subject, run_id),
+                (time.time(), redact_secrets(detail), elapsed, kind, state, redact_secrets(subject), run_id),
             )
 
     def activities(self, run_id: str) -> list[dict]:
@@ -419,6 +422,7 @@ class Store:
 
     @staticmethod
     def _finish(db: sqlite3.Connection, run_id: str, status: str, error: str | None = None) -> None:
+        error = redact_secrets(error)
         row = db.execute("SELECT status, cancel FROM runs WHERE id=?", (run_id,)).fetchone()
         now = time.time()
         db.execute(
@@ -447,7 +451,7 @@ class Store:
         input_hash: str,
         prompt_hash: str,
         estimate: int,
-        config: RunConfig,
+        config: RunConfig, *, model: str | None = None,
     ) -> tuple[int, float]:
         with self.connect(write=True) as db:
             row = db.execute("SELECT * FROM runs WHERE id=?", (run_id,)).fetchone()
@@ -511,9 +515,9 @@ class Store:
                         DeliberationPause(kind="tokens", phase=phase),
                     )
             cursor = db.execute(
-                """INSERT INTO calls(run_id, task, role, input_hash, prompt_hash, reserved, status)
-                   VALUES(?, ?, ?, ?, ?, ?, 'pending')""",
-                (run_id, task, role, input_hash, prompt_hash, estimate),
+                """INSERT INTO calls(run_id, task, role, input_hash, prompt_hash, reserved, status, model)
+                   VALUES(?, ?, ?, ?, ?, ?, 'pending', ?)""",
+                (run_id, task, role, input_hash, prompt_hash, estimate, redact_secrets(model or config.model)),
             )
             request_limit = config.project_file_timeout_seconds if task_name == "project_file" else 120
             return int(cursor.lastrowid), min(request_limit, remaining)
@@ -549,9 +553,9 @@ class Store:
                 (
                     status,
                     tokens,
-                    canonical(usage) if usage is not None else None,
+                    redact_secrets(canonical(usage)) if usage is not None else None,
                     seconds,
-                    diagnostic, cached_tokens(usage),
+                    redact_secrets(diagnostic), cached_tokens(usage),
                     call_id,
                 ),
             )
@@ -566,7 +570,7 @@ class Store:
         with self.connect(write=True) as db:
             db.execute(
                 "INSERT INTO call_receipts VALUES(?, ?, ?, ?, ?)",
-                (call_id, payload, self._actual_tokens(usage), canonical(usage) if usage is not None else None,
+                (call_id, payload, self._actual_tokens(usage), redact_secrets(canonical(usage)) if usage is not None else None,
                  elapsed),
             )
         with self.connect(write=True) as db:
@@ -635,7 +639,7 @@ class Store:
             return [
                 dict(row)
                 for row in db.execute(
-                    """SELECT task, role, input_hash, prompt_hash, tokens, usage, status, elapsed, diagnostic, cached_tokens
+                    """SELECT task, role, model, input_hash, prompt_hash, tokens, usage, status, elapsed, diagnostic, cached_tokens
                    FROM calls WHERE run_id=? AND (? OR status<>'cached') ORDER BY id""",
                     (run_id, include_cached),
                 )
