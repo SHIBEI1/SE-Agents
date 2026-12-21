@@ -39,6 +39,7 @@ from assignment1.convergence import (
     update_candidates,
 )
 from assignment1.options import next_id
+from assignment3.design_recheck import recheck
 from assignment3.project import generate_files, recover_project, write_project
 from assignment3.technical import build_report, context
 from langgraph.graph import END, START, StateGraph
@@ -1044,6 +1045,7 @@ class Workshop:
             if not funnel.state(board):
                 raise
             return self.scope_stop(state, board, "engineering_design", exc)
+        recheck(self.model, board)
         engineering.design_approval = None
         return self.commit(state, "engineering_design", board, halt=False, revise=False)
 
@@ -1094,6 +1096,8 @@ class Workshop:
             except ValueError as exc:
                 engineering.plan = None
                 return self.scope_stop(state, board, "task_decompose", exc)
+        if board.outcome == "partial" and (board.stop_reason or "").startswith("冻结范围校验未通过"):
+            board.outcome = None
         for task in engineering.plan.tasks:
             if not task.acceptance_ids:
                 task.acceptance_ids = ["AC-" + ref for ref in task.requirement_ids]
@@ -1300,6 +1304,8 @@ class Workshop:
                 phase, "tech",
                 {**source, "规格": design.model_dump(), "任务计划": plan.model_dump(),
                  "重大评审问题": findings,
+                 **({"各维扣分点": {k: d.issues for k, d in engineering.plan_review.dimensions.items()}}
+                    if engineering.plan_review.dimensions else {}),
                  "需求基线": [item.model_dump() for item in requirements.requirements] if requirements else [],
                  "已有技术报告": report.sections if report else {},
                  "用户补充说明": feedback,

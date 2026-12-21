@@ -29,6 +29,7 @@ from assignment3.acceptance import (
     verify_project,
 )
 from integration import prompts
+from integration.context_budget import ContextBudgetExceeded
 from integration.models import BuildModelTimeout, ModelError, ModelOutputTruncated, ModelRunner
 from integration.schemas import (
     DesignQuestion,
@@ -453,6 +454,50 @@ def validate_python_imports(path: str, content: str, local_modules: Set[str]) ->
         )
 
 
+def file_context(report: str) -> str:
+    """Keep the binding requirements and contracts when generating individual files."""
+    if len(report) < 20_000:
+        return report
+    sections = re.split(r"(?m)(?=^## )", report)
+    headings = ("详细需求与验收标准", "接口与集成契约", "安全、并发与故障处理", "设计修订与复核",
+                "约束", "目标、角色与版本范围", "数据模型与状态流转", "接口契约", "首版范围与人工决策")
+    selected = [part for part in sections if part.split("\n", 1)[0].removeprefix("## ").strip() in headings]
+    if not all(any(s.startswith("## " + key + "\n") for s in selected) for key in headings[:3]):
+        return report
+    return "\n".join(selected)
+
+
+class CombinedReview(InitialReview):
+    findings: list[Finding]
+
+
+def review_sources(model, payload, schema, validate):
+    """Keep whole files intact. Split only when the local context guard rejects input."""
+    try:
+        return model.run("project_review", "devil", payload, schema, validate)
+    except ContextBudgetExceeded:
+        files = payload["源码"]
+        report = file_context(payload["已确认报告"])
+        if report != payload["已确认报告"]:
+            return review_sources(model, {**payload, "已确认报告": report}, schema, validate)
+        if len(files) < 2:
+            raise
+    names = list(files)
+    middle = len(names) // 2
+    findings = []
+    choice = None
+    for group in (names[:middle], names[middle:]):
+        part = {**payload, "源码": {path: files[path] for path in group},
+                "完整文件清单": payload.get("完整文件清单", names),
+                "分批审查": "仅报告本批源码中可证实的问题，不得因其他批次未提供而判定文件缺失。"}
+        if choice:
+            part["允许提出用户取舍"] = False
+        result = review_sources(model, part, Review if choice else schema, validate)
+        findings.extend(result.findings)
+        choice = choice or getattr(result, "choice", None)
+    return CombinedReview(findings=findings, choice=choice)
+
+
 def generate_files(
     model: ModelRunner,
     idea: str,
@@ -550,6 +595,8 @@ def generate_files(
             else:
                 file_map[entry.path] = cached_content
                 return
+        # The checkpoint above binds the complete report, including omitted sections.
+        payload["已确认报告"] = file_context(report)
         stage("project_file")
         started = time.monotonic()
         model.store.activity(
@@ -687,12 +734,10 @@ def generate_files(
         }
         key = prefix + f"review:{digest([payload, prompts.TASKS['project_review']])}"
         if saved := model.store.cached(model.run_id, key):
-            return schema.model_validate_json(saved)
+            return CombinedReview.model_validate_json(saved)
         stage("project_review")
         started = time.monotonic()
-        result = model.run(
-            "project_review", "devil", payload, schema, validate_review,
-        )
+        result = review_sources(model, payload, schema, validate_review)
         model.store.activity(
             model.run_id, f"源码审查发现 {len(result.findings)} 项问题", time.monotonic() - started,
             kind="review", state="needs_review" if result.findings else "passed",

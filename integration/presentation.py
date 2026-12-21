@@ -81,6 +81,7 @@ STAGES = {
     "report_architecture": "设计架构与接口",
     "report_delivery": "编写实施与验收计划",
     "report_tests": "设计验收测试",
+    "report_recheck": "复核设计修订",
     "report_review": "复核技术设计",
     "technical_report": "汇总技术报告",
     "chat_frame": "理解输入",

@@ -183,6 +183,14 @@ def clean_plan(board, plan, config):
     for task in revised.tasks:
         task.requirement_ids = [ref for ref in task.requirement_ids if ref in required]
         task.module_ids = [m for m in task.module_ids if modules.get(m, set()).intersection(task.requirement_ids)]
+        for ref in task.requirement_ids:
+            if any(ref in modules[m] for m in task.module_ids):
+                continue
+            candidates = [m for m, refs in modules.items() if ref in refs]
+            if len(candidates) == 1:
+                task.module_ids.append(candidates[0])
+                f.repairs.append({"stage": "task_decompose", "action": "link_module",
+                                  "task": task.id, "requirement": ref, "module": candidates[0]})
         task.title = funnel.clean_text(board, task.title)
         for field in ("done_criteria", "deliverables"):
             setattr(task, field, [v for text in getattr(task, field) if (v := funnel.clean_text(board, text))])

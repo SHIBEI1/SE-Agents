@@ -41,36 +41,40 @@ REASON = "真实贯通验证：采纳当前推荐并确认全部人工决策，�
 _VISITS: dict[str, int] = {}
 
 
+def _approval_answer(kind: str, payload: dict) -> dict:
+    visit = _VISITS.get(kind, 0) + 1
+    _VISITS[kind] = visit
+    # 第一轮：有可核对假设 -> 进入逐条核对流程
+    if visit == 1 and payload.get("review_count"):
+        return {"action": "review_assumptions", "snapshot": payload["snapshot"]}
+    if payload.get("approval_blocked"):
+        if kind == "proposal_confirm" and payload.get("scope_frozen") and payload.get("evidence_targets"):
+            ids = list(payload["evidence_targets"])[:2]
+            return {
+                "action": "provide_evidence",
+                "snapshot": payload["snapshot"],
+                "issue_ids": ids,
+                "verdict": "supported",
+                "source": "校方公开自习空间开放时间页面 https://open.example.edu.cn/rooms（课程演示数据源）",
+                "excerpt": "试点空间开放时间由校方公开页面发布，字段含开放时段与更新时间，可作为首版静态数据源；验收阶段核实现场一致性。",
+            }
+        return {
+            "approve": False,
+            "snapshot": payload["snapshot"],
+            "feedback": "请补充关键异议的证据与处置后再提交。",
+        }
+    value = {"approve": True, "snapshot": payload["snapshot"]}
+    if payload.get("needs_risk_ack"):
+        value["risk_ack"] = True
+    return value
+
+
 def auto_answer(request: dict) -> dict:
     kind = request["kind"]
     payload = request["payload"]
 
     if kind in {"proposal_confirm", "requirements_confirm", "design_confirm", "plan_confirm"}:
-        visit = _VISITS.get(kind, 0) + 1
-        _VISITS[kind] = visit
-        # 第一轮：有可核对假设 -> 进入逐条核对流程
-        if visit == 1 and payload.get("review_count"):
-            return {"action": "review_assumptions", "snapshot": payload["snapshot"]}
-        if payload.get("approval_blocked"):
-            if kind == "proposal_confirm" and payload.get("scope_frozen") and payload.get("evidence_targets"):
-                ids = list(payload["evidence_targets"])[:2]
-                return {
-                    "action": "provide_evidence",
-                    "snapshot": payload["snapshot"],
-                    "issue_ids": ids,
-                    "verdict": "supported",
-                    "source": "校方公开自习空间开放时间页面 https://open.example.edu.cn/rooms（课程演示数据源）",
-                    "excerpt": "试点空间开放时间由校方公开页面发布，字段含开放时段与更新时间，可作为首版静态数据源；验收阶段核实现场一致性。",
-                }
-            return {
-                "approve": False,
-                "snapshot": payload["snapshot"],
-                "feedback": "请补充关键异议的证据与处置后再提交。",
-            }
-        value = {"approve": True, "snapshot": payload["snapshot"]}
-        if payload.get("needs_risk_ack"):
-            value["risk_ack"] = True
-        return value
+        return _approval_answer(kind, payload)
 
     if kind == "funnel_directions":
         picks = payload.get("recommended_ids") or [item["id"] for item in payload["options"][:2]]
@@ -91,8 +95,6 @@ def auto_answer(request: dict) -> dict:
             rankings, key=lambda r: r.get("score") or r.get("total") or 0
         )["option_id"]
         value = {"option_id": chosen}
-        if payload.get("round") == 2 and payload.get("rankings"):
-            pass
         return value
 
     if kind == "funnel_tradeoff":

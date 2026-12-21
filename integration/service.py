@@ -363,6 +363,13 @@ class Service:
         )
 
     @staticmethod
+    def can_recover_plan(run: dict, board: Blackboard) -> bool:
+        return bool(run["status"] == "partial" and run["stage"] == "task_decompose"
+                    and funnel.state(board) and board.engineering and board.engineering.design_approval
+                    and not board.engineering.plan and not board.deliberation.pause
+                    and (board.stop_reason or "").startswith("冻结范围校验未通过"))
+
+    @staticmethod
     def can_recover_requirements(run: dict, board: Blackboard) -> bool:
         f = funnel.state(board)
         return bool(run["status"] == "partial" and run["stage"] in {"requirements_spec", "scope_validate"}
@@ -603,12 +610,13 @@ class Service:
                 ):
                     raise ValueError("请提高触发停机的上限后继续。")
             reopen_problem = recheck_coverage = reopen_conditional = review_reserve = reopen_signoff = False
-            recheck_practical = recover_spec = False
+            recheck_practical = recover_spec = recover_plan = False
             if row["status"] == "partial":
                 saved = self.store.board(run_id, row["revision"])
                 recheck_practical = self.can_recheck_practical(row, saved, config)
                 reopen_problem = self.can_reopen_problem(row, saved)
                 recheck_coverage = self.can_recheck_coverage(row, saved)
+                recover_plan = self.can_recover_plan(row, saved)
                 recover_spec = self.can_recover_requirements(row, saved)
                 reopen_conditional = self.can_reopen_conditional(row, saved)
                 review_reserve = self.can_review_reserve(row, saved)
@@ -623,9 +631,9 @@ class Service:
                     raise ValueError("请先恢复保存的预算检查点")
                 change = funnel.change_request(saved, reopen, config.max_reopens)
                 recheck_practical = reopen_problem = recheck_coverage = review_reserve = False
-                reopen_conditional = reopen_signoff = recover_spec = False
+                reopen_conditional = reopen_signoff = recover_spec = recover_plan = False
             reopen_proposal = reopen_conditional or reopen_signoff
-            if reopen is None and not (recover_spec or recheck_practical or reopen_problem or recheck_coverage or reopen_proposal or review_reserve or pause) and row["status"] not in {
+            if reopen is None and not (recover_plan or recover_spec or recheck_practical or reopen_problem or recheck_coverage or reopen_proposal or review_reserve or pause) and row["status"] not in {
                 "queued", "waiting_input", "failed", "interrupted",
             }:
                 raise ValueError("该运行已结束。")
@@ -716,6 +724,13 @@ class Service:
                                 as_node="feasibility_gate",
                             )
                             snapshot = graph.get_state(graph_config)
+                    if recover_plan:
+                        if (answer is not None or chat is not None or self.pending(snapshot)
+                                or snapshot.values.get("revision") != row["revision"] or snapshot.next):
+                            raise ValueError("未找到可恢复的任务拆分检查点。")
+                        graph.update_state(graph_config, {"halt": False, "revise": False, "plan_action": ""},
+                                           as_node="design_confirm")
+                        snapshot = graph.get_state(graph_config)
                     if recover_spec:
                         if (answer is not None or chat is not None or self.pending(snapshot)
                                 or snapshot.values.get("revision") != row["revision"] or snapshot.next):

@@ -123,7 +123,10 @@ def test_python_acceptance_uses_current_interpreter(tmp_path, monkeypatch, test_
             "db.executemany('INSERT INTO orders VALUES (?)', [(24,), (24,)])\n"
             "class Handler(BaseHTTPRequestHandler):\n"
             "    def do_GET(self):\n"
+            "        if self.path == '/health': assert self.headers.get('Cookie') == 'session=demo'\n"
+            "        if self.path == '/anonymous': assert not self.headers.get('Cookie')\n"
             "        self.send_response(200)\n"
+            "        self.send_header('Set-Cookie', 'session=demo; Path=/; HttpOnly')\n"
             "        self.send_header('Content-Type', 'application/json')\n"
             "        self.end_headers()\n"
             "        total = db.execute('SELECT SUM(amount) FROM orders').fetchone()[0]\n"
@@ -140,8 +143,9 @@ def test_python_acceptance_uses_current_interpreter(tmp_path, monkeypatch, test_
             "entry": "app/server.py",
             "tests": ["tests/test_total.py"],
             "checks": [
-                {"label": "账单", "path": "/total", "fields": {"total": 48}},
+                {"label": "账单", "path": "/total?area=东区", "fields": {"total": 48}},
                 {"label": "服务可访问", "path": "/health"},
+                {"label": "匿名访问", "path": "/anonymous", "headers": {"Cookie": ""}},
             ],
         }
     )
@@ -991,3 +995,47 @@ def test_setup_execution_catches_undefined_vm_exports_without_credentials(monkey
     else:
         with pytest.raises(ValueError, match="导出 state 为 undefined"):
             check_test_setup(entry, setup, {})
+
+
+def test_large_file_context_preserves_binding_sections():
+    from assignment3.project import file_context
+
+    report = "## 详细需求与验收标准\nR1\n## 接口与集成契约\nA1\n## 安全、并发与故障处理\nS1\n"
+    report += "## 设计修订与复核\n修正内容\n## 任务排期\n" + "x" * 21000
+    compact = file_context(report)
+    assert all(item in compact for item in ["R1", "A1", "S1", "修正内容"])
+    assert "任务排期" not in compact
+    incomplete = report.replace("接口与集成契约", "未知标题")
+    assert file_context(incomplete) == incomplete
+
+def test_split_review_keeps_all_files_and_findings():
+    from assignment3.project import Review, review_sources
+
+    from integration.context_budget import ContextBudgetExceeded
+
+    seen = []
+
+    def run(task, role, payload, schema, validate):
+        assert task == "project_review" and role == "devil"
+        files = payload["源码"]
+        if len(files) > 2:
+            raise ContextBudgetExceeded("输入过长")
+        seen.extend(files)
+        return schema(findings=[{"path": p, "issue": "核对文件接口"} for p in files])
+
+    sources = {f"{i}.py": str(i) for i in range(7)}
+    review = review_sources(SimpleNamespace(run=run), {"源码": sources, "已确认报告": "需求"}, Review, None)
+    assert seen == list(sources)
+    assert [f.path for f in review.findings] == seen
+
+
+def test_capture_cannot_supply_its_own_assertion():
+    plan = RuntimeAcceptance.model_validate({
+        "runtime": "python", "surface": "api", "entry": "app.py", "tests": ["tests/test_app.py"],
+        "checks": [
+            {"label": "登录", "path": "/login", "fields": {"token": "{{csrf}}"}, "capture": {"csrf": "token"}},
+            {"label": "访问", "path": "/api"},
+        ],
+    })
+    with pytest.raises(ValueError, match="尚未捕获"):
+        validate_runtime_plan(plan, {"app.py", "tests/test_app.py"})

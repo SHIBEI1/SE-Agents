@@ -14,8 +14,14 @@ import time
 from pathlib import Path, PurePosixPath
 from typing import Literal
 from urllib.error import HTTPError
-from urllib.parse import urlencode
-from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
+from urllib.parse import quote, urlencode
+from urllib.request import (
+    HTTPCookieProcessor,
+    HTTPRedirectHandler,
+    ProxyHandler,
+    Request,
+    build_opener,
+)
 
 from pydantic import Field, JsonValue, field_validator, model_validator
 
@@ -130,7 +136,13 @@ def validate_runtime_plan(plan: RuntimeAcceptance, paths: set[str]) -> None:
         not step.path.startswith("/") or step.path.startswith(("//", "/\\")) for step in plan.checks
     ):
         raise ValueError("验收请求必须使用以 / 开头的本机应用路径。")
+    available = {"ADMIN_PASSWORD"}
     for step in plan.checks:
+        inputs = [step.path, step.body, step.form, step.headers, step.fields]
+        refs = set(re.findall(r"\{\{([A-Za-z0-9_]+)\}\}", json.dumps(inputs)))
+        if unknown := refs - available:
+            raise ValueError(f"{step.label} 引用了尚未捕获的变量 {sorted(unknown)}，只能使用之前步骤保存的值。")
+        available.update(step.capture)
         if step.capture and not 200 <= step.status < 300:
             raise ValueError(f"{step.label} 的 capture 需要成功的 JSON 响应；跳转不能用 capture 读取 Location。")
         paths_to_check = [*step.fields, *step.capture.values()]
@@ -474,8 +486,8 @@ def check_http(model, plan, port, proc, logs, output):
         kind="check", state="passed", subject="启动",
     )
 
-    opener = build_opener(ProxyHandler({}), NoRedirect())
-    saved = {}
+    opener = build_opener(ProxyHandler({}), NoRedirect(), HTTPCookieProcessor())
+    saved = {"ADMIN_PASSWORD": "local-acceptance-password"}
     routes = []
 
     def fill(value):
@@ -517,7 +529,7 @@ def check_http(model, plan, port, proc, logs, output):
             ):
                 raise ValueError("验收路径无效")
             request = Request(
-                f"http://127.0.0.1:{port}" + path,
+                f"http://127.0.0.1:{port}" + quote(path, safe="/?=&%:+,;@!$()*~"),
                 data=body,
                 headers=headers,
                 method=step.method,

@@ -14,7 +14,7 @@ PHASE_TASKS: dict[BudgetPhase, tuple[str, ...]] = {
     "trade_study": ("score", "score_feedback", "signoff", "revise"),
     "refinement": ("scope_refine",),
     "specification": ("scope_repair", "requirements_spec", "requirement_trace", "engineering_design", "report_scope",
-                      "report_architecture", "report_tests", "report_review", "report_delivery",
+                      "report_architecture", "report_tests", "report_review", "report_recheck", "report_delivery",
                       "benchmark_direct_spec"),
 }
 TASK_PHASE = {task: phase for phase, tasks in PHASE_TASKS.items() for task in tasks}

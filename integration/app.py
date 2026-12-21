@@ -1067,6 +1067,11 @@ if config.mode != "mock" and (pause := service.resumable_pause(run, board, confi
                     st.caption("已累计的用量和轮次继续计入对应的上限。")
                     if st.form_submit_button("更新上限并继续", type="primary"):
                         schedule_budget_resume(run_id, run["revision"], int(new_limit))
+elif service.can_recover_plan(run, board):
+    with thread:
+        st.info("任务拆分未通过范围校验，已保留确认过的设计。")
+        if st.button("从已确认设计恢复任务拆分", key=f"recover-plan-{run_id}", type="primary"):
+            schedule(run_id)
 elif service.can_recover_requirements(run, board):
     with thread:
         st.info("已保存首版范围和需求草稿。可以重新校验原稿，再逐条核对假设。")
