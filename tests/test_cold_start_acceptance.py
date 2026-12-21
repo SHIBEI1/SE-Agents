@@ -1,11 +1,12 @@
 import hashlib
 import json
 import shutil
+import subprocess
 import sys
 from pathlib import Path
 
 import pytest
-from assignment3.acceptance import RuntimeAcceptance, verify_project
+from assignment3.acceptance import PYTHON_TESTS, RuntimeAcceptance, verify_project
 from assignment3.project import project_checks
 
 from integration.models import ModelRunner
@@ -43,3 +44,40 @@ def test_snapshot(demo, tmp_path, monkeypatch):
     assert snapshot["snapshot_sha256"] in project_checks([], result)
     files["docs/project-contract.json"] = "{}"
     assert verify_project(model, files, plan, True).status == "failed"
+
+
+@pytest.mark.parametrize(("winerror", "failures", "expected"), [(32, 2, 3), (32, 8, 5), (5, 1, 1)])
+def test_windows_cleanup_retries_only_transient_locks(tmp_path, winerror, failures, expected):
+    # Run the isolated harness on every platform with a controlled cleanup failure.
+    setup = f"""
+import tempfile
+calls = []
+def cleanup(directory):
+    calls.append(directory)
+    if len(calls) <= {failures}:
+        error = PermissionError("locked")
+        error.winerror = {winerror}
+        raise error
+tempfile.TemporaryDirectory.cleanup = cleanup
+"""
+    case = f"""
+import tempfile
+import unittest
+
+class Cleanup(unittest.TestCase):
+    def test_lock(self):
+        from __main__ import calls
+        if {expected} > {failures}:
+            tempfile.TemporaryDirectory.cleanup(None)
+        else:
+            with self.assertRaises(PermissionError):
+                tempfile.TemporaryDirectory.cleanup(None)
+        self.assertEqual(len(calls), {expected})
+"""
+    (tmp_path / "test_lock.py").write_text(case, encoding="utf8")
+    harness = PYTHON_TESTS.replace('if sys.platform == "win32":', 'if True:')
+    result = subprocess.run(
+        [sys.executable, "-I", "-S", "-c", setup + harness, "test_lock.py"],
+        cwd=tmp_path, timeout=15, capture_output=True,
+    )
+    assert result.returncode == 0, result.stderr

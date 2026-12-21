@@ -173,6 +173,22 @@ import unittest
 # still holds a handle. Collect before unittest runs temporary-dir cleanups.
 if sys.platform == "win32":
     import gc
+    import tempfile
+    import time
+
+    # A child server can briefly retain its working directory after wait().
+    # Retry only TemporaryDirectory cleanup, never the test or its assertions.
+    original_cleanup = tempfile.TemporaryDirectory.cleanup
+    def cleanup_after_exit(directory):
+        for attempt in range(5):
+            try:
+                return original_cleanup(directory)
+            except PermissionError as exc:
+                if getattr(exc, "winerror", None) != 32 or attempt == 4:
+                    raise
+                time.sleep(0.05 * 2**attempt)
+    tempfile.TemporaryDirectory.cleanup = cleanup_after_exit
+
     original_cleanups = unittest.TestCase.doCleanups
     def collect_then_cleanup(case):
         gc.collect()

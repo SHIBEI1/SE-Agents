@@ -2,7 +2,7 @@
 
 import re
 
-from integration.benchmark_fixtures import spec_reply
+from integration.benchmark_fixtures import primary_option, spec_reply
 from integration.schemas import WEIGHTS
 
 OPTIONS = {
@@ -128,6 +128,8 @@ def mock_semantic(payload: dict) -> dict:
 
 def example_acceptance(name):
     examples = {
+        "查询可用时段并拒绝并发冲突": "Given 会议室九点可用 When 两人并发预约九点 Then 恰好一条预约成功，另一条返回冲突",
+        "取消预约并保留操作记录": "Given 九点已预约 When 取消预约 Then 九点重新开放且保留预约与取消记录",
         "四则运算": "Given 输入 2 和 3 When 选择加法 Then 显示结果 5",
         "除零提示": "Given 输入 2 和 0 When 选择除法 Then 显示除数不能为零",
         "清空输入": "Given 已输入 2 When 点击清空 Then 输入框为空",
@@ -375,10 +377,8 @@ def mock_reply(task: str, role: str, payload: dict) -> dict:
             "devil": "服务需求可能不值得开发，建议先用人工方式检验。",
         }[role]
         option = OPTIONS[key]
-        if role == "pm" and "四则" in payload.get("idea", ""):
-            option = dict(title="四则计算器", approach="本机计算两个数的运算结果", value="即时得到结果",
-                          features=["四则运算", "除零提示", "清空输入"], limitations="仅支持两个操作数",
-                          assumptions=[])
+        if role == "pm":
+            option = primary_option(payload.get("idea", ""), payload.get("lightweight", False), option)
         if "dimensions" in payload:
             index = ("directory", "integration", "manual").index(key)
             option = {

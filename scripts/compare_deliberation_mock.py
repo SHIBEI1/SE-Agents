@@ -28,12 +28,14 @@ def run(idea):
             if not request:
                 break
             stops.append(request["kind"])
-            row = service.execute(identifier, _auto_answer(request))
+            row = service.execute(identifier, _auto_answer(request), demo=True)
         metrics = service.store.stage_metrics(identifier)
+        ledger = service.store.board(identifier).deliberation
         return {
+            "selected_tier": getattr(ledger, "selected_tier", None),
             "idea": idea, "status": row["status"], "stops": stops, "estimated": True,
-            "totals": {k: sum(v[k] for v in metrics.values())
-                       for k in ("calls", "input_tokens", "output_tokens", "tokens")},
+            "totals": {k: sum(v.get(k, 0) for v in metrics.values())
+                       for k in ("calls", "input_tokens", "output_tokens", "tokens", "cached_tokens")},
         }
 
 

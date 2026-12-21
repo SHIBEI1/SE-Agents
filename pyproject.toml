@@ -35,4 +35,43 @@ line-length = 100
 extend-exclude = [".bootstrap", ".cache", ".python", "data"]
 
 [tool.ruff.lint]
-select = ["E4", "E7", "E9", "F", "I"]
+select = ["E4", "E7", "E9", "F", "I", "C901"]
+
+
+[tool.ruff.lint.mccabe]
+max-complexity = 15
+
+[tool.ruff.lint.per-file-ignores]
+# T-08 baseline. Remove each exception once the named functions are at or below 15.
+"assignment-1/assignment1/chat.py" = ["C901"]  # TODO: refactor question_text, chat_answer
+"assignment-1/assignment1/decision_policy.py" = ["C901"]  # TODO: refactor review_hard_claims
+"assignment-1/assignment1/deliberation.py" = ["C901"]  # TODO: refactor record_objections
+"assignment-1/assignment1/funnel.py" = ["C901"]  # TODO: refactor guard, change_request
+"assignment-1/assignment1/negotiation.py" = ["C901"]  # TODO: refactor apply_revision
+"assignment-1/assignment1/scope_contract.py" = ["C901"]  # TODO: refactor validate_content
+"assignment-1/assignment1/scope_repair.py" = ["C901"]  # TODO: refactor complete
+"assignment-2/src/orchestrator/agent_executor.py" = ["C901"]  # TODO: refactor execute_agent
+"assignment-2/src/orchestrator/cli.py" = ["C901"]  # TODO: refactor main
+"assignment-2/src/orchestrator/contracts.py" = ["C901"]  # TODO: refactor design_spec_from_markdown
+"assignment-2/src/orchestrator/dashboard.py" = ["C901"]  # TODO: refactor serve, perform_action
+"assignment-2/src/orchestrator/plan.py" = ["C901"]  # TODO: refactor validate_plan
+"assignment-3/assignment3/acceptance.py" = ["C901"]  # TODO: refactor verify_project, check_http
+"assignment-3/assignment3/flow_graph.py" = ["C901"]  # TODO: refactor graph_edges, stages, workflow_graph
+"assignment-3/assignment3/handoff.py" = ["C901"]  # TODO: refactor inspect_handoff
+"assignment-3/assignment3/project.py" = ["C901"]  # TODO: refactor validate_source, generate_files, generate, publish_into_directory
+"assignment-3/assignment3/technical.py" = ["C901"]  # TODO: refactor build_report
+"integration/acceptance.py" = ["C901"]  # TODO: refactor trace_matrix
+"integration/app.py" = ["C901"]  # TODO: refactor details
+"integration/context_budget.py" = ["C901"]  # TODO: refactor compact_board_context
+"integration/demo_data/marketplace/app.py" = ["C901"]  # TODO: refactor do_GET, submit
+"integration/engineering_ui.py" = ["C901"]  # TODO: refactor render_engineering, render_board
+"integration/human.py" = ["C901"]  # TODO: refactor validate_answer
+"integration/mock.py" = ["C901"]  # TODO: refactor scope_reply, mock_reply
+"integration/models.py" = ["C901"]  # TODO: refactor run
+"integration/planning.py" = ["C901"]  # TODO: refactor validate_spec
+"integration/reporting.py" = ["C901"]  # TODO: refactor export_design_spec, export_markdown
+"integration/service.py" = ["C901"]  # TODO: refactor _execute_once
+"integration/storage.py" = ["C901"]  # TODO: refactor reserve
+"integration/workflow.py" = ["C901"]  # TODO: refactor plan_review, plan_repair, apply
+"tests/test_assignment1_p2.py" = ["C901"]  # TODO: refactor test_requested_revision_can_be_completed_as_a_separate_model_step
+"tests/test_project_build.py" = ["C901"]  # TODO: refactor test_confirmed_report_builds_project, reply

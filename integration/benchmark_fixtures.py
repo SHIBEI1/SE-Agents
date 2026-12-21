@@ -46,3 +46,16 @@ def spec_reply(task: str, payload: dict) -> dict:
         "constraints": limits,
         "assumptions": ["模拟案例需在实际目标设备上验收。"],
     }
+
+
+def primary_option(idea: str, lightweight: bool, default: dict) -> dict:
+    """Match the PM recommendation to the scenario before narrowing the scope."""
+    if "四则" in idea:
+        return dict(title="四则计算器", approach="本机计算两个数的运算结果", value="即时得到结果",
+                    features=["四则运算", "除零提示", "清空输入"], limitations="仅支持两个操作数",
+                    assumptions=[])
+    if lightweight and "会议室" in idea:
+        return dict(title="会议室预约", approach="按会议室和时段登记预约，原子核对冲突",
+                    value="避免时段重复占用", limitations="仅支持单一办公地点", assumptions=[],
+                    features=["查询可用时段并拒绝并发冲突", "取消预约并保留操作记录", "预约提醒"])
+    return default
