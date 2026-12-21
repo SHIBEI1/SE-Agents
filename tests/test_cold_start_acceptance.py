@@ -3,10 +3,16 @@ import json
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 import pytest
-from assignment3.acceptance import PYTHON_TESTS, RuntimeAcceptance, verify_project
+from assignment3.acceptance import (
+    PYTHON_TESTS,
+    ColdStartDirectory,
+    RuntimeAcceptance,
+    verify_project,
+)
 from assignment3.project import project_checks
 
 from integration.models import ModelRunner
@@ -44,6 +50,33 @@ def test_snapshot(demo, tmp_path, monkeypatch):
     assert snapshot["snapshot_sha256"] in project_checks([], result)
     files["docs/project-contract.json"] = "{}"
     assert verify_project(model, files, plan, True).status == "failed"
+
+
+@pytest.mark.parametrize(("winerror", "failures", "expected"), [(32, 2, 3), (32, 8, 5), (5, 1, 1)])
+def test_cold_start_directory_cleanup(monkeypatch, tmp_path, winerror, failures, expected):
+    original = tempfile.TemporaryDirectory.cleanup
+    calls = 0
+
+    def cleanup(directory):
+        nonlocal calls
+        calls += 1
+        if calls <= failures:
+            error = PermissionError("locked")
+            error.winerror = winerror
+            raise error
+        original(directory)
+
+    directory = ColdStartDirectory(dir=tmp_path)
+    monkeypatch.setattr(tempfile.TemporaryDirectory, "cleanup", cleanup)
+    monkeypatch.setattr("assignment3.acceptance.time.sleep", lambda delay: None)
+    if failures >= expected:
+        with pytest.raises(PermissionError):
+            directory.cleanup()
+        original(directory)
+    else:
+        directory.cleanup()
+    assert calls == expected
+    assert not Path(directory.name).exists()
 
 
 @pytest.mark.parametrize(("winerror", "failures", "expected"), [(32, 2, 3), (32, 8, 5), (5, 1, 1)])

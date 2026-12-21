@@ -281,6 +281,19 @@ def snapshot(root, files, plan):
                 json.dumps(hashes, sort_keys=True).encode()).hexdigest()}
 
 
+class ColdStartDirectory(tempfile.TemporaryDirectory):
+    """Allow a Windows server to release its SQLite handle after process exit."""
+
+    def cleanup(self):
+        for attempt in range(5):
+            try:
+                return super().cleanup()
+            except PermissionError as exc:
+                if getattr(exc, "winerror", None) != 32 or attempt == 4:
+                    raise
+                time.sleep(0.05 * 2**attempt)
+
+
 def verify_project(
     model: ModelRunner, files: dict[str, str], plan: RuntimeAcceptance | None, enabled: bool
 ) -> ProjectAcceptance:
@@ -323,7 +336,7 @@ def verify_project(
                 return ProjectAcceptance(
                     status="not_run", summary="本机自动验收支持仅使用 Node.js 内置模块的项目。"
                 )
-        with tempfile.TemporaryDirectory(prefix="se-agents-check-") as directory:
+        with ColdStartDirectory(prefix="se-agents-check-") as directory:
             root = Path(directory).resolve()
             if root.is_relative_to(Path.cwd().resolve()):
                 raise ValueError("冷启动目录必须位于工作区之外")

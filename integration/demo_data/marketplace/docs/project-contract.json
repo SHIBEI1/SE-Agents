@@ -79,12 +79,23 @@
         }
       },
       {
+        "label": "登录后可打开发布页",
+        "method": "GET",
+        "path": "/item/new",
+        "status": 200,
+        "body": null,
+        "headers": {},
+        "fields": {},
+        "capture": {},
+        "html": null
+      },
+      {
         "label": "匿名访问仍需登录才能发布",
         "method": "GET",
         "path": "/item/new",
         "status": 302,
         "body": null,
-        "headers": {},
+        "headers": {"Cookie": ""},
         "fields": {},
         "capture": {},
         "html": null
