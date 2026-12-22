@@ -29,8 +29,9 @@ from assignment3.acceptance import (
     validate_runtime_plan,
     verify_project,
 )
+from assignment3.contracts_check import build_interface_index, check_cross_file_contracts
 from integration import prompts
-from integration.context_budget import ContextBudgetExceeded
+from integration.context_budget import ContextBudgetExceeded, estimate_tokens
 from integration.models import BuildModelTimeout, ModelError, ModelOutputTruncated, ModelRunner
 from integration.schemas import (
     DesignQuestion,
@@ -51,8 +52,8 @@ DESIGN = "docs/approved-design.md"
 CHECKS = "docs/build-checks.md"
 CONTRACTS = "docs/project-contract.json"
 RESERVED = {MARKER, DESIGN, CHECKS, CONTRACTS}
-FILE_LIMIT = 30_000
-PROJECT_LIMIT = 360_000
+FILE_LIMIT = 40_000
+PROJECT_LIMIT = 600_000
 MARKER_LIMIT = 120_000
 COMPONENT = re.compile(r"[A-Za-z0-9_.@+()\[\]-]+")
 
@@ -69,7 +70,7 @@ class Plan(Record):
     model_config = ConfigDict(extra="ignore")
 
     contracts: str | list[JsonValue] | dict[str, JsonValue]
-    files: list[PlannedFile] = Field(min_length=3, max_length=32)
+    files: list[PlannedFile] = Field(min_length=3, max_length=48)
     acceptance: RuntimeAcceptance | None = None
 
     @field_validator("files", mode="before")
@@ -154,7 +155,7 @@ def check_javascript(path: str, content: str) -> None:
     if node := shutil.which("node"):
         result = subprocess.run(
             [node, "--input-type=module", "--check"], input=content,
-            capture_output=True, text=True, timeout=10,
+            capture_output=True, encoding="utf-8", errors="replace", timeout=10,
         )
         if result.returncode:
             raise ValueError(f"{path} JavaScript 语法错误：{result.stderr[:1200]}")
@@ -187,7 +188,7 @@ def check_test_setup(entry: PlannedFile, setup: str, dependencies: dict[str, str
             result = subprocess.run(
                 [node, "--permission", f"--allow-fs-read={root}", f"--allow-fs-write={root}",
                  "--input-type=module", "-e", wrapper],
-                cwd=root, env=env, capture_output=True, text=True, timeout=10,
+                cwd=root, env=env, capture_output=True, encoding="utf-8", errors="replace", timeout=10,
             )
         except subprocess.TimeoutExpired:
             raise ValueError("测试公共准备执行超过 10 秒；移除持续计时器，确保初始化能够结束。") from None
@@ -499,6 +500,84 @@ def review_sources(model, payload, schema, validate):
     return CombinedReview(findings=findings, choice=choice)
 
 
+LAYERS = ("layer_0_core", "layer_1_backend", "layer_2_frontend", "layer_3_tests_and_docs")
+
+
+def partition_plan_layers(files: list[PlannedFile], acceptance: RuntimeAcceptance | None) -> list[tuple[str, list[PlannedFile]]]:
+    def rank(entry):
+        path = PurePosixPath(entry.path.lower())
+        if (acceptance and entry.path in acceptance.tests or path.suffix == ".md"
+                or set(path.parts) & {"tests", "test", "__tests__", "spec"}
+                or ".test." in path.name or path.name.startswith("test_")):
+            return 3
+        if acceptance and entry.path == acceptance.entry and acceptance.surface != "static":
+            return 1
+        if path.suffix in {".html", ".htm", ".css"} or set(path.parts) & {"static", "templates", "public", "frontend"}:
+            return 2
+        if path.suffix in {".sql", ".toml", ".json"} or path.stem in {"db", "database", "models", "storage", "config", "schema"}:
+            return 0
+        if path.suffix in {".js", ".mjs", ".cjs"} and acceptance and acceptance.surface == "static":
+            return 2
+        return 1
+
+    # validate_plan guarantees a topological input. Promote prerequisites transitively.
+    ranks = {entry.path: rank(entry) for entry in files}
+    for entry in reversed(files):
+        for dependency in entry.dependencies:
+            ranks[dependency] = min(ranks[dependency], ranks[entry.path])
+    return [(name, group) for n, name in enumerate(LAYERS)
+            if (group := [entry for entry in files if ranks[entry.path] == n])]
+
+
+def backend_smoke(files: dict[str, str], plan: RuntimeAcceptance) -> str:
+    with tempfile.TemporaryDirectory(prefix="se-backend-") as directory:
+        root = Path(directory).resolve()
+        for path, content in files.items():
+            target = root / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(content, encoding="utf8")
+        env = {k: os.environ[k] for k in ("SYSTEMROOT", "WINDIR") if k in os.environ}
+        env.update(HOME=str(root), USERPROFILE=str(root), TEMP=str(root), TMP=str(root),
+                   DB_PATH=str(root / "acceptance.sqlite"), PORT="0", HOST="127.0.0.1",
+                   JWT_SECRET="local-acceptance-secret", ADMIN_PASSWORD="local-acceptance-password")
+        if plan.runtime == "python":
+            module = ".".join(PurePosixPath(plan.entry).with_suffix("").parts)
+            command = [sys.executable, "-I", "-S", "-X", "utf8", "-c",
+                       f"import sys,importlib;sys.path.insert(0,'.');importlib.import_module({module!r})"]
+        elif node := shutil.which("node"):
+            command = [node, "--check", "./" + plan.entry]
+        else:
+            return ""
+        try:
+            result = subprocess.run(command, cwd=root, env=env, capture_output=True, stdin=subprocess.DEVNULL,
+                                    timeout=10, encoding="utf8", errors="replace")
+        except subprocess.TimeoutExpired:
+            return "入口导入超时，请避免在模块导入时直接启动服务。"
+        return result.stderr[-2000:] or "入口导入失败" if result.returncode else ""
+
+
+def select_repair_files(file_map: dict[str, str], acceptance_output: str,
+                        runtime_plan: RuntimeAcceptance | None) -> dict[str, str]:
+    if sum(map(len, file_map.values())) <= 60_000:
+        return file_map.copy()
+    log = acceptance_output.replace("\\", "/")
+    paths = [path for path in file_map if path in log]
+    if runtime_plan:
+        paths.extend(test for test in runtime_plan.tests if PurePosixPath(test).name in log)
+        paths.append(runtime_plan.entry)
+    return {path: file_map[path] for path in paths if path in file_map}
+
+
+def guard_test_counts(outcome: ProjectAcceptance, best_passed_tests: int) -> ProjectAcceptance:
+    metrics = outcome.test_metrics
+    if outcome.status == "passed" and (metrics.get("passed", 0) < best_passed_tests or metrics.get("skipped", 0)):
+        reason = (f"修复通过删减/跳过测试绕过失败。请恢复被删测试与断言，取消跳过，"
+                  f"至少通过 {best_passed_tests} 项测试。")
+        return outcome.model_copy(update={"status": "failed", "summary": reason,
+                                          "output": outcome.output + "\n" + reason})
+    return outcome
+
+
 def generate_files(
     model: ModelRunner,
     idea: str,
@@ -549,7 +628,7 @@ def generate_files(
     }
     file_map: dict[str, str] = {}
 
-    def generate(entry: PlannedFile, problems: list[str]) -> None:
+    def generate(entry: PlannedFile, problems: list[str], *, layer_patch=False) -> None:
         action = "修复" if problems else "生成"
         kind = "file_repair" if problems else "file"
         dependency_code = {path: file_map[path] for path in entry.dependencies}
@@ -582,9 +661,11 @@ def generate_files(
                 prompts.TASKS["project_test_outline"], prompts.TASKS["project_test_case"],
                 "runtime-setup-v1" if verify_locally else "syntax-setup-v1",
             ])
+        legacy_key = prefix + f"file:{digest(payload)}"
+        payload["项目接口索引"] = build_interface_index(file_map)
         key = prefix + f"file:{digest(payload)}"
         html_prefix = None
-        if saved := model.store.cached(model.run_id, key):
+        if saved := model.store.cached(model.run_id, key) or model.store.cached(model.run_id, legacy_key):
             cached_content = None
             try:
                 cached_content = json.loads(saved)
@@ -598,6 +679,12 @@ def generate_files(
                 return
         # The checkpoint above binds the complete report, including omitted sections.
         payload["已确认报告"] = file_context(report)
+        limit = getattr(getattr(model, "config", None), "max_context_tokens", 64000)
+        for sources in (related_code, dependency_code):
+            for path in sorted(sources, key=lambda k: (k.endswith((".css", ".html")), len(sources[k])), reverse=True):
+                if sum(map(len, sources.values())) <= 24000 and estimate_tokens(payload) < limit * 0.8:
+                    break
+                del sources[path]
         stage("project_file")
         span_id = uuid.uuid4().hex
         started = time.monotonic()
@@ -611,6 +698,10 @@ def generate_files(
 
         def check(output: SourceFile) -> None:
             validate_source(entry.path, output)
+            issues = check_cross_file_contracts({**file_map, entry.path: output.content}, known_paths=set(entries))
+            for issue in issues:
+                if issue["path"] == entry.path and issue["severity"] == "error":
+                    raise ValueError(issue["issue"])
             if stdlib_only and entry.path.endswith(".py"):
                 validate_python_imports(entry.path, output.content, local_modules)
             if other_size + len(output.content.encode("utf-8")) > PROJECT_LIMIT:
@@ -635,14 +726,14 @@ def generate_files(
 
                 part = model.run("project_html_tail", "tech", tail_payload, HtmlTail, check_tail)
                 result = SourceFile(content=html_prefix + part.tail)
-            elif existing is not None and model.config.mode != "mock":
+            elif existing is not None and (layer_patch or model.config.mode != "mock"):
                 patch_payload = {
                     "用户想法": idea, "用户确认的构建取舍": choices,
                     "当前文件": entry.model_dump(),
                     "原文件": "\n".join(f"{index}: {line}" for index, line in enumerate(existing.splitlines(), 1)),
                     "修复意见": problems,
                     "共享契约": plan.contracts, "依赖源码": dependency_code,
-                    "项目内相关源码": related_code,
+                    "项目内相关源码": related_code, "项目接口索引": payload["项目接口索引"],
                 }
 
                 def check_patch(patch: SourcePatch) -> None:
@@ -672,6 +763,14 @@ def generate_files(
                         model.store.activity(model.run_id, f"{entry.path} 上次生成超时，改用精简上下文和模块分工。")
                     result = model.run("project_file", "tech", attempt_payload, SourceFile, check)
             except ModelOutputTruncated:
+                payload = payload.copy()
+                if plan.acceptance and entry.path in plan.acceptance.tests:
+                    # The fixed HTTP contract and interface index remain authoritative.
+                    payload.pop("已确认报告", None)
+                    payload["测试组织"] = (
+                        "将重复的启动、请求、清理操作提取为公共辅助方法，使用参数化子测试压缩重复代码。"
+                        "保留全部业务场景、并发条件和断言，禁止删减或跳过测试。"
+                    )
                 payload["输出要求"] = (
                     "上次响应超出了输出长度。用紧凑实现完整交付当前文件，目标 4500 字符以内。"
                     "合并重复逻辑，精简注释、示例和空行。保留约定接口、核心功能和异常处理。"
@@ -749,8 +848,39 @@ def generate_files(
         )
         return result
 
-    for entry in plan.files:
-        generate(entry, [])
+    layers = partition_plan_layers(plan.files, plan.acceptance)
+    for layer, group in layers:
+        for entry in group:
+            generate(entry, [])
+        for cycle in range(3):
+            problems = {}
+            for issue in check_cross_file_contracts(file_map, known_paths=set(entries)):
+                path = issue["path"]
+                if issue["severity"] == "warning":
+                    if layer < LAYERS[2] and any(name == LAYERS[2] for name, _ in layers):
+                        continue
+                    if layer == LAYERS[3] or (issue["code"] == "missing_dom_id" and not any(
+                        name.endswith((".html", ".htm")) for name in file_map
+                    )):
+                        continue
+                    if issue["code"] == "unmatched_api_route" and (
+                        plan.acceptance and plan.acceptance.surface == "static" or layer == LAYERS[0]
+                    ):
+                        continue
+                problems.setdefault(path, []).append(issue["issue"])
+            runtime = plan.acceptance
+            if verify_locally and layer == LAYERS[1] and runtime and runtime.surface != "static" and not problems:
+                if failure := backend_smoke(file_map, runtime):
+                    problems[runtime.entry] = [failure]
+            model.store.activity(model.run_id, f"{layer} 第 {cycle + 1} 次自检，涉及 {len(problems)} 个文件",
+                                 kind="layer_check", subject=layer, state="needs_review" if problems else "passed")
+            if not problems:
+                break
+            if cycle == 2:
+                raise ProjectRepairError(f"{layer} 两轮局部修复后仍存在问题：{problems}")
+            for entry in plan.files:
+                if entry.path in problems:
+                    generate(entry, problems[entry.path], layer_patch=True)
     notes = []
     try:
         initial = review(1)
@@ -802,12 +932,15 @@ def generate_files(
         indent=2,
     )
 
+    best_passed_tests = 0
+
     def verify(label: str) -> ProjectAcceptance:
-        key = prefix + f"cold-verify:{digest([label, file_map, contract, verify_locally, runtime_plan.model_dump() if runtime_plan else None])}"
+        key = prefix + f"cold-verify-v2:{digest([best_passed_tests, label, file_map, contract, verify_locally, runtime_plan.model_dump() if runtime_plan else None])}"
         if saved := model.store.cached(model.run_id, key):
             return ProjectAcceptance.model_validate_json(saved)
         stage("project_verify")
         outcome = verify_project(model, {**file_map, CONTRACTS: contract}, runtime_plan, verify_locally)
+        outcome = guard_test_counts(outcome, best_passed_tests)
         model.store.activity(
             model.run_id, outcome.summary, outcome.elapsed, kind="acceptance",
             state=outcome.status, subject=label,
@@ -816,7 +949,9 @@ def generate_files(
         return outcome
 
     acceptance = verify("首次验收")
-    for attempt in range(1, 4):
+    last_failure = None
+    for attempt in range(1, 5):
+        best_passed_tests = max(best_passed_tests, acceptance.test_metrics.get("passed", 0))
         if acceptance.status != "failed":
             break
         try:
@@ -825,10 +960,19 @@ def generate_files(
                 "用户确认的构建取舍": list(choices),
                 "验收约定": runtime_plan.model_dump(),
                 "文件清单": list(file_map),
-                "源码": file_map,
+                "源码": select_repair_files(file_map, acceptance.output, runtime_plan),
+                "项目接口索引": build_interface_index(file_map),
                 "验收日志": acceptance.output,
                 "固定测试入口": runtime_plan.tests,
             }
+            limit = getattr(model.config, "max_context_tokens", 48000)
+            sources = repair_input["源码"]
+            if estimate_tokens(repair_input) > limit * 0.85:
+                repair_input["源码"] = {}
+                for path, body in sources.items():
+                    repair_input["源码"][path] = body
+                    if estimate_tokens(repair_input) > limit * 0.85:
+                        del repair_input["源码"][path]
             key = prefix + f"runtime_repair:{digest([repair_input, prompts.TASKS['project_runtime_repair']])}"
             if saved := model.store.cached(model.run_id, key):
                 repair = Review.model_validate_json(saved)
@@ -857,6 +1001,12 @@ def generate_files(
             if file_map != before:
                 label = "修复后复验" if attempt == 1 else f"第 {attempt} 次修复后复验"
                 acceptance = verify(label)
+                if acceptance.status == "failed":
+                    if (acceptance.summary == last_failure
+                            and acceptance.test_metrics.get("passed", 0) <= best_passed_tests):
+                        notes.append("连续两轮修复失败摘要相同，测试通过数未增加，停止修复。")
+                        break
+                    last_failure = acceptance.summary
                 if acceptance.status != "failed":
                     notes = [f"{item.path}：{item.issue}" for item in review(3).findings]
             else:
@@ -902,7 +1052,8 @@ def project_checks(notes: list[str], acceptance: ProjectAcceptance | None = None
     if acceptance:
         report += f"\n## 运行验收\n\n{acceptance.summary} 用时 {acceptance.elapsed:.1f} 秒。\n"
         report += "\n### 冷启动与浏览器验收\n\n```json\n" + json.dumps(
-            {"cold_start": acceptance.cold_start, "browser_smoke": acceptance.browser_smoke},
+            {"cold_start": acceptance.cold_start, "browser_smoke": acceptance.browser_smoke,
+             "persistence_check": acceptance.persistence_check, "test_metrics": acceptance.test_metrics},
             ensure_ascii=False, indent=2,
         ) + "\n```\n"
         if acceptance.output:
@@ -1041,7 +1192,7 @@ def recover_project(build: ProjectBuild, run_id: str) -> ProjectBuildResult | No
         if data["run_id"] != run_id or data["report_hash"] != build.report_hash:
             raise ValueError
         result = ProjectBuildResult.model_validate(data["result"])
-        if len(result.files) > 35 or not {DESIGN, CHECKS, "README.md"} <= result.files.keys():
+        if len(result.files) > 55 or not {DESIGN, CHECKS, "README.md"} <= result.files.keys():
             raise ValueError
         for path, checksum in result.files.items():
             check_path(path)

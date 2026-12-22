@@ -114,3 +114,116 @@ class Cleanup(unittest.TestCase):
         cwd=tmp_path, timeout=15, capture_output=True,
     )
     assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize("persistent", [True, False])
+def test_restart_and_counts(tmp_path, persistent):
+    app = """
+import os, sqlite3
+from http.server import BaseHTTPRequestHandler, HTTPServer
+db = sqlite3.connect(os.environ["DB_PATH"] if PERSIST else ":memory:")
+db.execute("CREATE TABLE IF NOT EXISTS items (id INTEGER)")
+class Handler(BaseHTTPRequestHandler):
+    def do_POST(self):
+        db.execute("INSERT INTO items VALUES (1)")
+        db.commit()
+        self.send_response(201)
+        self.end_headers()
+        self.wfile.write(b'{"id":1}')
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b'{"found":true}' if self.path == "/1" and db.execute(
+            "SELECT id FROM items").fetchone() else b'{"found":false}')
+HTTPServer((os.environ["HOST"], int(os.environ["PORT"])), Handler).serve_forever()
+"""
+    files = {"app.py": app.replace("PERSIST", str(persistent)),
+             "test_app.py": "import unittest\nclass Case(unittest.TestCase):\n def test_one(self): self.assertTrue(1)"}
+    plan = RuntimeAcceptance(runtime="python", surface="api", entry="app.py", tests=["test_app.py"], checks=[
+        {"label": "写入", "method": "POST", "path": "/", "status": 201, "capture": {"id": "id"}},
+        {"label": "查询", "path": "/{{id}}", "fields": {"found": True}}])
+    service = Service(tmp_path)
+    config = RunConfig()
+    outcome = verify_project(ModelRunner(service.store, service.create("复验", config), config), files, plan, True)
+    assert outcome.test_metrics == {"passed": 1, "failed": 0, "skipped": 0}
+    assert outcome.status == outcome.persistence_check["status"] == ("passed" if persistent else "failed")
+    if not persistent:
+        assert "服务重启后数据未持久化到 SQLite" in outcome.output
+
+
+def test_tap_metrics():
+    from assignment3.acceptance import parse_test_metrics
+
+    assert parse_test_metrics("# pass 12\n# fail 3\n# skipped 2\n") == {"passed": 12, "failed": 3, "skipped": 2}
+
+
+def test_browser_fallback_diagnostics(tmp_path, monkeypatch):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    from assignment3.acceptance import browser_smoke
+
+    driver = MagicMock()
+    driver.chromium.executable_path = str(tmp_path / "missing")
+    browser = driver.chromium.launch.return_value
+    page = browser.new_page.return_value
+    callbacks = {}
+    page.on.side_effect = callbacks.__setitem__
+
+    def goto(url):
+        callbacks["console"](SimpleNamespace(type="error", text="broken"))
+        for status in (404, 500):
+            callbacks["response"](SimpleNamespace(status=status, url=url, request=SimpleNamespace(method="GET")))
+
+    page.goto.side_effect = goto
+    monkeypatch.setitem(sys.modules, "playwright.sync_api", SimpleNamespace(sync_playwright=lambda: nullcontext(driver)))
+    result = browser_smoke(SimpleNamespace(surface="web"), tmp_path, 8000, [])
+    driver.chromium.launch.assert_called_once_with(headless=True, channel="msedge")
+    assert result["status"] == "failed" and result["console_errors"] == ["broken"]
+    assert [r["status"] for r in result["failed_requests"]] == [404, 500]
+
+
+@pytest.mark.parametrize("persistent", [True, False])
+def test_restart_reauth_does_not_replay_business_write(tmp_path, persistent):
+    app = """
+import os, sqlite3
+from http.server import BaseHTTPRequestHandler, HTTPServer
+db = sqlite3.connect(os.environ["DB_PATH"] if PERSIST else ":memory:")
+db.execute("CREATE TABLE IF NOT EXISTS records (id INTEGER)")
+authenticated = False
+class Handler(BaseHTTPRequestHandler):
+    def do_POST(self):
+        global authenticated
+        if self.path == "/api/login":
+            authenticated = True
+        else:
+            db.execute("INSERT INTO records VALUES (1)")
+            db.commit()
+        self.send_response(200)
+        self.end_headers()
+    def do_GET(self):
+        if not authenticated:
+            self.send_response(302)
+            self.send_header("Location", "/login?return=/")
+            self.end_headers()
+            return
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b'{"count":%d}' % db.execute("SELECT COUNT(*) FROM records").fetchone()[0])
+HTTPServer((os.environ["HOST"], int(os.environ["PORT"])), Handler).serve_forever()
+"""
+    files = {"app.py": app.replace("PERSIST", str(persistent)),
+             "test_app.py": "import unittest\nclass Case(unittest.TestCase):\n def test_one(self): self.assertTrue(1)"}
+    plan = RuntimeAcceptance(runtime="python", surface="api", entry="app.py", tests=["test_app.py"], checks=[
+        {"label": "登录", "method": "POST", "path": "/api/login"},
+        {"label": "新增", "method": "POST", "path": "/add"},
+        {"label": "查询", "path": "/", "fields": {"count": 1}}])
+    service = Service(tmp_path)
+    config = RunConfig()
+    outcome = verify_project(ModelRunner(service.store, service.create("重登", config), config), files, plan, True)
+    assert outcome.status == outcome.persistence_check["status"] == ("passed" if persistent else "failed")
+    assert outcome.output.count("通过：登录") == 2
+    assert outcome.output.count("通过：新增") == 1
+    if persistent:
+        assert outcome.persistence_check["reauthenticated"]

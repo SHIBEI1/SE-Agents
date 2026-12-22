@@ -657,6 +657,10 @@ if (f := funnel.state(board)) and f.scope_frozen:
     with st.expander("已冻结范围与变更申请"):
         st.write("首版功能　" + "、".join(f.required_features))
         st.caption("关联决策　" + "、".join(f.decision_refs))
+        for repair in f.repairs:
+            if repair.get("action") == "complete_flow_modules":
+                changes = [f"{flow} 补入 {'、'.join(ids)}" for flow, ids in repair["added"].items()]
+                st.caption("已按当前规格补齐流程模块引用　" + "；".join(changes))
         st.write("明确排除　" + ("、".join(f.excluded_features) or "无"))
         st.write("以后版本　" + ("、".join(f.deferred_features) or "无"))
         if (len(f.reopen_history) < config.max_reopens and not board.deliberation.pause

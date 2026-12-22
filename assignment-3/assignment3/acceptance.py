@@ -171,12 +171,21 @@ def validate_runtime_plan(plan: RuntimeAcceptance, paths: set[str]) -> None:
         raise ValueError("网页项目须包含页面访问和正文内容检查。")
 
 
+class SessionExpired(ValueError):
+    """A protected read requires a new session after restarting the service."""
+
+
+def auth_action(path: str) -> str:
+    return path.partition("?")[0].rstrip("/").rsplit("/", 1)[-1].lower().replace("-", "").replace("_", "")
+
+
 class NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
 
 
 PYTHON_TESTS = """
+import json
 import pathlib
 import sys
 import unittest
@@ -216,11 +225,37 @@ for name in sys.argv[1:]:
     if tests.countTestCases() == 0:
         sys.exit(f"{name} 没有实际运行的测试用例；请提供 unittest.TestCase 的 test_* 方法。")
     suite.addTests(tests)
-result = unittest.TextTestRunner(verbosity=2).run(suite)
+class CountingResult(unittest.TextTestResult):
+    passed = 0
+    def addSuccess(self, test):
+        self.passed += 1
+        super().addSuccess(test)
+
+result = unittest.TextTestRunner(verbosity=2, resultclass=CountingResult).run(suite)
+print("SE_AGENTS_TEST_SUMMARY", json.dumps({
+    "passed": result.passed,
+    "failed": len(result.failures) + len(result.errors) + len(result.unexpectedSuccesses),
+    "skipped": len(result.skipped) + len(result.expectedFailures),
+}), flush=True)
 if result.testsRun <= len(result.skipped):
     sys.exit("没有实际运行的测试用例")
 sys.exit(0 if result.wasSuccessful() else 1)
 """
+
+
+def parse_test_metrics(output: str) -> dict[str, int]:
+    summary = re.findall(r"^SE_AGENTS_TEST_SUMMARY (.+)$", output, re.M)
+    if summary:
+        try:
+            counts = json.loads(summary[-1])
+            return {key: int(counts[key]) for key in ("passed", "failed", "skipped")}
+        except (ValueError, TypeError, KeyError):
+            return {}
+    counts = dict(re.findall(r"^# (pass|fail|skipped|todo) (\d+)\s*$", output, re.M))
+    if "pass" not in counts:
+        return {}
+    return {"passed": int(counts["pass"]), "failed": int(counts.get("fail", 0)),
+            "skipped": int(counts.get("skipped", 0)) + int(counts.get("todo", 0))}
 
 
 def browser_smoke(plan, root, port, routes):
@@ -230,18 +265,33 @@ def browser_smoke(plan, root, port, routes):
         from playwright.sync_api import sync_playwright
     except ImportError:
         return {"status": "skipped", "reason": "未安装 Playwright"}
-    errors = []
+    errors, console, requests = [], [], []
     try:
         with sync_playwright() as driver:
-            if not Path(driver.chromium.executable_path).is_file():
-                return {"status": "skipped", "reason": "未安装 Playwright Chromium"}
-            browser = driver.chromium.launch(headless=True)
+            for channel in (None, "msedge", "chrome"):
+                if not channel and not Path(driver.chromium.executable_path).is_file():
+                    continue
+                try:
+                    browser = driver.chromium.launch(headless=True, **({"channel": channel} if channel else {}))
+                    break
+                except Exception:
+                    continue
+            else:
+                return {"status": "skipped", "reason": "Chromium、Edge 和 Chrome 均不可用"}
             try:
                 page = browser.new_page(service_workers="block")
                 page.set_default_timeout(5000)
                 page.on("pageerror", lambda error: errors.append(str(error)))
                 origin = f"http://127.0.0.1:{port}"
-                page.route("**/*", lambda r: r.continue_() if r.request.url.startswith(origin + "/")
+
+                def response_error(response):
+                    if response.status >= 400 and response.url.startswith(origin + "/"):
+                        requests.append(dict(method=response.request.method, url=response.url, status=response.status))
+
+                page.on("console", lambda msg: console.append(msg.text) if msg.type == "error" else None)
+                page.on("response", response_error)
+                allowed = root.as_uri() + "/" if plan.surface == "static" else origin + "/"
+                page.route("**/*", lambda r: r.continue_() if r.request.url.startswith(allowed)
                            else r.abort())
                 urls = ([origin + route for route in dict.fromkeys(["/", *routes])]
                         if plan.surface == "web" else [(root / plan.entry).as_uri()])
@@ -251,12 +301,13 @@ def browser_smoke(plan, root, port, routes):
                         raise ValueError(f"页面访问失败 HTTP {response.status}")
                     page.locator("main:visible,h1:visible,form:visible,button:visible,"
                                  "input:visible,[role=main]:visible,canvas:visible").first.wait_for()
-                    if errors:
-                        raise ValueError(errors[0])
+                    if errors or console or requests:
+                        raise ValueError((errors or console or requests)[0])
             finally:
                 browser.close()
     except Exception as exc:
-        return {"status": "failed", "reason": str(exc)[:500]}
+        return {"status": "failed", "reason": str(exc)[:500], "page_errors": errors[:20],
+                "console_errors": console[:20], "failed_requests": requests[:20]}
     return {"status": "passed", "pages": urls}
 
 
@@ -421,9 +472,8 @@ def verify_project(
                         proc.wait()
                     result = tail(output)
                     logs.append(result)
-                if proc.returncode or (
-                    not python and not re.search(r"^# pass [1-9][0-9]*$", result, re.M)
-                ):
+                metrics = evidence["test_metrics"] = parse_test_metrics(result)
+                if proc.returncode or not metrics.get("passed") or metrics["failed"]:
                     missing = re.findall(r"ModuleNotFoundError: No module named ['\"]([^'\"]+)['\"]", result)
                     if missing:
                         raise ValueError(f"自动化测试无法导入模块：{'、'.join(sorted(set(missing)))}。")
@@ -436,7 +486,7 @@ def verify_project(
                 smoke = browser_smoke(plan, root, port, [])
                 evidence["browser_smoke"] = smoke
                 if smoke["status"] == "failed":
-                    raise ValueError(smoke["reason"])
+                    raise ValueError(json.dumps(smoke, ensure_ascii=False))
                 return ProjectAcceptance(
                     **evidence, status="passed",
                     summary="静态网页的 Node.js 自动化测试通过；浏览器交互与实际打印仍需人工验证。",
@@ -448,23 +498,58 @@ def verify_project(
             model.store.activity(model.run_id, startup, kind="check", state="running", subject="启动")
             logs.append(startup)
             logs.append("验收环境通过 HOST、PORT 和 DB_PATH 指定监听地址、端口和独立数据库。")
-            with (
-                tempfile.TemporaryFile() as output,
-                launch(entry_command, output, prefix=entry_prefix) as proc,
-            ):
+            session = build_opener(ProxyHandler({}), NoRedirect(), HTTPCookieProcessor())
+            saved = {"ADMIN_PASSWORD": "local-acceptance-password"}
+            replay = []
+
+            def serve(checks, *, restart=False):
+                with (
+                    tempfile.TemporaryFile() as output,
+                    launch(entry_command, output, prefix=entry_prefix) as proc,
+                ):
+                    try:
+                        try:
+                            routes = check_http(model, checks, port, proc, logs, output, session, saved,
+                                                None if restart else replay)
+                        except SessionExpired:
+                            if not restart or not login:
+                                raise
+                            logs.append("旧会话已失效，重新登录后复查同一查询。")
+                            auth, inputs = login
+                            check_http(model, plan.model_copy(update={"checks": [auth]}), port, proc, logs,
+                                       output, session, inputs, None)
+                            saved.update({key: inputs[key] for key in auth.capture})
+                            routes = check_http(model, checks, port, proc, logs, output, session, saved, None)
+                            evidence["persistence_check"]["reauthenticated"] = True
+                        if not restart:
+                            smoke = evidence["browser_smoke"] = browser_smoke(plan, root, port, routes)
+                            if smoke["status"] == "failed":
+                                raise ValueError(json.dumps(smoke, ensure_ascii=False))
+                        return routes
+                    finally:
+                        if proc.poll() is None:
+                            proc.terminate()
+                            try:
+                                proc.wait(timeout=3)
+                            except subprocess.TimeoutExpired:
+                                proc.kill()
+                                proc.wait()
+                        if server_log := tail(output):
+                            logs.append(server_log)
+
+            serve(plan)
+            if replay:
+                step, saved, login = replay[-1]
+                evidence["persistence_check"] = dict(status="failed", label=step.label)
+                logs.append(f"服务重启后复查：{step.label}")
                 try:
-                    routes = check_http(model, plan, port, proc, logs, output)
-                    smoke = browser_smoke(plan, root, port, routes)
-                    evidence["browser_smoke"] = smoke
-                    if smoke["status"] == "failed":
-                        raise ValueError(smoke["reason"])
-                finally:
-                    if proc.poll() is None:
-                        proc.kill()
-                        proc.wait()
-                    server_log = tail(output)
-                    if server_log:
-                        logs.append(server_log)
+                    serve(plan.model_copy(update={"checks": [step]}), restart=True)
+                except (OSError, ValueError) as exc:
+                    reason = (f"服务重启后登录会话失效：{exc}" if isinstance(exc, SessionExpired)
+                              else f"服务重启后数据未持久化到 SQLite 或复查失败：{exc}")
+                    evidence["persistence_check"]["reason"] = reason
+                    raise ValueError(reason) from exc
+                evidence["persistence_check"]["status"] = "passed"
         status = "passed"
         summary = f"{'Python' if python else 'Node.js'} 项目测试和 {len(plan.checks)} 项 HTTP 验收均通过。"
     except (KeyError, OSError, ValueError) as exc:
@@ -481,7 +566,7 @@ def verify_project(
     )
 
 
-def check_http(model, plan, port, proc, logs, output):
+def check_http(model, plan, port, proc, logs, output, opener, saved, replay):
     start = time.monotonic()
     while True:
         model.store.check_cancel(model.run_id)
@@ -499,8 +584,8 @@ def check_http(model, plan, port, proc, logs, output):
         kind="check", state="passed", subject="启动",
     )
 
-    opener = build_opener(ProxyHandler({}), NoRedirect(), HTTPCookieProcessor())
-    saved = {"ADMIN_PASSWORD": "local-acceptance-password"}
+    written = False
+    login = None
     routes = []
 
     def fill(value):
@@ -523,6 +608,15 @@ def check_http(model, plan, port, proc, logs, output):
         model.store.check_cancel(model.run_id)
         if output.seek(0, os.SEEK_END) > MAX_LOG:
             raise TimeoutError("服务日志超过大小限制。")
+        if step.method != "GET" and 200 <= step.status < 400:
+            written = True
+            if step.method == "POST" and auth_action(step.path) in {"login", "signin"}:
+                login = (step, saved.copy())
+            elif auth_action(step.path) in {"logout", "signout"}:
+                login = None
+        elif (written and replay is not None and step.method == "GET" and 200 <= step.status < 300
+              and (step.fields or step.html)):
+            replay[:] = [(step, saved.copy(), login)]
         tick = time.monotonic()
         try:
             headers = {key: str(value) for key, value in fill(step.headers).items()}
@@ -553,6 +647,11 @@ def check_http(model, plan, port, proc, logs, output):
                 response = exc
             with response:
                 if response.status != step.status:
+                    if replay is None and step.method == "GET" and (
+                        response.status in {401, 403} or (300 <= response.status < 400
+                            and auth_action(response.headers.get("Location", "")) in {"login", "signin"})
+                    ):
+                        raise SessionExpired(f"{step.label} 返回 HTTP {response.status}")
                     raise ValueError(f"期望 HTTP {step.status}，实际 {response.status}")
                 raw = bytearray()
                 while chunk := response.read1(8192):
@@ -576,6 +675,8 @@ def check_http(model, plan, port, proc, logs, output):
                         if field(data, key) != fill(expected):
                             raise ValueError(f"响应字段 {key} 与预期不一致")
                     saved.update({name: field(data, key) for name, key in step.capture.items()})
+        except SessionExpired:
+            raise
         except (ValueError, KeyError, TypeError, IndexError, OSError) as exc:
             model.store.activity(
                 model.run_id, f"{step.label} · 失败", time.monotonic() - tick,

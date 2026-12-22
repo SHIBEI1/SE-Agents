@@ -34,6 +34,11 @@ class ModelInvalidOutput(ModelError):
     pass
 
 
+def repeated_truncation(diagnostics: list[str | None]) -> bool:
+    # A malformed JSON tail on the last retry must not mask two length stops.
+    return sum(item in {"模型输出被截断", "模型返回空响应或内容被截断"} for item in diagnostics[-3:]) >= 2
+
+
 class ModelOutputTruncated(ModelInvalidOutput):
     pass
 
@@ -260,14 +265,8 @@ class ModelRunner:
                     return result
 
         previous = [row for row in self.store.call_log(self.run_id) if row["task"] == task]
-        if (
-            file_stage
-            and len(previous) >= 2
-            and all(
-                row["diagnostic"] in {"模型输出被截断", "模型返回空响应或内容被截断"}
-                for row in previous[-2:]
-            )
-        ):
+        diagnostics = [row["diagnostic"] for row in previous]
+        if file_stage and repeated_truncation(diagnostics):
             raise ModelOutputTruncated(f"{task_label}的输出被截断。")
         first_attempt = 0 if repairable_stage and self.resuming else len(previous)
         attempt_limit = 3
@@ -427,6 +426,7 @@ class ModelRunner:
                     time.monotonic() - started,
                     diagnostic=detail,
                 )
+                diagnostics.append(detail)
                 if (repairable_stage or not repair) and attempt + 1 < attempt_limit:
                     repair = f"\n上次校验问题：{detail}。请按要求重新返回完整的 JSON。"
                     if file_stage:
@@ -438,7 +438,7 @@ class ModelRunner:
                                 " 并同步对该字符及通配符进行转义。"
                             )
                     continue
-                if truncated:
+                if truncated or (file_stage and repeated_truncation(diagnostics)):
                     raise ModelOutputTruncated(f"{task_label}的输出被截断。") from None
                 raise ModelInvalidOutput(f"{task_label}的输出未通过校验：{detail}") from None
             except BaseException:

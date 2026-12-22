@@ -29,7 +29,7 @@ from integration.budgets import FULL_BUDGET, PHASE_LABELS, default_stage_budgets
 from integration.human import validate_answer
 from integration.model_routes import resolve_model
 from integration.models import ModelError, ModelRunner, configured_model
-from integration.planning import Engineering, fingerprint
+from integration.planning import Engineering, fingerprint, missing_flow_modules
 from integration.schemas import (
     MAX_MODEL_CALLS,
     ROLE_NAMES,
@@ -391,11 +391,15 @@ class Service:
     @staticmethod
     def can_recover_requirements(run: dict, board: Blackboard) -> bool:
         f = funnel.state(board)
-        return bool(run["status"] == "partial" and run["stage"] in {"requirements_spec", "scope_validate"}
+        return bool(run["status"] == "partial"
                     and f and f.scope_frozen and board.proposal and board.engineering
                     and board.engineering.requirements and not board.engineering.requirements_approval
                     and not board.deliberation.pause and board.stop_reason
-                    and (f.spec_status == "BLOCKED" or board.stop_reason.startswith("冻结范围校验未通过")))
+                    and (f.spec_status == "BLOCKED" or board.stop_reason.startswith("冻结范围校验未通过"))
+                    and (run["stage"] in {"requirements_spec", "scope_validate"}
+                         or (run["stage"] == "recover_requirements"
+                             and missing_flow_modules(board.engineering.requirements)
+                             and RunConfig.model_validate_json(run["config"]).max_scope_repairs)))
 
     @staticmethod
     def can_reopen_conditional(run: dict, board: Blackboard) -> bool:

@@ -174,7 +174,10 @@ import os
 from html import escape
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import parse_qs
-notes = []
+import sqlite3
+db = sqlite3.connect(os.environ["DB_PATH"])
+db.execute("CREATE TABLE IF NOT EXISTS notes (body TEXT)")
+notes = [row[0] for row in db.execute("SELECT body FROM notes")]
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200)
@@ -184,6 +187,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         assert self.headers.get_content_type() == 'application/x-www-form-urlencoded'
         notes.append(parse_qs(self.rfile.read(int(self.headers['Content-Length'])).decode())['note'][0])
+        db.execute("INSERT INTO notes VALUES (?)", (notes[-1],))
+        db.commit()
         self.send_response(303)
         self.send_header('Location', '/')
         self.end_headers()
@@ -1039,3 +1044,107 @@ def test_capture_cannot_supply_its_own_assertion():
     })
     with pytest.raises(ValueError, match="尚未捕获"):
         validate_runtime_plan(plan, {"app.py", "tests/test_app.py"})
+
+
+def test_reverse_layer_dependencies():
+    from assignment3.project import PlannedFile, partition_plan_layers
+
+    files = [PlannedFile(path=p, purpose=p, dependencies=d) for p, d in [
+        ("static/a.css", []), ("templates/a.html", ["static/a.css"]), ("db.py", []),
+        ("app.py", ["templates/a.html", "db.py"]), ("tests/test_app.py", ["app.py"])]]
+    layers = partition_plan_layers(files, None)
+    assert [e.path for _, group in layers for e in group] == [
+        "db.py", "static/a.css", "templates/a.html", "app.py", "tests/test_app.py"]
+
+
+def test_layer_patch_before_tests(tmp_path, monkeypatch):
+    config = RunConfig()
+    service = Service(tmp_path)
+    run = service.create("分层", config)
+    service.store.begin(run)
+    calls = []
+    files = {"app.py": "from db import wrong", "db.py": "value = 1",
+             "tests/test_app.py": "import app", "README.md": "# demo"}
+
+    def reply(phase, role, payload):
+        if phase == "project_plan":
+            return {"contracts": "demo", "files": [
+                {"path": p, "purpose": p, "dependencies": ["app.py"] if p == "db.py" else []} for p in files]}
+        if phase == "project_file":
+            path = payload["当前文件"]["path"]
+            calls.append(path)
+            return {"content": files[path]}
+        if phase == "project_patch":
+            calls.append("patch")
+            assert "db.py" in payload["项目接口索引"]
+            return {"edits": [{"start_line": 1, "end_line": 1, "new": "from db import value"}]}
+        return {"findings": []}
+
+    monkeypatch.setattr(models, "mock_reply", reply)
+    result = generate_files(ModelRunner(service.store, run, config), "分层", "demo", verify_locally=False)
+    assert calls.index("patch") < calls.index("tests/test_app.py")
+    assert result[0]["app.py"] == "from db import value"
+
+
+def test_repair_source_budget():
+    from assignment3.contracts_check import build_interface_index
+    from assignment3.project import select_repair_files
+
+    from integration.context_budget import prepare_input
+
+    files = {"app.py": "import db", "db.py": "def read(): pass", "tests/test_db.py": "import db",
+             **{f"util{i}.py": "# " + "x" * 30000 for i in range(10)}}
+    plan = SimpleNamespace(entry="app.py", tests=["tests/test_db.py"])
+    selected = select_repair_files(files, 'File "C:/temp/db.py", line 1\nFAIL tests/test_db.py', plan)
+    assert set(selected) == {"app.py", "db.py", "tests/test_db.py"}
+    prepare_input("repair", {"源码": selected, "项目接口索引": build_interface_index(files)}, "", 4096)
+
+
+@pytest.mark.parametrize(("passed", "skipped"), [(1, 0), (2, 1)])
+def test_runtime_repair_rejects_test_shrink(tmp_path, monkeypatch, passed, skipped):
+    from integration.schemas import ProjectAcceptance
+
+    config = RunConfig()
+    service = Service(tmp_path)
+    run = service.create("防缩水", config)
+    service.store.begin(run)
+    outcomes = iter([
+        ProjectAcceptance(status="failed", summary="failed", test_metrics={"passed": 2, "failed": 1}),
+        ProjectAcceptance(status="passed", summary="ok", test_metrics={"passed": passed, "skipped": skipped})])
+    monkeypatch.setattr("assignment3.project.verify_project", lambda *args: next(outcomes))
+    files = {"index.html": "<html><body>demo</body></html>", "app.test.js": "// demo", "README.md": "# demo"}
+
+    def reply(phase, role, payload):
+        if phase == "project_plan":
+            return {"contracts": "demo", "files": [
+                {"path": p, "purpose": p, "dependencies": []} for p in files]}
+        if phase == "project_file":
+            return {"content": "# fixed" if payload["修复意见"] else files[payload["当前文件"]["path"]]}
+        if phase == "project_runtime_repair":
+            return {"findings": [{"path": "README.md", "issue": "修复测试说明"}]}
+        return {"findings": []}
+
+    monkeypatch.setattr(models, "mock_reply", reply)
+    result = generate_files(ModelRunner(service.store, run, config), "demo", "demo", verify_locally=True)[-1]
+    assert result.status == "failed" and "恢复被删测试与断言" in result.output
+
+
+def test_mixed_truncation_and_invalid_json_resumes_compact_request(tmp_path, monkeypatch):
+    config = RunConfig()
+    service = Service(tmp_path)
+    run = service.create("测试截断恢复", config)
+    service.store.begin(run)
+    runner = ModelRunner(service.store, run, config)
+    payload = {"当前文件": {"path": "tests/test_app.py"}}
+    diagnostics = ["模型输出被截断", "模型输出被截断", "整体输出：不是有效的结构化数据"]
+    assert models.repeated_truncation(diagnostics)
+    assert not models.repeated_truncation(diagnostics[1:])
+    monkeypatch.setattr(models, "mock_reply", lambda *args: {"content": "pass"})
+    runner.run("project_file", "tech", payload, SourceFile)
+    task = service.store.call_log(run)[0]["task"]
+    rows = [{"task": task, "diagnostic": msg, "status": "invalid_output"} for msg in diagnostics]
+    monkeypatch.setattr(service.store, "call_log", lambda *args, **kwargs: rows)
+    monkeypatch.setattr(service.store, "cached", lambda *args: None)
+    monkeypatch.setattr(service.store, "cached_phase", lambda *args: [])
+    with pytest.raises(models.ModelOutputTruncated):
+        ModelRunner(service.store, run, config, resuming=True).run("project_file", "tech", payload, SourceFile)

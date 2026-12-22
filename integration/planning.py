@@ -355,6 +355,36 @@ def validate_limits(spec):
                     raise ValueError(f"{actor or '系统'}对「{action}」的权限或范围描述冲突")
 
 
+def flow_dependencies(spec: DesignSpecification, flow: BusinessFlow):
+    """Yield every module implied by explicit references, in declaration order."""
+    for api in spec.interfaces:
+        if api.id in flow.interface_ids:
+            yield api.source_module, f"接口端点 {api.id}"
+            if api.target_module is not None:
+                yield api.target_module, f"接口端点 {api.id}"
+    for entity in spec.entities:
+        if entity.id in flow.entity_ids:
+            yield entity.module_id, f"实体所属模块 {entity.id}"
+
+
+def missing_flow_modules(spec: DesignSpecification) -> dict[str, list[str]]:
+    """Infer only existing modules. Do not guess between multiple requirement owners."""
+    for group in (spec.modules, spec.interfaces, spec.entities, spec.flows):
+        if len({item.id for item in group}) != len(group):
+            return {}
+    modules = {m.id for m in spec.modules}
+    additions = {}
+    for flow in spec.flows:
+        used = set(flow.module_ids)
+        required = dict.fromkeys(m for m, _ in flow_dependencies(spec, flow) if m in modules)
+        owners = [m.id for m in spec.modules if flow.requirement_id in m.requirement_ids]
+        if len(owners) == 1:
+            required[owners[0]] = None
+        if missing := [m for m in required if m not in used]:
+            additions[flow.id] = missing
+    return additions
+
+
 def validate_spec(spec: DesignSpecification) -> None:
     requirements = unique(spec.requirements, "需求")
     modules = unique(spec.modules, "模块")
@@ -392,12 +422,9 @@ def validate_spec(spec: DesignSpecification) -> None:
         if (used - modules or set(flow.interface_ids) - interfaces or set(flow.entity_ids) - entities
                 or not any(flow.requirement_id in m.requirement_ids and m.id in used for m in spec.modules)):
             raise ValueError(f"{flow.id} 流程引用不存在或与需求无关")
-        for api in spec.interfaces:
-            if api.id in flow.interface_ids and ({api.source_module, api.target_module} - {None} - used):
-                raise ValueError(f"{flow.id} 未覆盖接口端点 {api.id}")
-        for entity in spec.entities:
-            if entity.id in flow.entity_ids and entity.module_id not in used:
-                raise ValueError(f"{flow.id} 未覆盖实体所属模块 {entity.id}")
+        for module, reference in flow_dependencies(spec, flow):
+            if module not in used:
+                raise ValueError(f"{flow.id} 未覆盖{reference}")
 
 
 def validate_baseline(baseline, design):

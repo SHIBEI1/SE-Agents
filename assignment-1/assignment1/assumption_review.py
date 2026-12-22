@@ -1,6 +1,6 @@
 """Review product assumptions separately from independently checked factual conditions."""
 
-from assignment1 import decision_policy, funnel, traceability
+from assignment1 import decision_policy, funnel, scope_repair, traceability
 from assignment1.argumentation import option_ref, record_event
 from assignment1.convergence import DeliberationController, assumption_pending, unresolved
 from assignment1.options import constraints, next_id
@@ -170,7 +170,13 @@ def restore_draft(board, config):
     if verdict.status not in {"CONVERGED", "ADJUDICATED", "CONDITIONAL"}:
         raise ValueError(verdict.reason)
     board.deliberation.convergence = verdict
-    spec = board.engineering.requirements
+    if board.engineering.requirements_approval:
+        raise ValueError("已确认的需求不可作为草稿恢复")
+    spec = scope_repair.complete_flow_modules(
+        board, board.engineering.requirements, "recover_requirements", config.max_scope_repairs,
+    )
+    # Keep the repaired draft even if a different validation rule still blocks it.
+    board.engineering.requirements = spec
     funnel.validate_spec(board, spec, final=False)
     spec = traceability.retain_uncertainties(board, spec)
     funnel.validate_spec(board, spec)

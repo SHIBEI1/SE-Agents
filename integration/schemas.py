@@ -86,6 +86,8 @@ class RunConfig(Record):
     max_parallel_tasks: int = Field(default=2, ge=1, le=4)
     model: ShortText = "deepseek-flash"
     base_url: str | None = None
+    build_max_calls: int | None = Field(default=None, ge=1)
+    build_max_tokens: int | None = Field(default=None, ge=1)
     max_calls: int = Field(default=48, ge=1, le=MAX_MODEL_CALLS)
     max_tokens: int = Field(default=160_000, ge=1)
     max_seconds: int = Field(default=1800, ge=1)
@@ -823,6 +825,8 @@ class ProjectBuild(Record):
 
 
 class ProjectAcceptance(Record):
+    persistence_check: dict = Field(default_factory=lambda: {"status": "skipped", "reason": "无写入后查询步骤"})
+    test_metrics: dict = Field(default_factory=dict)
     cold_start: dict = Field(default_factory=dict)
     browser_smoke: dict = Field(default_factory=lambda: {"status": "skipped", "reason": "未执行浏览器验收"})
     status: Literal["passed", "failed", "not_run"]

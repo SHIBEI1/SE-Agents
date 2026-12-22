@@ -8,7 +8,7 @@ from itertools import count
 from pathlib import Path
 from uuid import uuid4
 
-from integration.budgets import PHASE_LABELS, PHASE_TASKS, TASK_PHASE
+from integration.budgets import BUILD_BUDGET, BUILD_TASKS, PHASE_LABELS, PHASE_TASKS, TASK_PHASE
 from integration.context_budget import cached_tokens
 from integration.presentation import STAGES, STATUS
 from integration.schemas import Blackboard, BudgetPhase, DeliberationPause, RunConfig, canonical
@@ -497,14 +497,17 @@ class Store:
             remaining = config.max_seconds - row["elapsed"] - (time.time() - row["started"])
             if remaining <= 0:
                 raise BudgetLimit("达到运行时间上限。", DeliberationPause(kind="seconds"))
-            usage = self._usage(db, run_id)
-            if usage["n"] >= config.max_calls:
+            task_name = task.partition(":")[0]
+            is_build_task = task_name in BUILD_TASKS
+            usage = self._usage(db, run_id, BUILD_TASKS, exclude=not is_build_task)
+            max_calls = (config.build_max_calls or BUILD_BUDGET["max_calls"]) if is_build_task else config.max_calls
+            max_tokens = (config.build_max_tokens or BUILD_BUDGET["max_tokens"]) if is_build_task else config.max_tokens
+            if usage["n"] >= max_calls:
                 raise BudgetLimit("达到模型请求次数上限。", DeliberationPause(kind="calls"))
-            if usage["tokens"] + estimate > config.max_tokens:
+            if usage["tokens"] + estimate > max_tokens:
                 raise BudgetLimit(
                     "剩余 Token 预算不足以启动下一次请求。", DeliberationPause(kind="tokens"),
                 )
-            task_name = task.partition(":")[0]
             phase = TASK_PHASE.get(task_name)
             if config.decision_policy and phase in {"problem", "exploration", "negotiation", "trade_study"}:
                 final_tasks = ("score", "signoff", "revise", "hard_block_review")
@@ -562,14 +565,15 @@ class Store:
             return int(cursor.lastrowid), min(request_limit, remaining)
 
     @staticmethod
-    def _usage(db: sqlite3.Connection, run_id: str, tasks: tuple[str, ...] = ()) -> sqlite3.Row:
+    def _usage(db: sqlite3.Connection, run_id: str, tasks: tuple[str, ...] = (), *, exclude=False) -> sqlite3.Row:
         query = (
             "SELECT COUNT(*) n, COALESCE(SUM(COALESCE(tokens, reserved)), 0) tokens"
             " FROM calls WHERE run_id=? AND status<>'cached'"
         )
         if tasks:
             placeholders = ", ".join("?" for _ in tasks)
-            query += f" AND substr(task, 1, instr(task, ':') - 1) IN ({placeholders})"
+            operator = "NOT IN" if exclude else "IN"
+            query += f" AND substr(task, 1, instr(task || ':', ':') - 1) {operator} ({placeholders})"
         return db.execute(query, (run_id, *tasks)).fetchone()
 
     def stage_token_usage(self, run_id: str, phase: BudgetPhase) -> int:

@@ -249,3 +249,38 @@ def test_automatic_budget_does_not_treat_network_failures_as_progress(tmp_path, 
     assert row["status"] == "partial" and len(resumed) == 1
     assert "模型接口连续连接失败" in service.store.board(run).stop_reason
     assert service.config(run).max_tokens == 160_000
+
+
+@pytest.mark.parametrize("limits", [{"build_max_calls": 1}, {"build_max_tokens": 100}])
+def test_independent_build_limits(tmp_path, limits):
+    from integration.budgets import FULL_BUDGET
+
+    service = Service(tmp_path)
+    config = RunConfig(**FULL_BUDGET, **limits)
+    run = service.create("独立构建预算", config)
+    service.store.begin(run)
+    reserve = service.store.reserve
+    reserve(run, "report_delivery:tech", "tech", "a", "a", config.max_tokens - 1, config)
+    reserve(run, "project_plan", "tech", "b", "b", 100, config)
+    with pytest.raises(BudgetLimit):
+        reserve(run, "project_file:tech", "tech", "c", "c", 1, config)
+    reserve(run, "report_delivery:tech", "tech", "d", "d", 1, config)
+
+
+def test_specification_reservations_from_meeting_room_run(tmp_path):
+    from integration.budgets import FULL_BUDGET, default_stage_budgets
+
+    service = Service(tmp_path)
+    config = RunConfig(**FULL_BUDGET, stage_budgets=default_stage_budgets())
+    run = service.create("会议室预约规格阶段", config)
+    service.store.begin(run)
+    for task, reserved, actual in [
+        ("report_delivery", 106266, 106266),  # 已结算的报告与需求调用合计
+        ("engineering_design", 74008, 29166),
+        ("report_recheck", 26846, 6679),
+    ]:
+        call, _ = service.store.reserve(run, task + ":tech", "tech", task, task, reserved, config)
+        service.store.end_call(call, "ok", {"total_tokens": actual}, 1)
+    assert service.store.stage_token_usage(run, "specification") == 142111
+    with pytest.raises(BudgetLimit, match="规格生成阶段"):
+        service.store.reserve(run, "engineering_design:tech", "tech", "x", "x", 74008, config)

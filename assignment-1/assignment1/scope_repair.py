@@ -10,6 +10,7 @@ from integration.planning import (
     DevelopmentPlan,
     PlanningRecord,
     SpecRequirement,
+    missing_flow_modules,
     validate_plan,
 )
 
@@ -40,6 +41,18 @@ def request(model, board, stage, data, schema):
         return None
     f.repairs.append({"stage": stage, "action": "patch", "targets": list(data.get("targets", {}))})
     return patch
+
+
+def complete_flow_modules(board, spec: DesignSpecification, stage: str, limit: int) -> DesignSpecification:
+    """Repair unsigned drafts only. Callers still run full scope and specification validation."""
+    if not limit or not (additions := missing_flow_modules(spec)):
+        return spec
+    revised = spec.model_copy(deep=True)
+    for flow in revised.flows:
+        flow.module_ids.extend(additions.get(flow.id, []))
+    if f := funnel.state(board):
+        f.repairs.append({"stage": stage, "action": "complete_flow_modules", "added": additions})
+    return revised
 
 
 def complete(model, board, draft):
@@ -84,7 +97,8 @@ def complete(model, board, draft):
             if len(draft.requirements) > 32 or len(draft.modules) > 24:
                 funnel.record_issue(board, stage, "SIZE", "规格超出交付结构上限")
                 return None
-            return DesignSpecification.model_validate(draft.model_dump())
+            spec = DesignSpecification.model_validate(draft.model_dump())
+            return complete_flow_modules(board, spec, stage, limit)
         if attempt == limit:
             break
         patch = request(model, board, stage, {
@@ -130,14 +144,14 @@ def design(model, board, draft):
     revised, _ = funnel.normalize_rows(board, draft, baseline)
     missing = {r.id: r.description for r in baseline.requirements
                if not any(r.id in m.requirement_ids for m in revised.modules)}
-    if not missing:
-        return funnel.local_repair(board, draft, limit, stage)
-    patch = request(model, board, stage, {"modules_needed": missing,
-                    "existing_module_ids": [m.id for m in revised.modules]}, Patch)
-    if not patch:
-        raise ScopeViolation(f"缺少模块承接 {sorted(missing)}")
-    revised.modules.extend(m for m in patch.modules if set(m.requirement_ids) <= missing.keys())
-    return funnel.local_repair(board, revised, limit, stage)
+    if missing:
+        patch = request(model, board, stage, {"modules_needed": missing,
+                        "existing_module_ids": [m.id for m in revised.modules]}, Patch)
+        if not patch:
+            raise ScopeViolation(f"缺少模块承接 {sorted(missing)}")
+        revised.modules.extend(m for m in patch.modules if set(m.requirement_ids) <= missing.keys())
+    spec = funnel.local_repair(board, revised if missing else draft, limit, stage)
+    return complete_flow_modules(board, spec, stage, limit)
 
 
 def report_sections(model, board, sections, *, maximum=4800):
