@@ -18,7 +18,9 @@ def test_flow_graph_links_report_to_its_build_and_preserves_failure(tmp_path):
     graph = workflow_graph(store, store.run(source), board, config)
     assert graph["groups"][0]["nodes"][2]["state"] == "waiting"
     assert [item["title"] for item in graph["groups"][0]["nodes"]] == [
-        "提交软件想法", "规划技术设计", "澄清关键问题",
+        "提交软件想法",
+        "规划技术设计",
+        "澄清关键问题",
     ]
 
     store.begin(source)
@@ -29,13 +31,19 @@ def test_flow_graph_links_report_to_its_build_and_preserves_failure(tmp_path):
     store.publish(source, 0, "technical_report", board)
     store.finish(source, "completed")
 
-    build_board = board.model_copy(update={
-        "outcome": None,
-        "project_build": ProjectBuild(
-            source_run_id=source, source_revision=1, report_hash="test",
-            source_name="报修方案", source_report_partial=False, directory=str(tmp_path / "project"),
-        ),
-    })
+    build_board = board.model_copy(
+        update={
+            "outcome": None,
+            "project_build": ProjectBuild(
+                source_run_id=source,
+                source_revision=1,
+                report_hash="test",
+                source_name="报修方案",
+                source_report_partial=False,
+                directory=str(tmp_path / "project"),
+            ),
+        }
+    )
     build = store.create(build_board, config)
     store.begin(build)
     store.set_stage(build, "project_file")
@@ -58,14 +66,18 @@ def test_flow_graph_links_report_to_its_build_and_preserves_failure(tmp_path):
     store.delete(source)
     orphan = workflow_graph(store, store.run(build), build_board, config)
     assert [item["title"] for item in orphan["groups"][0]["nodes"]] == [
-        "提交软件想法", "项目方案已生成",
+        "提交软件想法",
+        "项目方案已生成",
     ]
 
 
 def named_edges(graph, kind):
     titles = {step["id"]: step["title"] for group in graph["groups"] for step in group["nodes"]}
-    return {(titles[edge["source"]], titles[edge["target"]], edge.get("label"))
-            for edge in graph["edges"] if edge["kind"] == kind}
+    return {
+        (titles[edge["source"]], titles[edge["target"]], edge.get("label"))
+        for edge in graph["edges"]
+        if edge["kind"] == kind
+    }
 
 
 def test_expert_branches_split_and_join_from_recorded_stages(tmp_path):
@@ -74,8 +86,14 @@ def test_expert_branches_split_and_join_from_recorded_stages(tmp_path):
     board = Blackboard(idea="校园报修")
     run = store.create(board, config)
     store.begin(run)
-    for stage in ("frame", "problem_explore", "problem_definition", "problem_gate", "diverge",
-                  "cluster"):
+    for stage in (
+        "frame",
+        "problem_explore",
+        "problem_definition",
+        "problem_gate",
+        "diverge",
+        "cluster",
+    ):
         store.set_stage(run, stage)
     graph = workflow_graph(store, store.run(run), board, config)
     experts = {step["title"] for step in graph["groups"][0]["nodes"] if "parallel" in step}
@@ -91,21 +109,31 @@ def test_build_edges_distinguish_serial_files_dependencies_and_rework(tmp_path):
     board = Blackboard(idea="校园报修")
     source = store.create(board, config)
     board.project_build = ProjectBuild(
-        source_run_id=source, source_revision=0, report_hash="test",
-        source_name="报修方案", source_report_partial=False, directory=str(tmp_path / "project"),
+        source_run_id=source,
+        source_revision=0,
+        report_hash="test",
+        source_name="报修方案",
+        source_report_partial=False,
+        directory=str(tmp_path / "project"),
     )
     run = store.create(board, config)
     store.begin(run)
     store.set_stage(run, "project_clarify")
     store.set_stage(run, "project_plan")
-    store.cache(run, "project_plan:fixture", json.dumps({
-        "contracts": "共享契约",
-        "files": [
-            {"path": "db.py", "purpose": "数据库", "dependencies": []},
-            {"path": "README.md", "purpose": "说明", "dependencies": []},
-            {"path": "app.py", "purpose": "入口", "dependencies": ["db.py"]},
-        ],
-    }))
+    store.cache(
+        run,
+        "project_plan:fixture",
+        json.dumps(
+            {
+                "contracts": "共享契约",
+                "files": [
+                    {"path": "db.py", "purpose": "数据库", "dependencies": []},
+                    {"path": "README.md", "purpose": "说明", "dependencies": []},
+                    {"path": "app.py", "purpose": "入口", "dependencies": ["db.py"]},
+                ],
+            }
+        ),
+    )
     store.set_stage(run, "project_file")
     store.activity(run, "开始生成", kind="file", state="running", subject="db.py")
     partial = workflow_graph(store, store.run(run), board, config)
@@ -130,8 +158,11 @@ def test_build_edges_distinguish_serial_files_dependencies_and_rework(tmp_path):
     assert db["id"] == files[0]["id"]
     assert db["duration"] == 1 and "running_since" not in db
     assert named_edges(graph, "dependency") == {("db.py", "app.py", None)}
-    assert {("db.py", "README.md", None), ("README.md", "app.py", None),
-            ("首次验收", "定位运行失败并规划修复", "验收失败")} <= named_edges(graph, "taken")
+    assert {
+        ("db.py", "README.md", None),
+        ("README.md", "app.py", None),
+        ("首次验收", "定位运行失败并规划修复", "验收失败"),
+    } <= named_edges(graph, "taken")
     assert not named_edges(graph, "possible")
 
 
@@ -151,8 +182,13 @@ def test_report_summary_is_hidden_until_the_real_aggregation_stage(tmp_path):
     store.set_stage(run, "design_clarify")
     store.set_stage(run, "technical_report")
     assert "汇总技术报告" not in report_states()
-    for stage in ("report_scope", "report_architecture", "report_delivery", "report_tests",
-                  "report_review"):
+    for stage in (
+        "report_scope",
+        "report_architecture",
+        "report_delivery",
+        "report_tests",
+        "report_review",
+    ):
         store.set_stage(run, stage)
         states = report_states()
         assert "汇总技术报告" not in states
@@ -170,3 +206,125 @@ def test_report_summary_is_hidden_until_the_real_aggregation_stage(tmp_path):
     store.finish(run, "completed")
     states = report_states()
     assert states["汇总技术报告"] == states["项目方案已生成"] == "completed"
+
+
+def test_planning_dag_status_critical_calls_and_human_decision(tmp_path):
+    from integration.planning import DevelopmentPlan, Engineering, TaskProgress
+    from integration.schemas import Decision
+
+    def task(key, deps, hours):
+        return dict(
+            id=key,
+            title=key,
+            kind="code",
+            owner="工程师",
+            requirement_ids=["R1"],
+            module_ids=["M1"],
+            depends_on=deps,
+            deliverables=[key + ".py"],
+            done_criteria=["验收通过"],
+            estimate_hours=hours,
+            priority="Must",
+        )
+
+    plan = DevelopmentPlan(
+        tasks=[task("T1", [], 3), task("T2", [], 1), task("T3", ["T1", "T2"], 1)], rationale="并行"
+    )
+    eng = Engineering(
+        plan=plan,
+        tasks={
+            "T1": TaskProgress(status="running"),
+            "T2": TaskProgress(status="done"),
+            "T3": TaskProgress(status="blocked"),
+        },
+    )
+    store = Service(tmp_path).store
+    config = RunConfig(workflow_mode="planning")
+    board = Blackboard(idea="导入", engineering=eng)
+    run = store.create(board, config)
+    store.begin(run)
+    store.set_stage(run, "plan_confirm")
+    board.decisions.append(
+        Decision(
+            id="D1",
+            kind="plan_confirm",
+            actor="human",
+            reason="同意计划",
+            value={"approve": True},
+            answered_at=store.activities(run)[0]["created"],
+        )
+    )
+    store.publish(run, 0, "plan_confirm", board)
+    store.set_stage(run, "task_execute")
+    key, _ = store.reserve(run, "task_execute", "tech", "x", "y", 100, config, subject="T1")
+    store.end_call(
+        key,
+        "ok",
+        dict(total_tokens=42, prompt_tokens=37, completion_tokens=5, prompt_cache_hit_tokens=8),
+        1,
+    )
+    graph = workflow_graph(store, store.run(run), board, config)
+    (group,) = graph["groups"]
+    assert group["title"] == "技术编排"
+    steps = group["nodes"]
+    assert (
+        next(n for n in steps if n.get("phase") == "plan_confirm")["decisions"][0]["reason"]
+        == "同意计划"
+    )
+    tasks = {n["task_id"]: n for n in steps if "task_id" in n}
+    assert {k for k, n in tasks.items() if n["critical"]} == {"T1", "T3"}
+    assert tasks["T1"]["state"] == "running" and tasks["T3"]["state"] == "blocked"
+    assert tasks["T1"]["tokens"] == 42 and tasks["T1"]["cached_tokens"] == 8
+    assert tasks["T1"]["calls"][0]["subject"] == "T1" and tasks["T1"]["revision"] == 1
+    assert not tasks["T2"]["calls"]
+    assert {(e["source"], e["target"]) for e in graph["edges"] if e["kind"] == "dependency"} == {
+        ("task:T1", "task:T3"),
+        ("task:T2", "task:T3"),
+    }
+    assert not any(e["source"].startswith("task:") and e["kind"] == "taken" for e in graph["edges"])
+    board.engineering.tasks["T1"].status = "review"
+    store.publish(run, 1, "task_update", board)
+    next_graph = workflow_graph(store, store.run(run), board, config)
+    assert (
+        next(t for t in next_graph["groups"][0]["nodes"] if t["id"] == "task:T1")["state"]
+        == "review"
+    )
+
+
+def test_file_attribution_separates_repairs(tmp_path):
+    store = Service(tmp_path).store
+    board = Blackboard(idea="构建")
+    config = RunConfig()
+    run = store.create(board, config)
+    store.begin(run)
+    store.set_stage(run, "project_file")
+    for kind, tokens in (("file", 20), ("file_repair", 35)):
+        for state in ("running", "completed"):
+            store.activity(run, "生成", kind=kind, state=state, subject="app.py", span_id=kind)
+            if state == "running":
+                key, _ = store.reserve(
+                    run, "project_file", "tech", "x", "y", 100, config, subject="app.py"
+                )
+                store.end_call(key, "ok", dict(total_tokens=tokens), 1)
+    from assignment3.flow_graph import stages
+
+    files = [step for _, step in stages(store, store.run(run), build=True) if step.get("file")]
+    assert [s["calls"][0]["tokens"] for s in files] == [20, 35]
+
+
+def test_panel_opens_for_non_build(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    from streamlit.testing.v1 import AppTest
+
+    monkeypatch.setenv("SE_AGENTS_DATA_DIR", str(tmp_path))
+    store = Service(tmp_path).store
+    run = store.create(Blackboard(idea="观测面板"), RunConfig())
+    app = AppTest.from_file(
+        str(Path(__file__).parents[1] / "integration/app.py"), default_timeout=30
+    ).run()
+    app.button(key="select-" + run).click().run()
+    app.button(key="toggle-build-panel").click().run()
+    assert not app.exception
+    assert app.button(key="toggle-build-panel").label == "收起观测"
+    assert [t.label for t in app.tabs[:4]] == ["流程图", "运行观测", "执行交互", "追溯复盘"]

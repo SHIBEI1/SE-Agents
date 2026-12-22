@@ -56,6 +56,7 @@ class RunConfig(Record):
     mode: Literal["mock", "deepseek", "api"] = "mock"
     chat_mode: bool = False
     technical_mode: bool = False
+    stop_after_design: bool = False
     workflow_mode: Literal["legacy", "full", "planning"] = "legacy"
     internal_deliberation: bool = False
     # 自主需求入口：用户只给一句话，多智能体自主补全范围；前置的范围澄清不打断用户，

@@ -1,21 +1,14 @@
-# Contracts (draft 0.1)
+# 作业间数据格式
 
-This directory contains the versioned handoff contracts for the three course
-assignments:
+[接口契约 v1.0 定稿](../docs/接口契约-作业1到作业3-v1.0.md)说明字段映射、版本、哈希、交接就绪判定和命令行示例。
 
-- `design_spec.schema.json` — homework 1 output / homework 2 input.
-- `orchestration_handoff.schema.json` — homework 2 output manifest / homework 3 input.
+- [设计规格](design_spec.schema.json)与[交接清单](orchestration_handoff.schema.json)使用 JSON Schema 2020-12，数据版本均为 `0.1`。
+- [工作台适配器](../../integration/spec_adapter.py)负责标准规格往返与交接包导出。[独立编排器](../src/orchestrator/contracts.py)提供规范化、校验和计划映射。
+- [工作台追溯包](../../assignment-3/assignment3/observability/schema.py)使用独立的 `WorkflowTraceBundle` 格式，版本为 `1.0`。
 
-The human-readable contract, examples and open questions are in
-`docs/接口契约-作业1到作业3-v0.1-draft.md`.
+在仓库根目录运行独立编排器，按实际文件替换输入和数据库路径。
 
-Implementation:
-
-- `src/orchestrator/contracts.py` — validation, Markdown adapter, plan mapping,
-  handoff package exporter.
-- `python -m orchestrator import-spec <input> --output spec.json`
-- `python -m orchestrator --plan <plan> --db <db> export-handoff --spec spec.json --out handoff/`
-
-Version rules: additive optional fields are minor changes; removing or changing
-required fields is a major change. Unknown future fields belong under
-`extensions` so older readers can ignore them.
+```bash
+uv run python -m orchestrator import-spec design-spec.json --output spec.json
+uv run python -m orchestrator --plan plan.json --db run.sqlite export-handoff --spec spec.json --out handoff/
+```

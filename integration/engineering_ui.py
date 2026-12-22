@@ -6,6 +6,7 @@ import zipfile
 
 import streamlit as st
 from assignment1.assumption_review import reviewed_texts
+from assignment3.observability.charts import render_chart, task_dag
 
 from integration import acceptance
 from integration.evidence_view import evidence_view
@@ -13,7 +14,6 @@ from integration.human import validate_answer
 from integration.planning import (
     STATUS_NAMES,
     ScheduledTask,
-    diagram,
     export_plan,
     fingerprint,
     schedule,
@@ -21,6 +21,7 @@ from integration.planning import (
 )
 from integration.reporting import export_design_spec, export_technical_report, technical_body
 from integration.secret_guard import redact_secrets
+from integration.spec_adapter import MARKER, design_contract, handoff_zip
 from integration.task_execution import update_task
 from integration.ui_theme import (
     render_metric_strip,
@@ -162,6 +163,61 @@ def render_evidence(board, calls, *, simulated=False):
                             st.json(result.acceptance.cold_start, expanded=False)
 
 
+def _spec_downloads(eng, board, run_id, confirmed, design_only):
+    markdown = export_design_spec(eng.design, confirmed=confirmed, deliberation=board.deliberation)
+    data = None
+    if confirmed:
+        try:
+            data = json.dumps(design_contract(eng, run_id), ensure_ascii=False, indent=2)
+            markdown += "\n\n## 机器可读设计规格（v0.1）" + MARKER + data + "\n```\n"
+        except ValueError as error:
+            st.warning(redact_secrets(f"无法导出标准规格：{error}"))
+    if confirmed and design_only:
+        st.success("作业一完成 · 可下载设计规格，直接导入作业二。")
+    cols = st.columns(2 if data else 1)
+    cols[0].download_button(
+        "下载设计规格",
+        redact_secrets(markdown),
+        file_name="design-spec.md",
+        mime="text/markdown",
+        key=f"design-spec-{run_id}",
+        on_click="ignore",
+        icon=":material/download:",
+        width="stretch",
+    )
+    if data:
+        cols[1].download_button(
+            "下载已确认设计规格 JSON",
+            redact_secrets(data),
+            file_name="design-spec.json",
+            mime="application/json",
+            key=f"design-spec-json-{run_id}",
+            on_click="ignore",
+            icon=":material/data_object:",
+            width="stretch",
+            type="primary",
+        )
+
+
+def _handoff_download(eng, run_id):
+    try:
+        package = handoff_zip(eng, run_id)
+    except ValueError as error:
+        st.warning(redact_secrets(f"暂不能交接：{error}"))
+        return
+    st.download_button(
+        "下载标准交接包（ZIP）",
+        package,
+        file_name=f"handoff-{run_id}.zip",
+        mime="application/zip",
+        key=f"handoff-{run_id}",
+        on_click="ignore",
+        icon=":material/folder_zip:",
+        type="primary",
+    )
+    st.caption("交接包包含当前计划与执行快照。全部任务通过人工验收并具备所需证据后才标记为就绪。")
+
+
 def render_engineering(service, run_id, board, dispatch_task, *, live=False, request=None):
     if not live:
         render_evidence(board, service.store.call_log(run_id, include_cached=True),
@@ -170,6 +226,71 @@ def render_engineering(service, run_id, board, dispatch_task, *, live=False, req
     if engineering is None or board.project_build:
         return
     run = service.store.run(run_id)
+    _render_specifications(service, run_id, board, run, live)
+    if engineering.plan is None:
+        return
+    approved = engineering.plan_approval == fingerprint(engineering.plan)
+    plan_status, needs_revision = _plan_status(engineering, run, request, approved)
+    st.subheader("开发任务与执行编排")
+    rows = schedule(engineering.plan, engineering.max_parallel)
+    total = max(row["planned_finish"] for row in rows)
+    plan_badge = "已确认" if approved else ("待修订" if needs_revision else "待确认")
+    plan_tone = "success" if approved else ("danger" if needs_revision else "warning")
+    render_section_header("orchestrate", "任务计划与执行排期", plan_status, badge=plan_badge, tone=plan_tone)
+    render_metric_strip([
+        ("任务总数", str(len(engineering.plan.tasks)), "accent"),
+        ("最大并行", f"{engineering.max_parallel} 路", "teal"),
+        ("预计总工期", f"{total:.4g} 小时", "default"),
+        ("计划状态", plan_badge, plan_tone),
+    ])
+    if repair := next((decision for decision in reversed(board.decisions)
+                       if decision.kind == "plan_repair"), None):
+        st.info(f"Agent 已修订草案。{repair.reason}")
+    approval_slot = None
+    if not live and not approved and request and request["kind"] == "plan_confirm":
+        if board.stop_reason and request["payload"].get("approval_blocked"):
+            st.warning(board.stop_reason)
+        edit_task_plan(service, run_id, engineering, request)
+        approval_slot = st.container()
+    st.dataframe(
+        [{"任务": t.id, "工作项": t.title, "负责人": t.owner, "类型": t.kind,
+          "来源需求": "、".join(t.requirement_ids), "模块": "、".join(t.module_ids),
+          "前置依赖": "、".join(t.depends_on) or "无",
+          "预计小时": t.estimate_hours, "完成标准": " / ".join(t.done_criteria)}
+         for t in engineering.plan.tasks], hide_index=True, width="stretch",
+    )
+    if engineering.plan_review:
+        for finding in engineering.plan_review.findings:
+            display = st.error if finding.severity == "major" else st.info
+            display(f"{finding.task_id or '整体计划'}：{finding.issue}")
+    time_tab, graph_tab, board_tab, export_tab = st.tabs(
+        ["执行批次与时间", "任务依赖图", "执行看板", "追溯与导出"]
+    )
+    with graph_tab:
+        render_chart(task_dag(engineering))
+        st.caption("青色粗框为仅按依赖和工时计算的关键路径任务。")
+    with time_tab:
+        st.markdown(f"**预计总工期 {total:.4g} 小时**")
+        render_chart(timeline_svg(engineering))
+        st.caption("浅色条表示计划工时，青色底标记关键路径。下方色带表示执行状态。悬停查看负责人、依赖和完成标准。")
+        st.dataframe(
+            [{"任务": r["task_id"], "批次": r["batch"],
+              "预计开始（小时）": r["planned_start"], "预计完成（小时）": r["planned_finish"]}
+             for r in sorted(rows, key=lambda row: (row["batch"], row["task_id"]))],
+            hide_index=True, width="stretch",
+        )
+    with board_tab:
+        if not approved or not engineering.tasks:
+            st.info(plan_status if needs_revision else "确认任务计划后，编排器会解锁首批任务。")
+        else:
+            render_board(service, run_id, board, dispatch_task, live)
+    with export_tab:
+        _render_exports(board, run_id, rows, approved, live)
+    return approval_slot
+
+
+def _render_specifications(service, run_id, board, run, live):
+    engineering = board.engineering
     if engineering.requirements:
         req_confirmed = engineering.requirements_approval == fingerprint(engineering.requirements)
         with st.expander(
@@ -210,28 +331,7 @@ def render_engineering(service, run_id, board, dispatch_task, *, live=False, req
             ("规格状态", status, "success" if confirmed else "warning"),
         ])
         if not live:
-            dl_cols = st.columns(2 if confirmed else 1)
-            dl_cols[0].download_button(
-                "下载设计规格",
-                export_design_spec(spec, confirmed=confirmed, deliberation=board.deliberation),
-                file_name="design-spec.md",
-                mime="text/markdown",
-                key=f"design-spec-{run_id}",
-                on_click="ignore",
-                icon=":material/download:",
-                width="stretch",
-            )
-            if confirmed:
-                dl_cols[1].download_button(
-                    "下载已确认设计规格 JSON",
-                    redact_secrets(spec.model_dump_json(indent=2)),
-                    file_name="design-spec.json",
-                    mime="application/json",
-                    key=f"design-spec-json-{run_id}",
-                    on_click="ignore",
-                    icon=":material/data_object:",
-                    width="stretch",
-                )
+            _spec_downloads(engineering, board, run_id, confirmed, service.config(run_id).stop_after_design)
         with st.expander("设计规格", expanded=engineering.plan is None, icon=":material/architecture:"):
             spec_view(spec, reviewed_texts(board, spec))
     if board.technical_report:
@@ -255,9 +355,9 @@ def render_engineering(service, run_id, board, dispatch_task, *, live=False, req
         if not engineering.plan:
             st.download_button("下载需求追踪矩阵 Markdown", acceptance.render_markdown(engineering, board=board),
                                file_name="trace-matrix.md", key=f"trace-md-{run_id}")
-    if engineering.plan is None:
-        return
-    approved = engineering.plan_approval == fingerprint(engineering.plan)
+
+
+def _plan_status(engineering, run, request, approved):
     failed = run["status"] == "failed" and run["stage"] in {"task_decompose", "plan_review", "plan_repair"}
     blocked = engineering.plan_review and any(
         finding.severity == "major" for finding in engineering.plan_review.findings
@@ -272,123 +372,75 @@ def render_engineering(service, run_id, board, dispatch_task, *, live=False, req
         plan_status = "已保存排期草案，确认时将先独立复核。"
     else:
         plan_status = "当前计划等待评审或确认。"
-    st.subheader("开发任务与执行编排")
-    rows = schedule(engineering.plan, engineering.max_parallel)
-    total = max(row["planned_finish"] for row in rows)
-    plan_badge = "已确认" if approved else ("待修订" if blocked or failed else "待确认")
-    plan_tone = "success" if approved else ("danger" if blocked or failed else "warning")
-    render_section_header("orchestrate", "任务计划与执行排期", plan_status, badge=plan_badge, tone=plan_tone)
-    render_metric_strip([
-        ("任务总数", str(len(engineering.plan.tasks)), "accent"),
-        ("最大并行", f"{engineering.max_parallel} 路", "teal"),
-        ("预计总工期", f"{total:.4g} 小时", "default"),
-        ("计划状态", plan_badge, plan_tone),
-    ])
-    if repair := next((decision for decision in reversed(board.decisions)
-                       if decision.kind == "plan_repair"), None):
-        st.info(f"Agent 已修订草案。{repair.reason}")
-    approval_slot = None
-    if not live and not approved and request and request["kind"] == "plan_confirm":
-        if board.stop_reason and request["payload"].get("approval_blocked"):
-            st.warning(board.stop_reason)
-        edit_task_plan(service, run_id, engineering, request)
-        approval_slot = st.container()
-    st.dataframe(
-        [{"任务": t.id, "工作项": t.title, "负责人": t.owner, "类型": t.kind,
-          "来源需求": "、".join(t.requirement_ids), "模块": "、".join(t.module_ids),
-          "前置依赖": "、".join(t.depends_on) or "无",
-          "预计小时": t.estimate_hours, "完成标准": " / ".join(t.done_criteria)}
-         for t in engineering.plan.tasks], hide_index=True, width="stretch",
-    )
-    if engineering.plan_review:
-        for finding in engineering.plan_review.findings:
-            display = st.error if finding.severity == "major" else st.info
-            display(f"{finding.task_id or '整体计划'}：{finding.issue}")
-    time_tab, graph_tab, board_tab, export_tab = st.tabs(
-        ["执行批次与时间", "任务依赖图", "执行看板", "追溯与导出"]
-    )
-    with graph_tab:
-        st.graphviz_chart(diagram(engineering), width="stretch")
-        st.caption("青色粗框为仅按依赖和工时计算的关键路径任务。")
-    with time_tab:
-        st.markdown(f"**预计总工期 {total:.4g} 小时**")
-        st.html(timeline_svg(engineering))
-        st.caption("排期考虑前置依赖和并行上限。青色标记仅按依赖和工时计算的关键路径任务。")
+    return plan_status, bool(failed or blocked)
+
+
+def _render_exports(board, run_id, rows, approved, live):
+    engineering = board.engineering
+    if approved and not live:
+        _handoff_download(engineering, run_id)
+    acceptance_view = acceptance.trace_matrix(board)
+    st.markdown("**需求—设计—任务—测试验收矩阵**")
+    if acceptance_view["planned"]:
+        st.caption(
+            "验收任务（测试或人工验收）全部通过才算该需求已验收；"
+            "仅生成代码不算验收完成。"
+        )
         st.dataframe(
-            [{"任务": r["task_id"], "批次": r["batch"],
-              "预计开始（小时）": r["planned_start"], "预计完成（小时）": r["planned_finish"]}
-             for r in sorted(rows, key=lambda row: (row["batch"], row["task_id"]))],
+            [{"需求": f"{row['requirement_id']} {row['description']}",
+              "来源": "、".join(row["source_ids"]), "人工确认规格": row["user_confirmed"],
+              "验收条件": row["acceptance"], "用例": "、".join(c["id"] for c in row["test_cases"]),
+              "优先级": row["priority"], "模块": "、".join(row["modules"]) or "无",
+              "开发任务": "、".join(row["development_tasks"]) or "无",
+              "验收任务": "；".join(
+                  f"{item['id']}（{item['status_label']}）"
+                  for item in row["verification_tasks"]) or "无",
+              "验收状态": row["state_label"],
+              "验收证据": "；".join(row["evidence"]) or "无"}
+             for row in acceptance_view["rows"]],
             hide_index=True, width="stretch",
         )
-    with board_tab:
-        if not approved or not engineering.tasks:
-            st.info(plan_status if failed or blocked else "确认任务计划后，编排器会解锁首批任务。")
-        else:
-            render_board(service, run_id, board, dispatch_task, live)
-    with export_tab:
-        acceptance_view = acceptance.trace_matrix(board)
-        st.markdown("**需求—设计—任务—测试验收矩阵**")
-        if acceptance_view["planned"]:
-            st.caption(
-                "验收任务（测试或人工验收）全部通过才算该需求已验收；"
-                "仅生成代码不算验收完成。"
-            )
-            st.dataframe(
-                [{"需求": f"{row['requirement_id']} {row['description']}",
-                  "来源": "、".join(row["source_ids"]), "人工确认规格": row["user_confirmed"],
-                  "验收条件": row["acceptance"], "用例": "、".join(c["id"] for c in row["test_cases"]),
-                  "优先级": row["priority"], "模块": "、".join(row["modules"]) or "无",
-                  "开发任务": "、".join(row["development_tasks"]) or "无",
-                  "验收任务": "；".join(
-                      f"{item['id']}（{item['status_label']}）"
-                      for item in row["verification_tasks"]) or "无",
-                  "验收状态": row["state_label"],
-                  "验收证据": "；".join(row["evidence"]) or "无"}
-                 for row in acceptance_view["rows"]],
-                hide_index=True, width="stretch",
-            )
-            summary = acceptance_view["summary"]
-            st.caption("验收进度：" + "；".join(
-                f"{acceptance.STATE_LABELS[key]} {summary[key]}"
-                for key in acceptance.STATE_LABELS if summary[key]
-            ) + f"（共 {summary['total']} 条需求）。")
-            for gap in acceptance_view["gaps"]:
-                st.warning(gap)
-        else:
-            st.info(acceptance_view["gaps"][0])
-        current = engineering.model_copy(
-            update={"schedule_rows": [ScheduledTask.model_validate(row) for row in rows]}
+        summary = acceptance_view["summary"]
+        st.caption("验收进度：" + "；".join(
+            f"{acceptance.STATE_LABELS[key]} {summary[key]}"
+            for key in acceptance.STATE_LABELS if summary[key]
+        ) + f"（共 {summary['total']} 条需求）。")
+        for gap in acceptance_view["gaps"]:
+            st.warning(gap)
+    else:
+        st.info(acceptance_view["gaps"][0])
+    current = engineering.model_copy(
+        update={"schedule_rows": [ScheduledTask.model_validate(row) for row in rows]}
+    )
+    has_deliverables = any(p.output for p in engineering.tasks.values())
+    ex_cols = st.columns(4 if has_deliverables else 3)
+    ex_cols[0].download_button(
+        "下载任务计划 JSON", redact_secrets(current.model_dump_json(indent=2)),
+        file_name="development-plan.json", mime="application/json",
+        key=f"plan-json-{run_id}", icon=":material/data_object:", width="stretch",
+    )
+    ex_cols[1].download_button(
+        "下载任务与编排说明", export_plan(engineering), file_name="development-plan.md",
+        mime="text/markdown", key=f"plan-md-{run_id}",
+        icon=":material/description:", width="stretch",
+    )
+    ex_cols[2].download_button(
+        "下载需求验收矩阵", acceptance.render_markdown(engineering, board=board),
+        file_name="acceptance-matrix.md", mime="text/markdown",
+        key=f"acceptance-md-{run_id}", icon=":material/fact_check:", width="stretch",
+    )
+    if has_deliverables:
+        archive = io.BytesIO()
+        with zipfile.ZipFile(archive, "w") as z:
+            for task_id, progress in engineering.tasks.items():
+                if progress.output:
+                    for item in progress.output.files:
+                        z.writestr(f"{task_id}/{item.path}", redact_secrets(item.content))
+        ex_cols[3].download_button(
+            "下载分任务交付物", archive.getvalue(), file_name="task-deliverables.zip",
+            mime="application/zip", key=f"deliverables-{run_id}",
+            icon=":material/folder_zip:", width="stretch",
         )
-        has_deliverables = any(p.output for p in engineering.tasks.values())
-        ex_cols = st.columns(4 if has_deliverables else 3)
-        ex_cols[0].download_button(
-            "下载任务计划 JSON", redact_secrets(current.model_dump_json(indent=2)),
-            file_name="development-plan.json", mime="application/json",
-            key=f"plan-json-{run_id}", icon=":material/data_object:", width="stretch",
-        )
-        ex_cols[1].download_button(
-            "下载任务与编排说明", export_plan(engineering), file_name="development-plan.md",
-            mime="text/markdown", key=f"plan-md-{run_id}",
-            icon=":material/description:", width="stretch",
-        )
-        ex_cols[2].download_button(
-            "下载需求验收矩阵", acceptance.render_markdown(engineering, board=board),
-            file_name="acceptance-matrix.md", mime="text/markdown",
-            key=f"acceptance-md-{run_id}", icon=":material/fact_check:", width="stretch",
-        )
-        if has_deliverables:
-            archive = io.BytesIO()
-            with zipfile.ZipFile(archive, "w") as z:
-                for task_id, progress in engineering.tasks.items():
-                    if progress.output:
-                        for item in progress.output.files:
-                            z.writestr(f"{task_id}/{item.path}", redact_secrets(item.content))
-            ex_cols[3].download_button(
-                "下载分任务交付物", archive.getvalue(), file_name="task-deliverables.zip",
-                mime="application/zip", key=f"deliverables-{run_id}",
-                icon=":material/folder_zip:", width="stretch",
-            )
-    return approval_slot
 
 
 def render_board(service, run_id, board, dispatch_task, live):
@@ -457,6 +509,18 @@ def render_board(service, run_id, board, dispatch_task, live):
                 disabled=cancelled or progress.attempts >= 3,
             ):
                 dispatch_task(run_id, run["revision"], selected)
+    _task_actions(service, run_id, run, selected, progress, cancelled)
+    if engineering.events:
+        with st.expander("任务事件记录", icon=":material/history:"):
+            st.dataframe(
+                [{"序号": e.sequence, "任务": e.task_id, "操作": e.action,
+                  "原状态": e.from_status, "新状态": e.to_status, "执行者": e.actor,
+                  "依据": e.reason} for e in engineering.events],
+                hide_index=True, width="stretch",
+            )
+
+
+def _task_actions(service, run_id, run, selected, progress, cancelled):
     choices = ACTIONS[progress.status]
     if progress.status == "failed":
         choices = ["retry"]
@@ -479,11 +543,3 @@ def render_board(service, run_id, board, dispatch_task, live):
                 st.error(str(exc))
             else:
                 st.rerun()
-    if engineering.events:
-        with st.expander("任务事件记录", icon=":material/history:"):
-            st.dataframe(
-                [{"序号": e.sequence, "任务": e.task_id, "操作": e.action,
-                  "原状态": e.from_status, "新状态": e.to_status, "执行者": e.actor,
-                  "依据": e.reason} for e in engineering.events],
-                hide_index=True, width="stretch",
-            )

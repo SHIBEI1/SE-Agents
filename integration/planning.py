@@ -620,6 +620,32 @@ def diagram(engineering: Engineering) -> str:
     )
 
 
+STATE_COLORS = {
+    "pending": "var(--se-text-muted,#64748B)",
+    "ready": "var(--se-teal,#0D9488)",
+    "running": "var(--se-accent,#2563EB)",
+    "review": "var(--se-warning,#D97706)",
+    "blocked": "var(--se-danger,#DC2626)",
+    "failed": "var(--se-danger,#DC2626)",
+    "done": "var(--se-success,#059669)",
+}
+
+
+def _tooltip(task, row, status):
+    return html.escape(
+        "\n".join(
+            [
+                f"{task.id} · {task.title} · {STATUS_NAMES[status]}",
+                f"负责人　{task.owner}　·　预计 {task.estimate_hours:g} 小时",
+                f"排期　{row['planned_start']:g}–{row['planned_finish']:g} 小时",
+                "依赖　" + ("、".join(task.depends_on) or "无"),
+                "完成标准　" + "；".join(task.done_criteria),
+            ]
+        )
+    )
+
+
+@protected_export
 def timeline_svg(engineering: Engineering) -> str:
     """Render the computed planning data, never treating planned time as actual completion."""
     if not engineering.plan:
@@ -659,20 +685,24 @@ def timeline_svg(engineering: Engineering) -> str:
                 f'<rect x="0" y="{y - 4}" width="960" height="34" rx="6" '
                 'fill="var(--se-surface-2, #F8FAFC)" opacity="0.65"/>'
             )
-        label = html.escape(f"{task.id} · {task.title[:14]}")
+        status = engineering.tasks[task.id].status if task.id in engineering.tasks else "pending"
+        label = html.escape(f"{task.id[:12]} · {task.title[:9]}")
         colour = "var(--se-teal, #0D9488)" if row["critical"] else "var(--se-accent, #2563EB)"
-        detail = html.escape(
-            f'{task.id} {task.title} · {row["planned_start"]:g}–{row["planned_finish"]:g} 小时'
-        )
+        detail = _tooltip(task, row, status)
         dur = f"{task.estimate_hours:g}h"
         label_x = x + width + 8
         parts.extend([
+            f'<g data-state="{status}" tabindex="0"><title>{detail}</title>',
             f'<text x="10" y="{y + 18}" font-size="13" font-weight="550" '
             f'fill="var(--se-text, #0F172A)">{label}</text>',
             f'<rect x="{x:.1f}" y="{y + 1}" width="{width:.1f}" height="24" rx="6" '
-            f'fill="{colour}" opacity="0.92"><title>{detail}</title></rect>',
+            f'fill="{colour}" opacity="0.30"/>',
+            f'<rect x="{x:.1f}" y="{y + 17}" width="{width:.1f}" height="8" rx="3" '
+            f'fill="{STATE_COLORS[status]}"/>',
+            f'<text x="238" y="{y + 18}" font-size="12" fill="{STATE_COLORS[status]}">'
+            f'{STATUS_NAMES[status]}</text>',
             f'<text x="{label_x:.1f}" y="{y + 18}" font-size="11.5" '
-            f'fill="var(--se-text-muted, #64748B)">{dur}</text>',
+            f'fill="var(--se-text-muted, #64748B)">{dur}</text></g>',
         ])
     return "".join(parts) + "</svg>"
 

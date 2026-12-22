@@ -13,8 +13,7 @@ from assignment1 import deliberation as rules
 from assignment1 import funnel
 from assignment1.chat import question_text
 from assignment1.discussion_ui import render_discussion
-from assignment3.build_ui import render_build_monitor
-from assignment3.flow_graph import render_workflow_canvas, render_workflow_data
+from assignment3.observability.panel_ui import render_panel
 from dotenv import load_dotenv
 
 from integration.budgets import FULL_BUDGET, PHASE_LABELS
@@ -37,6 +36,7 @@ from integration.presentation import (
 )
 from integration.reporting import export_json, export_markdown, technical_body
 from integration.schemas import DIMENSIONS, ROLE_NAMES, DesignReference
+from integration.secret_guard import redact_secrets
 from integration.service import Busy, Service
 from integration.task_execution import execute_task
 from integration.ui_theme import (
@@ -119,46 +119,21 @@ def new_task_settings() -> tuple[str, int, bool, bool, bool]:
     return name, int(parallel), autonomous_intake, human_funnel, condition_attestation
 
 
-@st.fragment(run_every="1s")
-def live_workflow_data(run_id: str) -> None:
-    run = service.store.run(run_id)
-    board = service.store.board(run_id, run["revision"])
-    render_workflow_data(service.store, run, board, service.config(run_id))
-
-
-@st.fragment(run_every="1s")
-def live_build_monitor(run_id: str) -> None:
-    run = service.store.run(run_id)
-    board = service.store.board(run_id, run["revision"])
-    render_build_monitor(service.store, run, board, live=True)
-
-
 def render_panel_content(run, board, *, live: bool = False) -> None:
-    def show_flow() -> None:
-        render_workflow_canvas()
-        if live:
-            live_workflow_data(run["id"])
-        else:
-            render_workflow_data(service.store, run, board, service.config(run["id"]))
-
-    if board.project_build:
-        flow_tab, details_tab = st.tabs(["流程图", "构建记录"])
-        with flow_tab:
-            show_flow()
-        with details_tab:
-            if live:
-                live_build_monitor(run["id"])
-            else:
-                render_build_monitor(service.store, run, board)
-    else:
-        show_flow()
+    actions = {
+        "stop": service.store.request_cancel,
+        "budget": schedule_budget_resume,
+        "resume": schedule,
+        "task": schedule_task,
+    }
+    render_panel(service, run, board, actions, live=live)
 
 
 def build_panel(run: dict | None = None, board=None, *, live: bool = False) -> None:
     opened = st.session_state.get("build-panel-open", False)
     with st.container(key="build-panel-toggle"):
         if st.button(
-            "收起构建进度" if opened else "构建进度",
+            "收起观测" if opened else "可观测面板",
             icon=":material/right_panel_close:" if opened else ":material/right_panel_open:",
             key="toggle-build-panel",
         ):
@@ -362,16 +337,47 @@ def show_cost(estimate):
                "按实际请求和服务商计价收费。")
 
 
+def _workflow_entry():
+    modes = {
+        "完整流程": "full",
+        "仅作业一（产出设计规格）": "design",
+        "作业二（导入 Design Spec 拆解编排）": "planning",
+    }
+    selected = st.radio(
+        "工作流入口",
+        list(modes),
+        horizontal=True,
+        key="workflow-entry",
+        on_change=lambda: st.session_state.pop("pending_idea", None),
+    )
+    return modes[selected]
+
+
+def _submission(submission, mode):
+    upload = submission.files[0] if submission.files else None
+    reference = read_design_reference(upload)
+    idea = (submission.text or "").strip()
+    if mode == "planning" and not reference and not idea:
+        raise ValueError("请上传设计规格或粘贴规格正文。")
+    if mode == "planning" and reference and idea:
+        raise ValueError("请选择上传文件或粘贴设计规格中的一种，以免忽略输入。")
+    if mode != "planning" and reference and not idea:
+        idea = f"根据《{reference.name}》设计项目"
+    return idea, reference
+
+
 def new_chat(
     name: str, parallel: int, autonomous_intake: bool, human_funnel: bool = False,
     condition_attestation: bool = False,
 ) -> None:
+    mode = _workflow_entry()
     config = None
     model_error = None
     try:
         config = configured_model()
         config = config.model_copy(update={
-            "workflow_mode": "full", "max_parallel_tasks": parallel,
+            "workflow_mode": "planning" if mode == "planning" else "full",
+            "stop_after_design": mode == "design", "max_parallel_tasks": parallel,
             "deliberation_tier": st.session_state.get("tier", "auto"),
             "chat_mode": True, **FULL_BUDGET, "max_output_tokens": 8192,
             "autonomous_intake": bool(autonomous_intake),
@@ -383,8 +389,13 @@ def new_chat(
     render_welcome_hero(config.model if config else None)
     if model_error:
         st.warning(model_error)
+    if mode == "planning":
+        st.caption("上传 JSON / Markdown 或粘贴规格。标准规格直接进入确认，普通文本由模型整理后确认。")
+    elif mode == "design":
+        st.caption("确认设计后结束，下载设计规格 JSON 和 Markdown。")
     submission = st.chat_input(
-        "输入软件想法，可附上设计规格", key="new_idea", max_chars=10000,
+        "上传或粘贴设计规格" if mode == "planning" else "输入软件想法，可附上设计规格",
+        key="new_idea", max_chars=60000 if mode == "planning" else 10000,
         accept_file=True, file_type=["txt", "md", "json"], max_upload_size=1,
         disabled=config is None,
     )
@@ -392,8 +403,7 @@ def new_chat(
         return
     try:
         if submission:
-            upload = submission.files[0] if submission.files else None
-            st.session_state.pending_idea = (submission.text or "", read_design_reference(upload))
+            st.session_state.pending_idea = _submission(submission, mode)
         if "pending_idea" not in st.session_state:
             return
         idea, reference = st.session_state.pending_idea
@@ -412,27 +422,25 @@ def new_chat(
         del st.session_state.pending_idea
         schedule(identifier)
     except ValueError as exc:
-        st.error(zh(str(exc)))
+        st.error(zh(redact_secrets(str(exc))))
 
 
 def details(run_id: str, board, config, calls: list[dict]) -> None:
     if board.deliberation:
         render_discussion(board, config, calls, f"discussion-{run_id}")
         return
+    _candidate_details(board, config)
+    _evidence_details(run_id, board)
+    _process_details(run_id, board, calls)
+
+
+def _candidate_details(board, config):
     with st.expander("候选与评分", icon=":material/analytics:"):
         if board.scores:
             st.table(ranking_rows(rules.rankings(board, config.weights)))
         for option in board.options:
             st.markdown(f"**{zh(option.title)}**")
             st.write(zh(option.approach))
-            if board.deliberation:
-                st.caption(f"{option.id} · v{option.version} · {option.status}")
-                if option.change_reason:
-                    st.write(option.change_reason)
-                if option.elimination_reason:
-                    st.warning(option.elimination_reason)
-                for row in option.hard_constraint_results:
-                    st.caption(f"{row.constraint_id} · {row.result} · {row.rationale}")
             for claim in board.claims:
                 if claim.id in option.claim_ids:
                     st.caption(f"{ROLE_NAMES[claim.author]} · {zh(claim.rationale)}")
@@ -445,6 +453,9 @@ def details(run_id: str, board, config, calls: list[dict]) -> None:
                         )
                         st.caption(f"{ROLE_NAMES[role]} · {STANCE[row.stance]} · {grades}")
                         st.caption(zh(row.rationale))
+
+
+def _evidence_details(run_id, board):
     with st.expander("分歧与证据", icon=":material/fact_check:"):
         if not board.critiques:
             saved = (
@@ -480,18 +491,12 @@ def details(run_id: str, board, config, calls: list[dict]) -> None:
             st.caption(zh(evidence.excerpt))
         if not board.evidence:
             st.caption("暂无用户补充的核查材料。")
+
+
+def _process_details(run_id, board, calls):
     with st.expander("过程记录", icon=":material/history:"):
         stages = [STAGES.get(row["stage"], "任务更新") for row in service.store.revisions(run_id)]
         st.caption(" → ".join(stages))
-        if board.deliberation and (verdict := board.deliberation.convergence):
-            st.write(f"{verdict.status} · {verdict.reason}")
-            if verdict.pending_ids:
-                st.caption("、".join(verdict.pending_ids))
-        if board.deliberation:
-            for event in board.deliberation.events:
-                if event.type in {"COMBINE", "RESPOND", "COUNTER", "REVISE", "EVIDENCE", "ACCEPT"}:
-                    st.write(f"{event.id} · {event.option_id}@v{event.option_version} · {event.type}")
-                    st.caption(f"{'、'.join(event.target_ids)} · {event.rationale}")
         for decision in board.decisions:
             st.write(f"{STAGES[decision.kind]} · {decision_text(decision)}")
         st.caption(f"模型请求 {len(calls)} 次")
@@ -847,7 +852,7 @@ if request:
         confirmation_labels = {
             "requirements_confirm": "确认需求规格并继续" if funnel.state(board) else "确认当前版本并继续",
             "proposal_confirm": "确认产品方向",
-            "design_confirm": "确认设计规格并拆任务",
+            "design_confirm": "确认设计规格并完成作业一" if config.stop_after_design else "确认设计规格并拆任务",
             "plan_confirm": (
                 "复核并确认任务计划" if request["payload"].get("review_required") else "确认任务计划"
             ),

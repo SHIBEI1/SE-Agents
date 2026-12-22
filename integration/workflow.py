@@ -218,7 +218,7 @@ class Workshop:
         graph.add_conditional_edges(
             START,
             self.initial_stage,
-            ["design_probe", "frame", "project_probe", "engineering_design"],
+            ["design_probe", "frame", "project_probe", "engineering_design", "design_confirm"],
         )
         graph.add_edge("design_probe", "design_clarify")
         graph.add_conditional_edges(
@@ -458,10 +458,11 @@ class Workshop:
         return graph.compile(checkpointer=checkpointer)
 
     def initial_stage(self, state: GraphState) -> str:
-        if self.store.board(state["run_id"], state["revision"]).project_build:
+        board = self.store.board(state["run_id"], state["revision"])
+        if board.project_build:
             return "project_probe"
         if self.flow_mode(state) == "planning":
-            return "engineering_design"
+            return "design_confirm" if board.engineering.design else "engineering_design"
         if self.flow_mode(state) == "full":
             return "frame"
         return "design_probe" if self.model.config.technical_mode else "frame"
@@ -865,6 +866,7 @@ class Workshop:
         explicit = kind == "requirements_confirm" and (
             state.get("tier") in {"direct", "modular"} or self.model.config.deliberation_tier == "deliberate"
         )
+        explicit = explicit or (kind == "design_confirm" and self.model.config.stop_after_design)
         if funnel.state(board) and not require_review and not state.get("plan_action") and not explicit:
             answer = self.automatic({"approve": True, "snapshot": expected}, "冻结范围校验通过")
         else:
@@ -891,6 +893,11 @@ class Workshop:
                 engineering.plan_repair_feedback = ""
                 engineering.plan_revisions = 0
                 engineering.schedule_rows = []
+        if approved and kind == "design_confirm" and self.model.config.stop_after_design:
+            traceability.verify_delivery(board)
+            board.outcome = "completed"
+            board.stop_reason = "设计规格已确认，作业一已完成。可下载规格并导入作业二。"
+            return self.commit(state, kind, board, halt=True, revise=False)
         if (approved and kind == "requirements_confirm" and document.decision_context
                 and document.decision_context.execution_status == "conditional"):
             conditions = scope_contract.unresolved_conditions(board)
@@ -1421,7 +1428,10 @@ class Workshop:
 
     def load(self, state: GraphState, phase: str) -> Blackboard:
         self.store.check_cancel(state["run_id"])
-        self.store.set_stage(state["run_id"], phase)
+        self.store.set_stage(state["run_id"], phase, metadata={
+            "input_revision": state["revision"],
+            "rework": phase in {"plan_repair", "revise", "revise_option", "reopen_discussion"},
+        })
         board = self.store.board(state["run_id"], state["revision"])
         if board.deliberation:
             board.deliberation.practical_review = self.model.config.uses_practical_review
@@ -1704,7 +1714,7 @@ class Workshop:
 
         def decide(question: DesignQuestion) -> str:
             kind = "project_review_clarify"
-            self.store.set_stage(run_id, kind)
+            self.store.set_stage(run_id, kind, metadata={"gate": kind})
             answer = self.ask(state, kind, "review", {"questions": [question.model_dump()]})
             if answer["value"] == {"stop": True}:
                 raise ProjectDecisionStopped(answer)

@@ -4,6 +4,7 @@ version = "0.1.0"
 description = "Blackboard-driven multi-agent software proposal workshop"
 requires-python = ">=3.11,<3.12"
 dependencies = [
+    "jsonschema>=4.18,<5",
     "langgraph>=1,<2",
     "langgraph-checkpoint-sqlite>=3,<4",
     "openai>=2,<3",
@@ -25,6 +26,9 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["assignment-1/assignment1", "assignment-2/src/orchestrator", "assignment-3/assignment3", "integration"]
+
+[tool.hatch.build.targets.wheel.force-include]
+"assignment-2/contracts" = "integration/contracts"
 
 [tool.pytest.ini_options]
 testpaths = ["tests", "assignment-2/tests"]
@@ -56,20 +60,16 @@ max-complexity = 15
 "assignment-2/src/orchestrator/dashboard.py" = ["C901"]  # TODO: refactor serve, perform_action
 "assignment-2/src/orchestrator/plan.py" = ["C901"]  # TODO: refactor validate_plan
 "assignment-3/assignment3/acceptance.py" = ["C901"]  # TODO: refactor verify_project, check_http
-"assignment-3/assignment3/flow_graph.py" = ["C901"]  # TODO: refactor graph_edges, stages, workflow_graph
 "assignment-3/assignment3/handoff.py" = ["C901"]  # TODO: refactor inspect_handoff
 "assignment-3/assignment3/project.py" = ["C901"]  # TODO: refactor validate_source, generate_files, generate, publish_into_directory
 "assignment-3/assignment3/technical.py" = ["C901"]  # TODO: refactor build_report
 "integration/acceptance.py" = ["C901"]  # TODO: refactor trace_matrix
-"integration/app.py" = ["C901"]  # TODO: refactor details
 "integration/context_budget.py" = ["C901"]  # TODO: refactor compact_board_context
 "integration/demo_data/marketplace/app.py" = ["C901"]  # TODO: refactor do_GET, submit
-"integration/engineering_ui.py" = ["C901"]  # TODO: refactor render_engineering, render_board
 "integration/human.py" = ["C901"]  # TODO: refactor validate_answer
 "integration/mock.py" = ["C901"]  # TODO: refactor scope_reply, mock_reply
 "integration/models.py" = ["C901"]  # TODO: refactor run
 "integration/planning.py" = ["C901"]  # TODO: refactor validate_spec
-"integration/reporting.py" = ["C901"]  # TODO: refactor export_design_spec, export_markdown
 "integration/service.py" = ["C901"]  # TODO: refactor _execute_once
 "integration/storage.py" = ["C901"]  # TODO: refactor reserve
 "integration/workflow.py" = ["C901"]  # TODO: refactor plan_review, plan_repair, apply

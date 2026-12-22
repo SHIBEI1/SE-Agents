@@ -2,7 +2,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import sqlite3
+from contextlib import closing
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from dotenv import load_dotenv
 
@@ -12,6 +15,7 @@ from integration.reporting import export_json, export_markdown
 from integration.schemas import Frame, RunConfig
 from integration.secret_guard import redact_secrets
 from integration.service import Busy, Service
+from integration.storage import Store
 
 
 def read_idea(path: Path) -> str:
@@ -99,6 +103,24 @@ def demo(service: Service, blocked: bool) -> str:
     return run_id
 
 
+def trace_output(data_dir: Path, run_id: str, fmt: str) -> str:
+    from assignment3.observability import collect_trace, render_postmortem_markdown
+
+    # Service startup recovers workers. Isolate Store bootstrap and legacy migrations
+    # in a consistent SQLite snapshot, including any committed WAL records.
+    path = (data_dir / "workshop.sqlite").resolve()
+    if not path.is_file():
+        raise ValueError("找不到工作台数据库。")
+    with TemporaryDirectory(prefix="se-trace-") as folder:
+        snapshot = Path(folder) / "trace.sqlite"
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as source:
+            with closing(sqlite3.connect(snapshot)) as target:
+                source.backup(target)
+        bundle = collect_trace(Store(snapshot), run_id)
+        text = bundle.model_dump_json(indent=2) if fmt == "json" else render_postmortem_markdown(bundle)
+        return redact_secrets(text)
+
+
 def main() -> None:
     load_dotenv(Path.cwd() / ".env", encoding="utf-8-sig")
     parser = argparse.ArgumentParser(prog="se-agents", description="黑板驱动的多专家软件创意论证")
@@ -139,6 +161,9 @@ def main() -> None:
     reply = commands.add_parser("reply", help="用自然语言回答当前问题")
     reply.add_argument("run_id")
     reply.add_argument("text")
+    trace = commands.add_parser("trace", help="只读导出全流程 Trace 或 Markdown 复盘")
+    trace.add_argument("run_id")
+    trace.add_argument("--format", choices=["json", "markdown"], default="json")
     export = commands.add_parser("export")
     export.add_argument("run_id")
     export.add_argument("--format", choices=["markdown", "json"], default="markdown")
@@ -150,6 +175,9 @@ def main() -> None:
             from assignment3.handoff import inspect_handoff
 
             print(json.dumps(inspect_handoff(args.directory), ensure_ascii=False, indent=2))
+            return
+        if args.command == "trace":
+            print(trace_output(args.data_dir, args.run_id, args.format))
             return
         service = Service(args.data_dir)
         if args.command == "start":
@@ -191,7 +219,7 @@ def main() -> None:
                 print(render(board, service.config(run_id), run, service.store.call_log(run_id)))
                 return
         print(redact_secrets(json.dumps(describe(service, run_id), ensure_ascii=False, indent=2)))
-    except (ValueError, OSError, Busy) as exc:
+    except (ValueError, OSError, Busy, sqlite3.Error) as exc:
         parser.exit(2, redact_secrets(f"{exc}\n"))
 
 

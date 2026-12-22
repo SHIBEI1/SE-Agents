@@ -97,6 +97,14 @@ class Store:
             for column in ("stage", "kind", "state", "subject"):
                 if column not in activity_columns:
                     db.execute(f"ALTER TABLE activities ADD COLUMN {column} TEXT")
+            for column in ("started_at", "finished_at", "span_id", "subject"):
+                if column not in call_columns:
+                    dtype = "REAL" if column.endswith("_at") else "TEXT"
+                    db.execute(f"ALTER TABLE calls ADD COLUMN {column} {dtype}")
+            for column in ("span_id", "parent_span_id", "revision", "metadata"):
+                if column not in activity_columns:
+                    dtype = "INTEGER" if column == "revision" else "TEXT"
+                    db.execute(f"ALTER TABLE activities ADD COLUMN {column} {dtype}")
             unnamed = db.execute(
                 """SELECT runs.id, revisions.board FROM runs JOIN revisions
                    ON revisions.run_id=runs.id AND revisions.revision=0
@@ -318,26 +326,43 @@ class Store:
             ).rowcount
             if not changed:
                 raise ValueError("任务状态已更新，请刷新后再尝试调整预算。")
-            db.execute(
-                "INSERT INTO activities(run_id, created, detail) VALUES(?, ?, ?)",
-                (run_id, time.time(), detail),
-            )
+            self._event(db, run_id, detail, kind="budget")
 
-    def set_stage(self, run_id: str, stage: str) -> None:
+    @staticmethod
+    def _stage_span(db, run_id):
+        row = db.execute(
+            "SELECT span_id FROM activities WHERE run_id=? AND kind='stage' ORDER BY id DESC LIMIT 1",
+            (run_id,),
+        ).fetchone()
+        return row["span_id"] if row else None
+
+    @staticmethod
+    def _event(db, run_id, detail, elapsed=None, *, kind=None, state=None, subject=None,
+               span_id=None, parent_span_id=None, metadata=None):
+        if kind != "stage" and parent_span_id is None:
+            parent_span_id = Store._stage_span(db, run_id)
+        db.execute(
+            """INSERT INTO activities(run_id,created,detail,elapsed,stage,kind,state,subject,
+                                      span_id,parent_span_id,revision,metadata)
+               SELECT id,?,?,?,stage,?,?,?,?,?,revision,? FROM runs WHERE id=?""",
+            (time.time(), redact_secrets(detail), elapsed, kind, state, redact_secrets(subject),
+             span_id or uuid4().hex, parent_span_id, redact_secrets(canonical(metadata or {})), run_id),
+        )
+
+    def set_stage(self, run_id: str, stage: str, *, metadata: dict | None = None,
+                  span_id: str | None = None, parent_span_id: str | None = None) -> None:
         with self.connect(write=True) as db:
             changed = db.execute(
                 "UPDATE runs SET stage=? WHERE id=? AND stage<>?", (stage, run_id, stage)
             ).rowcount
-            if changed:
-                db.execute(
-                    """INSERT INTO activities(run_id, created, detail, stage, kind, state)
-                       VALUES(?, ?, ?, ?, 'stage', 'started')""",
-                    (run_id, time.time(), STAGES.get(stage, stage), stage),
-                )
+            if changed or span_id or not self._stage_span(db, run_id):
+                self._event(db, run_id, STAGES.get(stage, stage), kind="stage", state="started",
+                            span_id=span_id, parent_span_id=parent_span_id, metadata=metadata)
 
     def activity(
         self, run_id: str, detail: str, elapsed: float | None = None, *,
         kind: str | None = None, state: str | None = None, subject: str | None = None,
+        span_id: str | None = None, parent_span_id: str | None = None, metadata: dict | None = None,
         checkpoint: tuple[str, str] | None = None,
     ) -> None:
         with self.connect(write=True) as db:
@@ -347,18 +372,16 @@ class Store:
                        ON CONFLICT(run_id, task) DO UPDATE SET payload=excluded.payload""",
                     (run_id, *checkpoint),
                 )
-            db.execute(
-                """INSERT INTO activities(run_id, created, detail, elapsed, stage, kind, state, subject)
-                   SELECT id, ?, ?, ?, stage, ?, ?, ? FROM runs WHERE id=?""",
-                (time.time(), redact_secrets(detail), elapsed, kind, state, redact_secrets(subject), run_id),
-            )
+            self._event(db, run_id, detail, elapsed, kind=kind, state=state, subject=subject,
+                        span_id=span_id, parent_span_id=parent_span_id, metadata=metadata)
 
     def activities(self, run_id: str) -> list[dict]:
         with self.connect() as db:
             return [
-                dict(row)
+                dict(row, metadata=json.loads(row["metadata"] or "{}"))
                 for row in db.execute(
-                    """SELECT created, detail, elapsed, stage, kind, state, subject
+                    """SELECT created, detail, elapsed, stage, kind, state, subject,
+                              span_id, parent_span_id, revision, metadata
                        FROM activities WHERE run_id=? ORDER BY id""",
                     (run_id,),
                 )
@@ -379,13 +402,12 @@ class Store:
     def _build_status_event(
         db: sqlite3.Connection, run_id: str, status: str, detail: str,
     ) -> None:
-        db.execute(
-            """INSERT INTO activities(run_id, created, detail, stage, kind, state)
-               SELECT runs.id, ?, ?, runs.stage, 'run', ?
-               FROM runs JOIN revisions ON revisions.run_id=runs.id AND revisions.revision=0
-               WHERE runs.id=? AND json_type(revisions.board, '$.project_build')='object'""",
-            (time.time(), detail, status, run_id),
-        )
+        build = db.execute(
+            """SELECT 1 FROM revisions WHERE run_id=? AND revision=0
+               AND json_type(board, '$.project_build')='object'""", (run_id,),
+        ).fetchone()
+        if build or status == "waiting_input":
+            Store._event(db, run_id, detail, kind="run" if build else "gate", state=status)
 
     def begin(self, run_id: str) -> None:
         with self.connect(write=True) as db:
@@ -405,7 +427,7 @@ class Store:
             receipts = db.execute("SELECT call_id FROM call_receipts ORDER BY call_id").fetchall()
             for row in receipts:
                 self._apply_receipt(db, row["call_id"])
-            db.execute("UPDATE calls SET status='unknown' WHERE status='pending'")
+            db.execute("UPDATE calls SET status='unknown', finished_at=? WHERE status='pending'", (time.time(),))
             for row in db.execute("SELECT id, cancel FROM runs WHERE status='running'").fetchall():
                 status = "cancelled" if row["cancel"] else "interrupted"
                 self._build_status_event(db, row["id"], status, "上次构建运行已中断")
@@ -443,6 +465,20 @@ class Store:
         if self.run(run_id)["cancel"]:
             raise Cancelled()
 
+    @staticmethod
+    def _call_span(db, run_id, subject):
+        stage = Store._stage_span(db, run_id)
+        if not stage:
+            name = db.execute("SELECT stage FROM runs WHERE id=?", (run_id,)).fetchone()[0]
+            stage = uuid4().hex
+            Store._event(db, run_id, STAGES.get(name, name), kind="stage", state="started", span_id=stage)
+        file = db.execute(
+            """SELECT span_id FROM activities WHERE run_id=? AND parent_span_id=? AND subject=?
+               AND kind IN ('file','file_repair') AND state='running' ORDER BY id DESC LIMIT 1""",
+            (run_id, stage, subject),
+        ).fetchone()
+        return file[0] if file else stage
+
     def reserve(
         self,
         run_id: str,
@@ -451,7 +487,8 @@ class Store:
         input_hash: str,
         prompt_hash: str,
         estimate: int,
-        config: RunConfig, *, model: str | None = None,
+        config: RunConfig, *, model: str | None = None, subject: str | None = None,
+        span_id: str | None = None,
     ) -> tuple[int, float]:
         with self.connect(write=True) as db:
             row = db.execute("SELECT * FROM runs WHERE id=?", (run_id,)).fetchone()
@@ -515,9 +552,11 @@ class Store:
                         DeliberationPause(kind="tokens", phase=phase),
                     )
             cursor = db.execute(
-                """INSERT INTO calls(run_id, task, role, input_hash, prompt_hash, reserved, status, model)
-                   VALUES(?, ?, ?, ?, ?, ?, 'pending', ?)""",
-                (run_id, task, role, input_hash, prompt_hash, estimate, redact_secrets(model or config.model)),
+                """INSERT INTO calls(run_id, task, role, input_hash, prompt_hash, reserved, status, model,
+                                    started_at, span_id, subject)
+                   VALUES(?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?)""",
+                (run_id, task, role, input_hash, prompt_hash, estimate, redact_secrets(model or config.model),
+                 time.time(), span_id or self._call_span(db, run_id, subject), redact_secrets(subject or task_name)),
             )
             request_limit = config.project_file_timeout_seconds if task_name == "project_file" else 120
             return int(cursor.lastrowid), min(request_limit, remaining)
@@ -549,13 +588,13 @@ class Store:
         tokens = self._actual_tokens(usage)
         with self.connect(write=True) as db:
             db.execute(
-                "UPDATE calls SET status=?, tokens=?, usage=?, elapsed=?, diagnostic=?, cached_tokens=? WHERE id=?",
+                "UPDATE calls SET status=?, tokens=?, usage=?, elapsed=?, diagnostic=?, cached_tokens=?, finished_at=? WHERE id=?",
                 (
                     status,
                     tokens,
                     redact_secrets(canonical(usage)) if usage is not None else None,
                     seconds,
-                    redact_secrets(diagnostic), cached_tokens(usage),
+                    redact_secrets(diagnostic), cached_tokens(usage), time.time(),
                     call_id,
                 ),
             )
@@ -568,6 +607,9 @@ class Store:
     def complete_call(self, call_id: int, payload: str, usage: dict | None, elapsed: float) -> None:
         # Persist the validated output before settling it, so a restart can replay the final transaction.
         with self.connect(write=True) as db:
+            db.execute(
+                "UPDATE calls SET finished_at=? WHERE id=?", (time.time(), call_id)
+            )
             db.execute(
                 "INSERT INTO call_receipts VALUES(?, ?, ?, ?, ?)",
                 (call_id, payload, self._actual_tokens(usage), redact_secrets(canonical(usage)) if usage is not None else None,
@@ -586,9 +628,10 @@ class Store:
         if receipt is None:
             return
         db.execute(
-            """UPDATE calls SET status='ok', tokens=?, usage=?, elapsed=?, diagnostic=NULL, cached_tokens=? WHERE id=?""",
+            """UPDATE calls SET status='ok', tokens=?, usage=?, elapsed=?, diagnostic=NULL, cached_tokens=?,
+                      finished_at=COALESCE(finished_at,started_at+?) WHERE id=?""",
             (receipt["tokens"], receipt["usage"], receipt["elapsed"],
-             cached_tokens(json.loads(receipt["usage"] or "{}")), call_id),
+             cached_tokens(json.loads(receipt["usage"] or "{}")), receipt["elapsed"], call_id),
         )
         db.execute(
             "INSERT OR IGNORE INTO task_results VALUES(?, ?, ?)",
@@ -624,13 +667,15 @@ class Store:
                 )
             ]
 
-    def record_cached(self, run_id, task, role, input_hash, prompt_hash):
+    def record_cached(self, run_id, task, role, input_hash, prompt_hash, *, subject=None, span_id=None):
+        now = time.time()
         with self.connect(write=True) as db:
             db.execute(
                 """INSERT INTO calls(run_id, task, role, input_hash, prompt_hash,
-                                    reserved, tokens, elapsed, status)
-                   VALUES(?, ?, ?, ?, ?, 0, 0, 0, 'cached')""",
-                (run_id, task, role, input_hash, prompt_hash),
+                                    reserved, tokens, elapsed, status, started_at, finished_at, span_id, subject)
+                   VALUES(?, ?, ?, ?, ?, 0, 0, 0, 'cached', ?, ?, ?, ?)""",
+                (run_id, task, role, input_hash, prompt_hash, now, now,
+                 span_id or self._call_span(db, run_id, subject), redact_secrets(subject or role)),
             )
 
     def call_log(self, run_id: str, *, include_cached: bool = False) -> list[dict]:
@@ -639,7 +684,8 @@ class Store:
             return [
                 dict(row)
                 for row in db.execute(
-                    """SELECT task, role, model, input_hash, prompt_hash, tokens, usage, status, elapsed, diagnostic, cached_tokens
+                    """SELECT task, role, model, input_hash, prompt_hash, tokens, usage, status, elapsed, diagnostic, cached_tokens,
+                          started_at, finished_at, span_id, subject
                    FROM calls WHERE run_id=? AND (? OR status<>'cached') ORDER BY id""",
                     (run_id, include_cached),
                 )
@@ -676,3 +722,18 @@ class Store:
                     (run_id,),
                 )
             ]
+
+    def list_revisions(self, run_id: str) -> list[dict]:
+        with self.connect() as db:
+            return [dict(row) for row in db.execute(
+                "SELECT revision, base, stage FROM revisions WHERE run_id=? ORDER BY revision",
+                (run_id,),
+            )]
+
+    def trace_bundle(self, run_id: str) -> dict:
+        run = self.run(run_id)
+        data = dict(run_meta=run, activities=self.activities(run_id),
+                    model_calls=self.call_log(run_id, include_cached=True),
+                    chat_messages=self.chat_messages(run_id),
+                    revisions_summary=self.list_revisions(run_id))
+        return json.loads(redact_secrets(canonical(data)))

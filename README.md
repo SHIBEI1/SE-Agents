@@ -5,9 +5,9 @@
 ```text
 SE-Agents/
 ├── docs/           公共文档（设计报告、作业对应说明）
-├── assignment-1/   作业一 · 需求生成（想法 → 多体讨论 → 建设方案 → 需求规格）
-├── assignment-2/   作业二 · 需求解析（规格 → 任务分解 → 编排器，独立原型）
-├── assignment-3/   作业三 · 项目实现（确认方案 → 生成项目代码与验收）
+├── assignment-1/   作业一 · 多智能体论证、需求确认与设计规格
+├── assignment-2/   作业二 · PM Agent 任务分解、编排与可视化
+├── assignment-3/   作业三 · 全流程可观测框架与原型，保留下游项目构建演示
 ├── integration/    整体整合（含 demo_data/ 的内置样例会话）
 ├── tests/          测试
 ├── data/           本地数据库（忽略版本控制）
@@ -19,7 +19,15 @@ SE-Agents/
 
 ## LangGraph 软件工程工作流
 
-网页新建任务统一进入「用户想法 → 项目方案 → 技术编排 → 项目构建」。聊天框支持直接发送想法，也可以附上已有设计规格（Markdown、TXT 或 JSON）。历史任务可以继续从原有阶段打开。
+新建任务时选择「工作流入口」。历史任务仍可从原有阶段打开。
+
+| 入口 | 操作与结果 |
+| --- | --- |
+| 完整流程 | 从想法开始，可附参考规格。确认设计后进入任务编排，具备技术报告等构建条件时可继续演示项目构建。 |
+| 仅作业一（产出设计规格） | 想法 → 多体讨论 → 建设方案 → 多方评价 → 需求规格确认 → 设计规格。确认设计后结束，下载 `design-spec.json` 或 `design-spec.md`。 |
+| 作业二（导入 Design Spec 拆解编排） | 上传文件或粘贴规格。标准 JSON 和含机器可读区块的工作台 Markdown 直接进入设计确认，普通文本先由模型整理。确认后由 PM Agent 分解，编排器生成任务 DAG 和排期。 |
+
+[作业三](assignment-3/README.md)贯穿三个入口。打开「可观测面板」，可在流程图定位节点，在运行观测查看用量，在执行交互处理待办，在追溯复盘比较版本并导出记录。无需启动项目构建。参见[架构与演示步骤](docs/observability-framework.md)和[接口契约 v1.0](assignment-2/docs/接口契约-作业1到作业3-v1.0.md)。
 
 - 完整流程由 Agent 完成独立发散、交叉评价和价值取舍。编排器根据评分、支持度和待核查事项推荐一个方案，交给各角色复核。用户可采纳推荐方案或提交意见退回论证。采纳后整理需求规格，人工确认需求基线，再生成设计与任务编排。事实证据不足会保留为待核查条件。
 - 用户已有的设计规格参与方案论证及后续设计。整理模块、需求与接口并经人工确认后，由 PM Agent 分解任务。程序检查必需需求的任务与测试覆盖、模块引用、依赖完整性和循环，质疑者独立评审语义。
@@ -69,10 +77,12 @@ macOS / Linux 从项目目录运行：
 
 新克隆的工作台首次启动时，左侧「历史任务」会载入四条样例，包括聊天软件的任务编排、二手交易平台的方案与构建记录，以及餐厅点餐系统的构建记录。查看会话、流程图和构建产物无需配置 API Key。样例只载入一次。已在使用的工作区继续保留自己的记录，自定义 `SE_AGENTS_DATA_DIR` 时可使用独立工作区。
 
-1. 打开本地工作台，在聊天框发送软件想法。点击左侧「＋」可以附上设计规格，也可以单独发送规格文件。任务名称可选。
+以下以完整流程为例。
+
+1. 选择「完整流程」，在聊天框发送软件想法，可附上参考规格。
 2. 回答助手提出的关键问题，并确认推荐方案和需求基线。工作台会生成技术报告与设计规格供你审阅。
 3. 确认设计规格后，查看开发任务、依赖图和甘特图。可调整排期或提交意见，再确认任务计划。
-4. 使用右上角「构建进度」查看实际进行过的方案设计、技术编排与项目构建步骤。
+4. 使用右上角「可观测面板」查看实际执行记录。在「追溯与导出」下载已确认计划的标准交接包。
 5. 确认任务计划后，展开「确认方案并构建项目」。填写项目目录，例如 `~/Downloads/我的软件项目`，确认这版方案并开始构建。目录不存在时会自动创建。若生成文件与已有文件同名，工作台会提示冲突路径。
 6. 构建任务会生成源码、依赖与配置、测试、README，并保留已确认方案与审查记录。按新项目的 README 启动和运行测试。
 
@@ -89,6 +99,14 @@ macOS / Linux 从项目目录运行：
 ./.venv/bin/se-agents export <任务编号> --format markdown
 ```
 
+已有会话可直接导出复盘。将 `RUN_ID` 换成实际会话编号，将 `handoff` 换成 ZIP 解压后包含 `manifest.json` 的目录。
+
+```bash
+uv run se-agents trace RUN_ID --format json
+uv run se-agents trace RUN_ID --format markdown
+uv run se-agents inspect-handoff handoff
+```
+
 ## 开发与验证
 
 - 初版论证流程与课程设计基线见 [v2.0 设计报告](docs/design-v2.md)。新版将候选方向比较扩展为面向开发的需求、架构、实施和审查流程。
@@ -97,6 +115,8 @@ macOS / Linux 从项目目录运行：
 - 从历史任务点击「继续任务」或执行 `resume` 可从检查点恢复，已经通过校验的阶段结果会复用。
 
 ```bash
-./.venv/bin/pytest -q
-./.venv/bin/ruff check integration assignment-1 assignment-3 tests conftest.py
+uv run ruff check integration assignment-1 assignment-2/src assignment-3 tests conftest.py
+uv run ruff check scripts/run_benchmark_suite.py scripts/compare_deliberation_mock.py
+uv run pytest -q
+uv run python scripts/run_benchmark_suite.py --mock --check
 ```

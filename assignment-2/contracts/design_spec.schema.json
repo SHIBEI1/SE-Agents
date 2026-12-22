@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://se-agents.local/contracts/design_spec.schema.json",
-  "title": "Homework 1 -> Homework 2 design specification (draft 0.1)",
+  "title": "Homework 1 -> Homework 2 design specification (0.1)",
   "type": "object",
   "required": ["schema_version", "project", "spec", "requirements", "constraints"],
   "properties": {

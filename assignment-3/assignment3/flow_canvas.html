@@ -110,7 +110,7 @@
     display: block;
     position: absolute;
     width: 180px;
-    height: 76px;
+    height: 94px;
     pointer-events: auto;
     padding: 10px 12px;
     text-align: left;
@@ -212,6 +212,26 @@
 .workflow-inspector li { border-top: 1px solid var(--flow-border); padding: .34rem 0; overflow-wrap: anywhere; }
 .workflow-inspector li span { color: var(--flow-muted); margin-left: .45rem; }
 .workflow-inspector[hidden] { display: none; }
+.workflow-toolbar :is(input,select) {
+    min-width:0; max-width:100%; padding:.3rem .45rem; font:inherit;
+    color:var(--flow-text); background:var(--flow-surface);
+    border:1px solid var(--flow-border-strong); border-radius:7px;
+}
+.workflow-toolbar input { flex:1 1 9rem; width:9rem; }
+.workflow-toolbar [aria-pressed="true"] { background:var(--flow-warning); color:var(--flow-surface); }
+.workflow-toolbar [role="status"] { color:var(--flow-muted); }
+.workflow-node small { display:block; color:var(--flow-muted); font-size:.68rem; margin-top:.18rem; }
+.workflow-node :is(small,span) { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.workflow-node[data-critical] { border-bottom:3px solid var(--flow-accent) !important; }
+.workflow-node[data-alert] { border-color:var(--flow-warning) !important; }
+.workflow-node:is([data-state="blocked"],[data-state="failed"]) { --node-accent:var(--flow-danger); }
+.workflow-node[data-state="done"] { --node-accent:var(--flow-success); }
+.workflow-node[data-state="ready"] { --node-accent:var(--flow-teal); }
+.workflow-node[data-state="review"] { --node-accent:var(--flow-warning); }
+.workflow-edges .plan { --edge-color:var(--flow-muted); stroke-dasharray:6 4; }
+.workflow-edges .critical path { stroke-width:3.5; }
+.workflow-legend .critical::before { border-top:3px solid var(--flow-accent); }
+.workflow-viewport[data-empty]::after { content:"当前筛选下没有节点"; display:block; padding:2rem; text-align:center; }
 </style>
 <section class="workflow-canvas" aria-label="项目工作流画布">
     <div class="workflow-toolbar">
@@ -220,9 +240,15 @@
         <button type="button" data-action="in" aria-label="放大">+</button>
         <button type="button" data-action="fit">适应视图</button>
         <button type="button" data-action="start">回到起点</button>
+        <select aria-label="筛选分组" data-group><option value="">全部分组</option></select>
+        <button type="button" data-action="jump">跳到分组</button>
+        <button type="button" data-action="issues" aria-pressed="false">仅返工与异常</button>
+        <input type="search" placeholder="节点名、任务 ID 或文件" aria-label="搜索节点" maxlength="120">
+        <button type="button" data-action="find">定位</button>
+        <small role="status" aria-live="polite"></small>
         <div class="workflow-legend">
             <span>本次路线</span>
-            <span class="dependency">文件依赖（逐个生成）</span><span class="rework">本次返工</span>
+            <span class="dependency">任务 / 文件依赖</span><span class="critical">关键路径</span><span class="rework">本次返工</span>
         </div>
     </div>
     <div class="workflow-viewport" tabindex="0"
@@ -240,8 +266,13 @@
     const output = canvas.querySelector("output");
     const inspector = canvas.querySelector(".workflow-inspector");
     const panel = canvas.closest("main");
+    const groupSelect = canvas.querySelector("[data-group]");
+    const search = canvas.querySelector("input");
+    const feedback = canvas.querySelector('[role="status"]');
+    const issues = canvas.querySelector('[data-action="issues"]');
     const body = canvas.closest(".st-key-build-panel-body");
     const labels = {
+        pending: "待开始", ready: "可启动", review: "待验收", blocked: "阻塞", done: "已验收",
         completed: "已完成", visited: "已进入", running: "运行中",
         waiting: "等待你确认", warning: "待复核", failed: "失败", stopped: "已中断", skipped: "未运行"
     };
@@ -308,7 +339,7 @@
         const parts = [labels[step.state]];
         const duration = elapsed(step);
         if (duration != null) parts.push(durationLabel(duration));
-        if (step.time != null) parts.push(timeLabel(step.time));
+        if (step.batch) parts.push("批次 " + step.batch);
         return parts.join(" · ");
     }
 
@@ -340,7 +371,9 @@
         const facts = document.createElement("dl");
         for (const [label, value] of [
             ["状态", labels[step.state]], ["开始时间", timeLabel(step.time)],
-            ["耗时", durationLabel(elapsed(step))]
+            ["耗时", durationLabel(elapsed(step))], ["版本", step.revision == null ? "—" : "v" + step.revision],
+            ["Token", (step.tokens || 0).toLocaleString()], ["输入 / 输出", (step.tokens_in || 0) + " / " + (step.tokens_out || 0)],
+            ["缓存命中", (step.cached_tokens || 0) + (step.tokens_in ? " · " + (100*step.cached_tokens/step.tokens_in).toFixed(1) + "%" : "")]
         ]) {
             const fact = document.createElement("div");
             const valueNode = element("dd", value);
@@ -352,6 +385,19 @@
         inspector.replaceChildren(header, facts);
         if (step.purpose) inspector.append(element("h4", "文件用途"), element("p", step.purpose));
         if (step.detail) inspector.append(element("h4", "工作记录"), element("p", step.detail));
+        if (step.schedule) {
+            const s = step.schedule;
+            inspector.append(element("h4", step.critical ? "关键路径 · 排期" : "排期"),
+                element("p", s.error || "批次 " + s.batch + " · " + (s.planned_start ?? s.earliest_start)
+                    + " – " + (s.planned_finish ?? s.earliest_finish) + " 小时"));
+        }
+        if (step.decisions?.length) {
+            inspector.append(element("h4", "人工决策"));
+            for (const d of step.decisions) {
+                inspector.append(element("p", [d.id, timeLabel(d.time), d.answer,
+                    d.answer === d.reason ? "" : d.reason].filter(Boolean).join(" · ")));
+            }
+        }
         if (step.dialogue?.length) {
             const list = document.createElement("ul");
             for (const entry of step.dialogue) {
@@ -369,6 +415,9 @@
                 const description = [call.state, call.duration == null ? null : durationLabel(call.duration)]
                     .filter(Boolean).join(" · ");
                 row.append(element("strong", call.role), element("span", description));
+                row.append(element("p", [call.subject, call.model, timeLabel(call.started_at) + " – " + timeLabel(call.finished_at),
+                    (call.tokens ?? "—") + " Token", "缓存 " + call.cached_tokens].filter(Boolean).join(" · ")));
+                if (call.span_id) row.append(element("p", "Span " + call.span_id));
                 if (call.detail) row.append(element("p", call.detail));
                 list.append(row);
             }
@@ -376,9 +425,9 @@
         }
         const dependencies = graph.edges
             .filter(edge => edge.kind === "dependency" && edge.target === step.id)
-            .map(edge => nodeData.get(edge.source).title);
+            .map(edge => graph.groups.flatMap(g => g.nodes).find(n => n.id === edge.source)?.title).filter(Boolean);
         if (dependencies.length) {
-            inspector.append(element("h4", "文件依赖"), element("p", dependencies.join("、")));
+            inspector.append(element("h4", step.task_id ? "前置任务" : "文件依赖"), element("p", dependencies.join("、")));
         }
         inspector.scrollTop = scroll;
     }
@@ -398,7 +447,7 @@
     }
 
     const cardWidth = 180;
-    const cardHeight = 76;
+    const cardHeight = 94;
     const columnGap = 58;
     const rowGap = 60;
     const positions = new Map();
@@ -420,13 +469,34 @@
         viewport.toggleAttribute("data-dragging", Boolean(
             panel.workflowDrag?.camera === camera && panel.workflowDrag.active && panel.workflowDrag.moved
         ));
-        steps = graph.groups.flatMap(group => group.nodes);
+        const titles = graph.groups.map(g => g.title);
+        if (!titles.includes(camera.group)) camera.group = "";
+        if (groupSelect.options.length !== titles.length + 1 ||
+            titles.some((title,i) => groupSelect.options[i+1].value !== title)) {
+            groupSelect.replaceChildren(new Option("全部分组", ""), ...titles.map(t => new Option(t,t)));
+        }
+        groupSelect.value = camera.group;
+        if (search.value !== (camera.query || "")) search.value = camera.query || "";
+        issues.setAttribute("aria-pressed", String(Boolean(camera.issues)));
+        renderGroups();
+    }
+
+    function flagged(step) {
+        return !!(step.rework || step.repair || step.exception);
+    }
+
+    function renderGroups() {
+        const groups = graph.groups.filter(g => !camera.group || camera.group === g.title)
+            .map(g => ({...g, nodes:g.nodes.filter(s => !camera.issues || flagged(s))}))
+            .filter(g => g.nodes.length);
+        steps = groups.flatMap(group => group.nodes);
+        viewport.toggleAttribute("data-empty", !steps.length);
         const focused = document.activeElement?.dataset.node;
         const sections = document.createDocumentFragment();
         nodeData.clear();
         buttons.clear();
         groupViews.length = 0;
-        for (const group of graph.groups) {
+        for (const group of groups) {
             const section = document.createElement("div");
             section.className = "workflow-group";
             const heading = document.createElement("h3");
@@ -445,7 +515,13 @@
                 const status = document.createElement("span");
                 title.textContent = step.title;
                 status.textContent = describe(step);
-                button.append(title, status);
+                const badges = [step.critical && "关键路径", (step.repair || step.rework) && "返工",
+                    step.exception && "异常", step.tokens && step.tokens.toLocaleString() + " Token",
+                    step.revision != null && "v" + step.revision].filter(Boolean);
+                button.toggleAttribute("data-critical", !!step.critical);
+                button.toggleAttribute("data-alert", flagged(step));
+                button.title = [step.title, ...badges].join(" · ");
+                button.append(title, element("small", badges.join(" · ")), status);
                 section.append(button);
             }
             sections.append(section);
@@ -465,6 +541,7 @@
         if (!a || !b) return;
         const line = document.createElementNS(svgNS, "g");
         line.classList.add(edge.kind);
+        if (edge.critical) line.classList.add("critical");
         if (edge.kind === "taken" && ["验收失败", "返工", "复验"].includes(edge.label)) {
             line.classList.add("rework");
         }
@@ -480,7 +557,7 @@
         } else if (a.y === b.y) {
             const lane = a.y + cardHeight + (offset || 16);
             points = [[ax, a.y + cardHeight], [ax, lane], [bx, lane], [bx, b.y + cardHeight]];
-        } else if (Math.abs(a.y - b.y) <= cardHeight + rowGap + 36 && !offset) {
+        } else if (Math.abs(a.y - b.y) <= cardHeight + rowGap + 36 && (!offset || edge.target.startsWith("task:"))) {
             const direction = Math.sign(b.y - a.y);
             const mid = (ay + by) / 2;
             points = [[ax, ay + direction * cardHeight / 2], [ax, mid],
@@ -525,16 +602,20 @@
         for (const {group, heading} of groupViews) {
             Object.assign(heading.style, {left: "28px", top: y + "px"});
             y += 36;
-            const main = group.nodes.filter(step => !step.branch_of);
-            const alternatives = group.nodes.filter(step => step.branch_of);
+            const main = group.nodes.filter(step => !step.branch_of || !buttons.has(step.branch_of));
+            const alternatives = group.nodes.filter(step => step.branch_of && buttons.has(step.branch_of));
             let direction = 1;
             for (let i = 0; i < main.length;) {
                 const row = [];
-                if (main[i].parallel) {
+                if (main[i].task_id) {
+                    const batch = main[i].batch;
+                    direction = 1;
+                    while (row.length < columns && main[i]?.batch === batch) row.push(main[i++]);
+                } else if (main[i].parallel) {
                     const type = main[i].parallel;
                     while (main[i]?.parallel === type) row.push(main[i++]);
                 } else {
-                    while (row.length < columns && main[i] && !main[i].parallel) {
+                    while (row.length < columns && main[i] && !main[i].parallel && !main[i].task_id) {
                         row.push(main[i++]);
                     }
                 }
@@ -587,9 +668,63 @@
     listeners.signal.addEventListener("abort", () => clearInterval(clock), {once: true});
     updateGraph();
 
+    function filter() {
+        camera.group = groupSelect.value;
+        camera.selected = null;
+        camera.fit = false;
+        feedback.textContent = "";
+        issues.setAttribute("aria-pressed", String(Boolean(camera.issues)));
+        renderGroups();
+        reset(false, true);
+    }
+
+    function locate(id) {
+        const point = positions.get(id);
+        if (!point) return;
+        selectNode(id);
+        camera.fit = false;
+        camera.zoom = Math.min(1.35, Math.max(.85, camera.zoom));
+        camera.x = viewport.clientWidth / 2 - (point.x + cardWidth / 2) * camera.zoom;
+        camera.y = viewport.clientHeight / 2 - (point.y + cardHeight / 2) * camera.zoom;
+        paint();
+    }
+
+    function findNext() {
+        const text = search.value.trim().toLowerCase();
+        if (!text) { search.focus(); return; }
+        const hits = steps.filter(s => [s.title, s.phase, s.file, s.task_id, s.purpose,
+            ...(s.calls || []).map(c => c.subject)].some(v => v?.toLowerCase().includes(text)));
+        if (!hits.length) { feedback.textContent = "未找到匹配节点"; return; }
+        const index = (hits.findIndex(s => s.id === camera.selected) + 1) % hits.length;
+        feedback.textContent = (index + 1) + " / " + hits.length;
+        locate(hits[index].id);
+    }
+
+    groupSelect.addEventListener("change", () => { if (camera) filter(); }, options);
+    search.addEventListener("input", () => {
+        if (camera) camera.query = search.value;
+        feedback.textContent = "";
+    }, options);
+    search.addEventListener("keydown", e => {
+        if (camera && !e.isComposing && e.key === "Enter") {
+            e.preventDefault();
+            findNext();
+        }
+    }, options);
+
     canvas.addEventListener("click", event => {
         if (!camera) return;
         const action = event.target.closest("button")?.dataset.action;
+        if (action === "issues") {
+            camera.issues = !camera.issues;
+            filter();
+        }
+        if (action === "find") findNext();
+        if (action === "jump") {
+            const section = groupViews.findIndex(g => g.group.nodes.some(s => s.id === camera.selected));
+            const group = groupViews[(section + 1) % groupViews.length]?.group;
+            if (group) locate(group.nodes[0].id);
+        }
         if (action === "fit" || action === "start") {
             camera.fit = action === "fit";
             reset(camera.fit);

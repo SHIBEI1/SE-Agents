@@ -235,21 +235,25 @@ def scope_reply(task, payload):
                           for ref, name in items.items()
                           if (m := re.fullmatch(r"Given (.+) When (.+) Then (.+)", condition(ref, name)))]}
     if task == "task_decompose":
-        cases = []
-        for ref, check in payload["验收映射"].items():
-            match = re.fullmatch(r"Given (.+) When (.+) Then (.+)", check["condition"])
-            if match:
-                cases.append(dict(id="TC-" + ref, acceptance_id=check["id"],
-                                  given=match[1], when=match[2], then=match[3]))
-        return {"tasks": [
-            {"id": kind, "title": title, "kind": kind, "owner": "开发组", "requirement_ids": list(items),
-             "module_ids": [m["id"] for m in payload["设计规格"]["modules"]],
-             "depends_on": [] if kind == "code" else ["code"], "deliverables": [kind + ".py"],
-             "test_cases": cases if kind == "test" else [],
-             "done_criteria": [v["condition"] for v in payload["验收映射"].values()][:16], "estimate_hours": 2, "priority": "Must"}
-            for kind, title in (("code", "实现首版"), ("test", "验收首版"))
-        ], "rationale": "按已确认的需求编号实现并验收。"}
+        return _mock_plan(payload, items)
     return None
+
+
+def _mock_plan(payload, items):
+    cases = []
+    for ref, check in payload["验收映射"].items():
+        match = re.fullmatch(r"Given (.+) When (.+) Then (.+)", check["condition"])
+        if match:
+            cases.append(dict(id="TC-" + ref, acceptance_id=check["id"],
+                              given=match[1], when=match[2], then=match[3]))
+    return {"tasks": [
+        {"id": kind, "title": title, "kind": kind, "owner": "开发组", "requirement_ids": list(items),
+         "module_ids": [m["id"] for m in payload["设计规格"]["modules"]],
+         "depends_on": [] if kind == "code" else ["code"], "deliverables": [kind + ".py"],
+         "test_cases": cases if kind == "test" else [],
+         "done_criteria": [v["condition"] for v in payload["验收映射"].values()][:16], "estimate_hours": 2, "priority": "Must"}
+        for kind, title in (("code", "实现首版"), ("test", "验收首版"))
+    ], "rationale": "按已确认的需求编号实现并验收。"}
 
 
 def mock_reply(task: str, role: str, payload: dict) -> dict:
@@ -269,6 +273,10 @@ def mock_reply(task: str, role: str, payload: dict) -> dict:
         ]}
     if payload.get("funnel") and (answer := scope_reply(task, payload)) is not None:
         return answer
+    if task == "task_decompose" and not payload.get("funnel"):
+        return _mock_plan(payload, payload["验收映射"])
+    if task == "plan_review" and not payload.get("funnel"):
+        return {"findings": []}
     # 正常完整流程（无对照实验标志）走到任务一末端也会调用 requirements_spec。
     # 之前只有 benchmark 设置「对照实验」时才有兜底，导致无 key 演示在「确定方案 → 生成设计规格」
     # 这一步直接抛 Unknown mock task 而失败。这里对 requirements_spec 无条件复用同一套固定规格，

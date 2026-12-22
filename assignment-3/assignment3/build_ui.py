@@ -72,12 +72,11 @@ def summarize_build(run, events, result):
     return phases, list(files.values())
 
 
-def render_build_monitor(store, run, board, *, live: bool = False):
+def render_build_monitor(store, run, board, *, live: bool = False, telemetry: bool = True):
     build = board.project_build
     run_id = run["id"]
     result = board.project_result
     events = store.activities(run_id)
-    calls = store.call_log(run_id)
     phases, files = summarize_build(run, events, result)
     elapsed = run["elapsed"]
     if run["started"] is not None:
@@ -138,8 +137,9 @@ def render_build_monitor(store, run, board, *, live: bool = False):
         if live and len(events) > 20:
             st.caption("运行结束或暂停后可查看全部记录。")
 
+    calls = store.call_log(run_id)
     if live:
-        if calls:
+        if telemetry and calls:
             st.caption(f"模型请求 {len(calls)} 次")
             last = calls[-1]
             role = ROLE_NAMES.get(last["role"], last["role"])
@@ -147,22 +147,8 @@ def render_build_monitor(store, run, board, *, live: bool = False):
             st.text(f"最近一次请求 · {role} · {outcome}")
         return
 
-    call_rows = [
-        {
-            "阶段": STAGES.get(row["task"].partition(":")[0], "模型请求"),
-            "角色": ROLE_NAMES.get(row["role"], row["role"]),
-            "结果": CALL_STATUS.get(row["status"], row["status"]),
-            "耗时（秒）": row["elapsed"],
-            "Token": row["tokens"],
-            "诊断": row["diagnostic"],
-        }
-        for row in calls
-    ]
-    with st.expander(f"模型请求记录（{len(calls)} 次）", icon=":material/api:"):
-        if call_rows:
-            st.dataframe(call_rows, hide_index=True, width="stretch")
-        else:
-            st.caption("暂无模型请求。")
+    if telemetry:
+        _call_table(calls)
 
     review = {
         "version": 1,
@@ -180,6 +166,9 @@ def render_build_monitor(store, run, board, *, live: bool = False):
                 "stage": row["task"].partition(":")[0], "role": row["role"], "model": row.get("model"),
                 "status": row["status"], "elapsed_seconds": row["elapsed"],
                 "tokens": row["tokens"], "diagnostic": row["diagnostic"],
+                "span_id": row["span_id"], "subject": row["subject"],
+                "started_at": row["started_at"], "finished_at": row["finished_at"],
+                "cached_tokens": row["cached_tokens"],
             }
             for row in calls
         ],
@@ -197,3 +186,23 @@ def render_build_monitor(store, run, board, *, live: bool = False):
         file_name=f"build-trace-{run_id}.json", mime="application/json",
         key=f"build-trace-{run_id}", icon=":material/download:", width="stretch",
     )
+
+
+
+def _call_table(calls):
+    call_rows = [
+        {
+            "阶段": STAGES.get(row["task"].partition(":")[0], "模型请求"),
+            "角色": ROLE_NAMES.get(row["role"], row["role"]),
+            "结果": CALL_STATUS.get(row["status"], row["status"]),
+            "耗时（秒）": row["elapsed"],
+            "Token": row["tokens"],
+            "诊断": row["diagnostic"],
+        }
+        for row in calls
+    ]
+    with st.expander(f"模型请求记录（{len(calls)} 次）", icon=":material/api:"):
+        if call_rows:
+            st.dataframe(call_rows, hide_index=True, width="stretch")
+        else:
+            st.caption("暂无模型请求。")

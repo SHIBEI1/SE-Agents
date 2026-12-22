@@ -1,39 +1,44 @@
-# 作业三 · 项目实现
+# 作业三 · 全流程可观测框架设计与原型实现
 
-把已确认的技术方案落成可运行的**项目代码与验收**。
+作业三把[作业一](../assignment-1/README.md)的方案论证、需求与设计确认，以及[作业二](../assignment-2/README.md)的 PM Agent 任务分解、编排与执行放在同一条可追溯链路中。可选的项目构建和本机验收作为下游演示保留。
 
-## 负责范围
+[架构设计与原型说明](../docs/observability-framework.md) · [接口契约 v1.0](../assignment-2/docs/接口契约-作业1到作业3-v1.0.md)
 
-确认技术报告 → 核对实现方向 → 规划、生成和审查文件 → 本机验收（可选）→ 写入项目目录。
+## 从已有会话开始
 
-## 构建过程可观测原型
-
-在首页输入想法，生成并确认技术报告后开始构建。点击右上角「构建进度」打开右侧面板。需要切换工作流时，展开左侧「更多设置」。
-
-桌面端可以拖动面板左边缘调整宽度，聊天区会随之调整。浏览器会记住上次的宽度。窄屏时，面板占满页面宽度，可用右上角按钮收起。
-
-「流程图」从当前会话的第一条想法开始，显示需求澄清、报告生成及后续构建。打开构建任务时，画布会接上对应报告的流程。拖动空白处可以平移，滚轮或工具栏可以缩放，点击节点可以查看状态、耗时和详情。「适应视图」可缩放至全图。构建日志和复盘下载位于「构建记录」。
-
-- 运行时查看当前阶段、累计运行时间和文件进度。遇到需要用户确认的取舍时，可以在原有对话中回复。运行或等待确认时可以停止构建，失败或中断时可以从检查点继续。
-- 展开「构建时间线」查看文件生成与修订、审查、测试、服务启动、HTTP 检查和交付记录。复验会保留首次验收结果，跳过运行验收时会显示原因。
-- 暂停或结束后可下载 JSON 复盘记录，包括报告来源和版本、执行事件、构建问答、模型请求结果及交付快照。模型调用的诊断信息与运行验收日志可用于定位具体失败。
-
-原型复用 SQLite 活动记录。新增记录带有阶段、事件类型、结果、对象和耗时，历史构建仍可查看已有文本日志。继续任务时会重放必要步骤，模型调用会复用已校验的缓存。时间线保留重放记录，文件进度按路径汇总。
-
-## 代码
-
-- `assignment3/project.py`：项目规划、文件生成、写入目录、冲突与路径安全校验。
-- `assignment3/acceptance.py`：本机运行验收（启动服务、跑测试、HTTP 业务检查）。
-- `assignment3/technical.py`：分章节生成技术报告（需求 / 架构 / 交付 / 测试 / 审查）。
-- `assignment3/build_ui.py`：构建进度、文件状态、时间线和复盘导出。
-
-## 依赖
-
-- 依赖 `integration/` 中的共享模块（`models.py`、`schemas.py`、`storage.py`、`windows_io.py`）。
-- 由 `integration/workflow.py` 的 `technical_report`、`project_probe`、`project_clarify`、`project_build` 节点调用。
-
-## 验证
+在仓库根目录运行以下命令。首次启动默认工作区后，可打开内置历史任务，无需模型密钥即可查看已有记录。
 
 ```bash
-.\.venv\Scripts\python.exe -m pytest -q
+uv sync --locked
+uv run streamlit run integration/app.py --server.address 127.0.0.1 --server.port 8501
+```
+
+点击右上角「可观测面板」。桌面端可拖动左边缘调整宽度，窄屏时可收起面板返回主区。运行中当前标签每秒刷新，流程图保留平移与缩放位置。
+
+| 标签 | 可回答的问题 | 操作 |
+| --- | --- | --- |
+| 流程图 | 哪个阶段或依赖卡住了后续任务？ | 按分组跳转、搜索节点，查看关键路径、返工、异常及节点详情 |
+| 运行观测 | 哪些请求耗时长、消耗多？ | 按阶段、角色、状态筛选调用，核对 Token、缓存、预算和活动 |
+| 执行交互 | 现在需要谁做什么？ | 查看待答问题和可执行任务，按状态停止、继续或转到主区核对验收 |
+| 追溯复盘 | 哪个版本改变了需求或计划？ | 对比同一会话两个版本，查需求与任务来源，下载 Trace JSON 和 Markdown 复盘 |
+
+主区还提供作业一的评分、辩论与版本演化视图，以及作业二的可交互任务 DAG 和甘特图。打开面板、查版本或导出不会重新运行模型。只有显式执行操作才会提交到工作流。
+
+## 实现位置
+
+| 路径 | 职责 |
+| --- | --- |
+| [observability/](assignment3/observability/) | `schema.py` 定义追溯包，`collector.py` 汇集记录，`diff.py` 对比版本，`postmortem.py` 生成指标与复盘，`panel_ui.py` 和 `charts.py` 展示面板与离线图表 |
+| [flow_graph.py](assignment3/flow_graph.py)、[flow_canvas.html](assignment3/flow_canvas.html) | 将阶段、任务依赖、文件生成和修复投影到全局画布 |
+| [build_ui.py](assignment3/build_ui.py)、[handoff.py](assignment3/handoff.py) | 展示构建事件与文件进度，核对交接目录及产物摘要 |
+| [技术报告](assignment3/technical.py)、[项目生成](assignment3/project.py)、[本机验收](assignment3/acceptance.py) | 保留完整开发链路演示。确认方案后生成文件，按所选设置执行测试、服务启动和 HTTP 检查 |
+
+## 离线复盘与验证
+
+替换 `RUN_ID` 为工作台会话编号。若使用独立数据目录，在 `trace` 前传入 `--data-dir 目录`。
+
+```bash
+uv run se-agents trace RUN_ID --format json
+uv run se-agents trace RUN_ID --format markdown
+uv run pytest -q tests/test_observability_store.py tests/test_observability_postmortem.py tests/test_observability_cli.py tests/test_flow_graph.py tests/test_visual_components.py
 ```

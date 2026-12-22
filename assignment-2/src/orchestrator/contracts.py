@@ -1,11 +1,10 @@
 """Versioned JSON contracts for the homework 1 -> 2 -> 3 handoff.
 
 The prototype keeps its internal SQLite state, but external handoffs are
-plain UTF-8 JSON with stable field names.  This module is deliberately
-dependency-free (standard library + PyYAML only indirectly) so the contract
-can be checked from a clean environment.
+plain UTF-8 JSON with stable field names.  The native design importer shares the
+workbench's DesignSpecification model and validation rules.
 
-Draft version: 0.1 (参见 contracts/*.schema.json、docs/接口契约-作业1到作业3-v0.1-draft.md)
+Data format 0.1 (参见 contracts/*.schema.json、docs/接口契约-作业1到作业3-v1.0.md)
 """
 
 from __future__ import annotations
@@ -46,7 +45,7 @@ OWNER_BY_TYPE = {
 
 
 class ContractError(ValueError):
-    """A handoff document does not satisfy the draft contract."""
+    """A handoff document does not satisfy the handoff contract."""
 
 
 def canonical(value: Any) -> str:

@@ -66,7 +66,11 @@ def publish_event(service, run_id, base, board, task_id, before, action, actor, 
                 timestamp=time.time(), plan_hash=fingerprint(engineering.plan),
             ))
     revision = service.store.publish(run_id, base, "task_update", board)
-    service.store.activity(run_id, f"{task_id} {action}：{reason[:180]}")
+    service.store.activity(
+        run_id, f"{task_id} {action}：{reason[:180]}", kind="task", subject=task_id,
+        state=engineering.tasks[task_id].status,
+        metadata={"actor": actor, "action": action, "from_status": before, "reason": reason[:180]},
+    )
     return revision
 
 
@@ -180,7 +184,7 @@ def execute_task(service, run_id, revision, task_id):
                 for item in output.files:
                     validate_syntax(item.path, item.content)
 
-            service.store.set_stage(run_id, "task_execute")
+            service.store.set_stage(run_id, "task_execute", metadata={"task_id": task_id, "attempt": progress.attempts})
             output = runner.run(
                 "task_execute", "tech",
                 {"任务": task.model_dump(), "设计规格": engineering.design.model_dump(),
@@ -191,7 +195,7 @@ def execute_task(service, run_id, revision, task_id):
             ).resolve(base_output)
             progress.output = output
             save_output(artifact_dir(service, run_id, task_id, progress), task, progress)
-            service.store.set_stage(run_id, "task_review")
+            service.store.set_stage(run_id, "task_review", metadata={"task_id": task_id})
             review = runner.run(
                 "task_review", "devil",
                 {"任务": task.model_dump(), "设计规格": engineering.design.model_dump(),

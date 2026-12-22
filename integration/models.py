@@ -124,6 +124,16 @@ def validation_detail(exc: ValueError) -> str:
     )
 
 
+def _call_subject(phase: str, payload: dict) -> str:
+    # Extract identifiers before prompt compaction, without changing cache keys.
+    for key, field in (("当前文件", "path"), ("任务", "id"), ("option", "id"),
+                       ("proposal", "option_id"), ("issue", "option_id")):
+        item = payload.get(key)
+        if isinstance(item, dict) and item.get(field):
+            return str(item[field])
+    return str(payload.get("option_id") or payload.get("task_id") or phase)
+
+
 class ModelRunner:
     def __init__(self, store: Store, run_id: str, config: RunConfig, *, resuming: bool = False):
         self.store, self.run_id, self.config = store, run_id, config
@@ -169,7 +179,9 @@ class ModelRunner:
         payload: dict,
         schema: type[T],
         validate: Callable[[T], None] | None = None,
+        *, subject: str | None = None, span_id: str | None = None,
     ) -> T:
+        subject = subject or _call_subject(phase, payload)
         route = self.routes[group_for(phase, role)]
         task_label = f"{ROLE_NAMES[role]}在{STAGES[phase]}阶段"
         local = phase == "scope_repair"
@@ -230,9 +242,10 @@ class ModelRunner:
                 self.store.invalidate_cached(self.run_id, task, cached)
             else:
                 if self.resuming and task not in self.restored:
-                    self.store.record_cached(self.run_id, task, role, input_hash, prompt_hash)
+                    self.store.record_cached(self.run_id, task, role, input_hash, prompt_hash,
+                                             subject=subject, span_id=span_id)
                     self.restored.add(task)
-                self.store.activity(self.run_id, f"复用 {phase} 结果", kind="cache_hit", subject=role)
+                self.store.activity(self.run_id, f"复用 {phase} 结果", kind="cache_hit", subject=subject)
                 return result
         if file_stage or (self.resuming and not self.config.uses_funnel and (report_stage or phase == "critique")):
             for saved_task, saved in self.store.cached_phase(self.run_id, phase):
@@ -243,7 +256,7 @@ class ModelRunner:
                             validate(result)
                     except ValueError:
                         continue
-                    self.store.activity(self.run_id, f"恢复 {phase} 结果", kind="cache_hit", subject=role)
+                    self.store.activity(self.run_id, f"恢复 {phase} 结果", kind="cache_hit", subject=subject)
                     return result
 
         previous = [row for row in self.store.call_log(self.run_id) if row["task"] == task]
@@ -311,7 +324,7 @@ class ModelRunner:
                 input_hash,
                 prompt_hash,
                 request_estimate,
-                self.config, model=route.name,
+                self.config, model=route.name, subject=subject, span_id=span_id,
             )
             started = time.monotonic()
             usage = None

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import streamlit as st
+from assignment3.observability.charts import debate_chart, render_chart, score_chart
 
 from assignment1.deliberation import rankings
 from integration.budgets import PHASE_LABELS, TASK_PHASE
@@ -157,9 +158,11 @@ def candidate_view(board: Blackboard, key: str) -> None:
 def arguments_view(board: Blackboard, key: str) -> None:
     ledger = board.deliberation
     st.markdown("#### 观点关系")
-    options = list(dict.fromkeys(event.option_id for event in ledger.events))
+    options = list(dict.fromkeys([*(event.option_id for event in ledger.events),
+                                  *(o.id for o in board.options if o.version > 1 or o.parent_option_ids)]))
     if options:
         chosen = st.selectbox("按候选筛选发言", ["全部", *options], key=f"{key}-arguments")
+        render_chart(debate_chart(board, chosen))
         table([
             {"事件": item.id, "角色": ACTORS[item.author], "关系": RELATIONS[item.relation],
              "候选": f"{item.option_id}@v{item.option_version}", "指向": text_list(item.target_ids),
@@ -195,6 +198,7 @@ def arguments_view(board: Blackboard, key: str) -> None:
 def trade_view(board: Blackboard, config: RunConfig, key: str) -> None:
     ledger = board.deliberation
     st.markdown("#### 评分与分歧")
+    render_chart(score_chart(board))
     table(ranking_rows(rankings(board, config.weights)), "尚未给出加权评分。")
     if ledger.score_summaries:
         option_id = st.selectbox("查看评分维度", list(ledger.score_summaries), key=f"{key}-scores")

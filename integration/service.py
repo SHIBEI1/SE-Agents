@@ -93,6 +93,25 @@ class Service:
                     lock.seek(0)
                     file_locks.locking(lock.fileno(), file_locks.LK_UNLCK, 1)
 
+    @staticmethod
+    def _entry(idea, config, reference, light):
+        if config.stop_after_design and config.workflow_mode != "full":
+            raise ValueError("仅作业一需要从软件想法开始。")
+        if config.workflow_mode == "planning":
+            return (reference.text if reference else idea), config.model_copy(
+                update={"human_funnel": False}
+            )
+        if not reference:
+            return idea, config
+        if config.workflow_mode != "full":
+            raise ValueError("请使用完整流程或作业二导入设计规格附件。")
+        if config.uses_funnel and not light:
+            config = config.model_copy(update={"human_funnel": False})
+            # Preserve the legacy attachment-only service entry.
+            if not idea and not config.stop_after_design:
+                return reference.text, config.model_copy(update={"workflow_mode": "planning"})
+        return idea or f"根据《{reference.name}》设计项目", config
+
     def create(
         self,
         idea: str,
@@ -111,20 +130,15 @@ class Service:
                  and config.deliberation_mode == "complete" and not config.evaluation_only)
         if light:
             config = config.model_copy(update={"human_funnel": True})
-        if design_reference:
-            if config.workflow_mode != "full":
-                raise ValueError("请使用完整流程导入设计规格附件。")
-            if config.uses_funnel and not light:
-                # A supplied baseline needs no idea funnel. Preserve main's idea + reference path.
-                config = config.model_copy(update={"human_funnel": False})
-                if not idea:
-                    config = config.model_copy(update={"workflow_mode": "planning"})
-                    idea = design_reference.text
-            if not idea:
-                idea = f"根据《{design_reference.name}》设计项目"
+        idea, config = self._entry(idea, config, design_reference, light)
         limit = 60_000 if config.workflow_mode == "planning" else 10_000
         if not 1 <= len(idea) <= limit:
             raise ValueError(f"输入须为 1 到 {limit:,} 个字符。")
+        design = None
+        if config.workflow_mode == "planning":
+            from integration.spec_adapter import imported_design
+
+            design = imported_design(idea)
         if config.mode != "mock":
             runner = ModelRunner(self.store, "preflight", config)
             runner.close()
@@ -146,12 +160,13 @@ class Service:
                     updates["stage_budgets"] = default_stage_budgets() | config.stage_budgets
                 config = config.model_copy(update=updates)
             engineering = Engineering(
+                design=design,
                 source_text=idea if config.workflow_mode == "planning" else "",
                 max_parallel=config.max_parallel_tasks,
             )
         return self.store.create(
             Blackboard(
-                idea=idea, frame=frame, frame_hints=frame_hints, engineering=engineering,
+                idea=design.title if design else idea, frame=frame, frame_hints=frame_hints, engineering=engineering,
                 design_reference=design_reference,
                 deliberation=Deliberation(
                     selected_tier=tier if light else "deliberate",
@@ -262,6 +277,10 @@ class Service:
         else:
             roles = list(ROLE_NAMES)
             stages = ["问题定义与方案论证", "评分与签署", "需求和设计规格", "技术报告与任务编排"]
+            if config.stop_after_design:
+                stages = stages[:2] + ["需求与技术报告", "确认设计规格"]
+            if config.workflow_mode == "planning":
+                stages = ["导入并确认设计规格", "任务拆解与评审", "执行编排"]
             initial = config.max_calls if run_id or "max_calls" in config.model_fields_set else FULL_BUDGET["max_calls"]
         automatic = config.auto_expand_budget
         if automatic is None:

@@ -14,6 +14,7 @@ import sys
 import tempfile
 import time
 import tomllib
+import uuid
 from collections.abc import Callable, Sequence, Set
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, suppress
@@ -598,9 +599,11 @@ def generate_files(
         # The checkpoint above binds the complete report, including omitted sections.
         payload["已确认报告"] = file_context(report)
         stage("project_file")
+        span_id = uuid.uuid4().hex
         started = time.monotonic()
         model.store.activity(
-            model.run_id, f"{action} {entry.path}", kind=kind, state="running", subject=entry.path,
+            model.run_id, f"{action} {entry.path}", kind=kind, state="running", subject=entry.path, span_id=span_id,
+            metadata={"reason": problems} if problems else {},
         )
         other_size = sum(
             len(body.encode("utf-8")) for path, body in file_map.items() if path != entry.path
@@ -680,7 +683,7 @@ def generate_files(
         except (ModelError, BudgetLimit, ValueError) as exc:
             model.store.activity(
                 model.run_id, str(exc), time.monotonic() - started,
-                kind=kind, state="failed", subject=entry.path,
+                kind=kind, state="failed", subject=entry.path, span_id=span_id,
             )
             if isinstance(exc, BudgetLimit):
                 raise
@@ -706,7 +709,7 @@ def generate_files(
         file_map[entry.path] = content
         model.store.activity(
             model.run_id, f"已{action} {entry.path}", time.monotonic() - started,
-            kind=kind, state="completed", subject=entry.path,
+            kind=kind, state="completed", subject=entry.path, span_id=span_id,
             checkpoint=(key, json.dumps(content, ensure_ascii=False)),
         )
 

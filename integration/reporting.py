@@ -52,53 +52,19 @@ def export_json(board: Blackboard, config: RunConfig, run: dict, calls: list[dic
     )
 
 
-@protected_export
-def export_design_spec(
-    spec: DesignSpecification, *, confirmed: bool, deliberation: Deliberation | None = None,
-) -> str:
-    def cell(value: str) -> str:
-        return " ".join(value.splitlines()).replace("|", r"\|")
+def _cell(value: str) -> str:
+    return " ".join(value.splitlines()).replace("|", r"\|")
 
-    def table(headers, rows):
-        return "\n".join([
-            "| " + " | ".join(headers) + " |",
-            "| " + " | ".join("---" for _ in headers) + " |",
-            *("| " + " | ".join(cell(value) for value in row) + " |" for row in rows),
-        ])
 
-    sections = [
-        f"# {spec.title} · 设计规格",
-        "已确认" if confirmed else "待确认",
-        spec.overview,
-        "## 需求与验收标准",
-        table(["编号", "优先级", "需求", "验收标准"], [
-            (r.id, r.priority, r.description, r.acceptance) for r in spec.requirements
-        ]),
-        "## 模块与需求追溯",
-        table(["编号", "名称", "职责", "来源需求"], [
-            (m.id, m.name, m.responsibility, "、".join(m.requirement_ids)) for m in spec.modules
-        ]),
-    ]
-    gaps = [(r.id, gap) for r in spec.requirements for gap in r.verification_gaps]
-    if gaps:
-        sections.extend(["## 待确认的验收缺口", table(["需求", "问题"], gaps)])
-    if spec.interfaces:
-        sections.extend(["## 接口契约", table(["编号", "名称", "调用方", "被调用方", "约定"], [
-            (i.id, i.name, i.source_module, i.target_module or "外部", i.contract)
-            for i in spec.interfaces
-        ])])
-    if spec.entities:
-        sections.extend(["## 数据实体", table(["编号", "名称", "模块", "字段"], [
-            (e.id, e.name, e.module_id, "、".join(e.fields)) for e in spec.entities
-        ])])
-    if spec.flows:
-        sections.extend(["## 业务流程", table(["编号", "需求", "模块", "接口", "实体", "步骤"], [
-            (f.id, f.requirement_id, "、".join(f.module_ids), "、".join(f.interface_ids),
-             "、".join(f.entity_ids), " → ".join(f.steps)) for f in spec.flows
-        ])])
-    for title, items in (("约束", spec.constraints), ("待验证假设", spec.assumptions)):
-        if items:
-            sections.extend([f"## {title}", "\n".join(f"- {item}" for item in items)])
+def _table(headers, rows):
+    return "\n".join([
+        "| " + " | ".join(headers) + " |",
+        "| " + " | ".join("---" for _ in headers) + " |",
+        *("| " + " | ".join(_cell(value) for value in row) + " |" for row in rows),
+    ])
+
+
+def _append_decisions(sections, spec, deliberation):
     if context := spec.decision_context:
         status = "待验证，通过后方可实施" if context.execution_status == "conditional" else "可进入后续设计"
         sections.extend([
@@ -112,23 +78,23 @@ def export_design_spec(
             ("实施前待验证条件", context.verification_conditions),
         ):
             if values:
-                sections.extend([f"### {title}", table(["编号", "内容"], list(values.items()))])
+                sections.extend([f"### {title}", _table(["编号", "内容"], list(values.items()))])
     if deliberation and (f := deliberation.funnel_state) and f.scope_frozen:
         if f.baseline:
             sections.append(f"H3 范围版本 {f.baseline.version} · `{f.baseline.scope_hash}` · {f.spec_status}")
             if f.spec_status == "BLOCKED":
                 sections.append("阻断草稿，不能用于交付。")
-        sections.extend(["## 首版范围与人工决策", table(["范围", "内容"], [
+        sections.extend(["## 首版范围与人工决策", _table(["范围", "内容"], [
             ("必需", "、".join(f.required_features)), ("排除", "、".join(f.excluded_features) or "无"),
             ("延期", "、".join(f.deferred_features) or "无"), ("决策引用", "、".join(f.decision_refs)),
         ])])
     if deliberation and deliberation.trace:
-        sections.extend(["## 需求来源", table(["需求编号", "来源", "依据"], [
+        sections.extend(["## 需求来源", _table(["需求编号", "来源", "依据"], [
             (item.requirement_id, "、".join(item.source_ids), item.rationale)
             for item in deliberation.trace.links
         ])])
         if deliberation.trace.unresolved_conditions:
-            sections.extend(["## 待验证条件与剩余风险", table(["编号", "内容"], [
+            sections.extend(["## 待验证条件与剩余风险", _table(["编号", "内容"], [
                 (ref, text) for ref, text in deliberation.trace.unresolved_conditions.items()
             ])])
         for decision in deliberation.design_decisions:
@@ -140,6 +106,46 @@ def export_design_spec(
                 " · ".join([*decision.source_claim_ids, *decision.source_decision_ids,
                             *decision.objection_ids, *decision.evidence_ids]),
             ])
+
+
+@protected_export
+def export_design_spec(
+    spec: DesignSpecification, *, confirmed: bool, deliberation: Deliberation | None = None,
+) -> str:
+    sections = [
+        f"# {spec.title} · 设计规格",
+        "已确认" if confirmed else "待确认",
+        spec.overview,
+        "## 需求与验收标准",
+        _table(["编号", "优先级", "需求", "验收标准"], [
+            (r.id, r.priority, r.description, r.acceptance) for r in spec.requirements
+        ]),
+        "## 模块与需求追溯",
+        _table(["编号", "名称", "职责", "来源需求"], [
+            (m.id, m.name, m.responsibility, "、".join(m.requirement_ids)) for m in spec.modules
+        ]),
+    ]
+    gaps = [(r.id, gap) for r in spec.requirements for gap in r.verification_gaps]
+    if gaps:
+        sections.extend(["## 待确认的验收缺口", _table(["需求", "问题"], gaps)])
+    if spec.interfaces:
+        sections.extend(["## 接口契约", _table(["编号", "名称", "调用方", "被调用方", "约定"], [
+            (i.id, i.name, i.source_module, i.target_module or "外部", i.contract)
+            for i in spec.interfaces
+        ])])
+    if spec.entities:
+        sections.extend(["## 数据实体", _table(["编号", "名称", "模块", "字段"], [
+            (e.id, e.name, e.module_id, "、".join(e.fields)) for e in spec.entities
+        ])])
+    if spec.flows:
+        sections.extend(["## 业务流程", _table(["编号", "需求", "模块", "接口", "实体", "步骤"], [
+            (f.id, f.requirement_id, "、".join(f.module_ids), "、".join(f.interface_ids),
+             "、".join(f.entity_ids), " → ".join(f.steps)) for f in spec.flows
+        ])])
+    for title, items in (("约束", spec.constraints), ("待验证假设", spec.assumptions)):
+        if items:
+            sections.extend([f"## {title}", "\n".join(f"- {item}" for item in items)])
+    _append_decisions(sections, spec, deliberation)
     return "\n\n".join(sections) + "\n"
 
 
@@ -209,6 +215,18 @@ def export_markdown(board: Blackboard, config: RunConfig, run: dict, calls: list
     else:
         lines.extend(["## 软件想法", board.idea])
 
+    _append_candidates(lines, board, config)
+    _append_discussion(lines, board)
+    lines.append("## 用量")
+    known = sum(row["tokens"] or 0 for row in calls)
+    unknown = sum(row["tokens"] is None for row in calls)
+    lines.append(f"请求 {len(calls)} 次，已知词元 {known} 个，用量未知请求 {unknown} 次。")
+    if appendix:
+        lines.append(appendix)
+    return "\n\n".join(lines) + "\n"
+
+
+def _append_candidates(lines, board, config):
     lines.append("## 候选比较")
     ranks = {item["option_id"]: item for item in rules.rankings(board, config.weights)}
     for option in board.options:
@@ -228,6 +246,8 @@ def export_markdown(board: Blackboard, config: RunConfig, run: dict, calls: list
                 f"{zh(item.statement)}。{zh(item.verification_plan)}"
             )
 
+
+def _append_discussion(lines, board):
     lines.append("## 保留分歧与证据")
     for issue in board.objections:
         severity = "重大" if issue.severity == "major" else "一般"
@@ -264,11 +284,3 @@ def export_markdown(board: Blackboard, config: RunConfig, run: dict, calls: list
             lines.append(f"- {label} · {SIGNOFF[item.verdict]} · {zh(item.reason)}{conditions}")
         else:
             lines.append(f"- {label} · 尚未签署")
-
-    lines.append("## 用量")
-    known = sum(row["tokens"] or 0 for row in calls)
-    unknown = sum(row["tokens"] is None for row in calls)
-    lines.append(f"请求 {len(calls)} 次，已知词元 {known} 个，用量未知请求 {unknown} 次。")
-    if appendix:
-        lines.append(appendix)
-    return "\n\n".join(lines) + "\n"
