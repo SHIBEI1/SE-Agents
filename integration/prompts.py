@@ -149,7 +149,9 @@ TASKS = {
     "requirements_spec": (
         "如有 funnel，需求严格按 funnel.rule 填写，decision_context 由程序注入，请省略此字段。"
         "每条验收用 Given 前提 / When 操作 / Then 可观察的字段、数量或状态变化。"
-        "按业务适用性检查正常、无效输入、边界、权限和数据一致性。未确认规则写 verification_gaps，"
+        "按业务适用性检查正常、无效输入、边界、权限和数据一致性。"
+        "未确认规则只写入对应需求的 requirements[i].verification_gaps 字符串数组，无缺口时省略。"
+        "根对象禁止添加 verification_gaps 或备注字段。constraints 和 assumptions 均为字符串数组，元素不能是对象。"
         "不得虚构阈值、权限或失败策略。没有可验证场景时明确要求补充依据。"
         "基于已选方案、各角色评价和人工决策，整理可确认的需求规格。"
         "将当前方案的人工裁决逐项落实到需求与验收标准。引用的异议仅说明原问题和剩余风险，"
