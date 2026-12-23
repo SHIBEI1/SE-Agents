@@ -34,7 +34,10 @@ TASKS = {
         "隐性需求、可能错误的假设、资源/范围约束与成功指标，按 observations 的类别填写。"
         "origin=user 的 text 和 quote 必须相同且逐字出自 source_ids 对应来源。"
         "推演用 inference，待核查假设用 hypothesis，不能把推演当用户事实。"
-        "仅在核心目标或范围存在会改变设计的歧义时提供 ambiguity。"
+        "仅在核心目标或范围存在会改变设计的歧义时填写顶层 ambiguity 字段，不要放进 observations。"
+        "observations 的 category 只能从 statement、stakeholders、scenarios、pain_points、goals、"
+        "non_goals、hard_constraints、soft_constraints、preferences、assumptions、success_criteria 中选，"
+        "不得自造类别；每条 observation 只填 text、category、origin、source_ids、quote，不要附加 reason 等其他字段。"
     ),
     "problem_definition": (
         "综合各角色独立观察，输出一条 statement 及关联目标、场景、非目标、偏好、假设、成功标准。"
@@ -89,6 +92,9 @@ TASKS = {
     ),
     "feasibility_gate": (
         "给每个实际 option_id 及 version 逐项检查给出的 constraint_id。"
+        "checks 必须逐个覆盖 constraints 的全部键，每个键只出现一次，不得遗漏、杜撰或重复。"
+        "basis 为 unverified 时 result 只能填 UNKNOWN 或 FAIL，不得填 PASS，也不要填 evidence_ids；"
+        "只有 basis 为 evidence 且 evidence_ids 来自输入中的登记证据时，result 才能填 PASS 或 FAIL。"
         "每条 rationale 用一个短句，仅写关键设计机制、冲突或缺少的验证。"
         "设计机制在文本上即可推出满足时，用 PASS 和 design，写出对应机制。"
         "需要权限、测试、外部资源或时限等事实且资料不全时，用 UNKNOWN 和 unverified。"
@@ -376,6 +382,7 @@ TASKS = {
     ),
     "project_patch": (
         '只返回局部修改 JSON：{"edits":[{"start_line":10,"end_line":12,"new":"替换这三行的完整源码"}]}。'
+        "edits 至少一项，不能返回空数组；每条 edit 必须实际改变所指行的内容。"
         "按修复意见做最小修改，保留其余功能和接口，不重写整个文件。最多八项修改。"
         "输入原文件的每行以行号加冒号开头，这些前缀不是源码。start_line 和 end_line 均含端点，"
         "都引用输入原文件的行号，不引用先前修改后的行号。各修改范围不能重叠。"
@@ -392,6 +399,11 @@ TASKS = {
         '返回一个 JSON 对象 {"content":"完整文件文本"}，正确转义换行与引号，不加外层 Markdown 围栏。'
         "每次都必须提供当前文件的完整 content，不要另写说明或输出 note 字段。"
         "遵循已确认设计、文件职责、接口约定及提供的其他文件。"
+        "HTML 只能引用文件清单中已经列出的静态资源；清单里没有对应样式或脚本文件时，"
+        "把必要样式内联在当前模板的 style 标签中，不要引用不存在的 /static/ 路径。"
+        "页面模板必须写出真实的标题、表单、列表或按钮等页面元素，不能只交付 __CONTENT__ 之类的占位符。"
+        "跨模块共用的常量（如口令哈希参数、超时、分页大小）只在一个模块定义并由其他模块导入复用，"
+        "不要在多个文件里各写一份不同取值。"
         "严格核对依赖源码的函数签名、参数、表单ID、页面脚本路径与请求头，禁止猜测或引用不存在的方法。"
         "示例数据仅限测试或显式演示模式，不要在正式空库首次启动时自动发布虚构记录。"
         "本机验收使用 README 的无参数启动命令。服务默认从 HOST、PORT、DB_PATH 环境变量"
