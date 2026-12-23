@@ -6,6 +6,7 @@ import os
 import re
 import time
 from concurrent.futures import ThreadPoolExecutor
+from datetime import date, datetime
 from pathlib import Path
 
 import streamlit as st
@@ -541,6 +542,27 @@ if future is not None and future.done():
         st.error("任务未能继续，请稍后恢复。")
 active = st.session_state.get("work") is not None
 
+def _history_group(created: float | str | None) -> str:
+    """把历史任务按创建时间归到 今天 / 昨天 / 更早。"""
+    stamp: datetime | None = None
+    if isinstance(created, (int, float)):
+        try:
+            stamp = datetime.fromtimestamp(float(created))
+        except (OSError, ValueError, OverflowError):
+            stamp = None
+    elif isinstance(created, str) and created:
+        try:
+            stamp = datetime.fromisoformat(created.replace("Z", "+00:00"))
+        except ValueError:
+            stamp = None
+    if stamp is None:
+        return "更早"
+    gap = (date.today() - stamp.date()).days
+    if gap <= 0:
+        return "今天"
+    return "昨天" if gap == 1 else "更早"
+
+
 def _task_icon(task: dict, selected: str | None) -> str:
     if task["id"] == selected:
         return ":material/folder_open:"
@@ -572,19 +594,24 @@ with st.sidebar:
     selected = st.session_state.task_selection
     render_sidebar_section_label("历史任务", len(history))
     search = st.text_input("搜索任务", placeholder="搜索任务名称...", label_visibility="collapsed")
+    groups: dict[str, list[tuple[str, dict]]] = {}
     for task_id, task in history.items():
         if search.strip().casefold() not in task["name"].casefold():
             continue
-        if st.button(
-            task["name"],
-            key=f"select-{task_id}",
-            width="stretch",
-            disabled=active,
-            type="secondary" if task_id == selected else "tertiary",
-            icon=_task_icon(task, selected),
-        ):
-            st.session_state.next_task = task_id
-            st.rerun()
+        groups.setdefault(_history_group(task.get("created")), []).append((task_id, task))
+    for group, entries in groups.items():
+        st.caption(group)
+        for task_id, task in entries:
+            if st.button(
+                task["name"],
+                key=f"select-{task_id}",
+                width="stretch",
+                disabled=active,
+                type="secondary" if task_id == selected else "tertiary",
+                icon=_task_icon(task, selected),
+            ):
+                st.session_state.next_task = task_id
+                st.rerun()
     if selected is None:
         name, parallel, autonomous_intake, human_funnel, condition_attestation = new_task_settings()
     render_theme_switcher()

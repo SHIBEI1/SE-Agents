@@ -1251,6 +1251,122 @@ main.stMain {
     font-weight: 600;
     color: var(--se-text);
 }
+
+/* ==================== 工作台视觉刷新 v3 ==================== */
+/* 主色由蓝改青碧，并叠加双层光晕，让浅色底不再发闷 */
+:root,
+:root[data-se-theme="light"] {
+    --se-accent: #0F9D8F;
+    --se-accent-hover: #0B8578;
+    --se-accent-soft: rgba(15, 157, 143, 0.10);
+    --se-accent-border: rgba(15, 157, 143, 0.26);
+    --se-teal: #0F9D8F;
+    --se-teal-soft: rgba(15, 157, 143, 0.10);
+    --se-ambient-top:
+        radial-gradient(900px 380px at 18% -8%, rgba(34, 184, 207, 0.10), transparent 65%),
+        radial-gradient(700px 340px at 92% 0%, rgba(15, 157, 143, 0.07), transparent 60%);
+}
+@media (prefers-color-scheme: dark) {
+    :root:not([data-se-theme="light"]) {
+        --se-accent: #14B8A6;
+        --se-accent-hover: #2DD4BF;
+        --se-accent-soft: rgba(20, 184, 166, 0.14);
+        --se-accent-border: rgba(20, 184, 166, 0.32);
+        --se-teal: #14B8A6;
+        --se-ambient-top:
+            radial-gradient(900px 380px at 18% -8%, rgba(34, 184, 207, 0.14), transparent 65%),
+            radial-gradient(700px 340px at 92% 0%, rgba(20, 184, 166, 0.10), transparent 60%);
+    }
+}
+:root[data-se-theme="dark"] {
+    --se-accent: #14B8A6;
+    --se-accent-hover: #2DD4BF;
+    --se-accent-soft: rgba(20, 184, 166, 0.14);
+    --se-accent-border: rgba(20, 184, 166, 0.32);
+    --se-teal: #14B8A6;
+    --se-ambient-top:
+        radial-gradient(900px 380px at 18% -8%, rgba(34, 184, 207, 0.14), transparent 65%),
+        radial-gradient(700px 340px at 92% 0%, rgba(20, 184, 166, 0.10), transparent 60%);
+}
+
+/* 四阶段：圆形节点 + 连接线 + 渐变已完成态 */
+.se-stepper {
+    gap: 0;
+    padding-top: 0.35rem;
+    border-top: none;
+}
+.se-step {
+    flex-direction: column;
+    align-items: center;
+    text-align: center;
+    gap: 0;
+    padding: 0.3rem 0.25rem;
+    border: none;
+    background: transparent;
+    position: relative;
+}
+.se-step::before {
+    content: "";
+    position: absolute;
+    top: 19px;
+    left: -50%;
+    width: 100%;
+    height: 2px;
+    background: var(--se-border);
+    z-index: 0;
+}
+.se-step:first-child::before { display: none; }
+.se-step[data-state="done"]::before {
+    background: linear-gradient(90deg, var(--se-accent), #22B8CF);
+}
+.se-step-badge {
+    width: 38px;
+    height: 38px;
+    border-radius: 50%;
+    font-size: 0.78rem;
+    position: relative;
+    z-index: 1;
+    transition: box-shadow 0.2s ease;
+}
+.se-step[data-state="done"] .se-step-badge {
+    background: linear-gradient(135deg, var(--se-accent), #22B8CF);
+    border-color: transparent;
+    box-shadow: 0 4px 10px rgba(15, 157, 143, 0.24);
+}
+.se-step[data-state="active"] .se-step-badge {
+    background: var(--se-surface);
+    border: 2px solid var(--se-accent);
+    color: var(--se-accent);
+    box-shadow: 0 0 0 5px rgba(15, 157, 143, 0.12);
+}
+.se-step > div { text-align: center; }
+.se-step-name { margin-top: 0.55rem; font-size: 0.84rem; }
+.se-step-meta { margin-top: 0.1rem; font-size: 0.74rem; color: var(--se-text-muted); }
+
+/* 指标条：合并成一条分栏卡，用竖线分隔 */
+.se-kpi-grid {
+    display: flex;
+    align-items: stretch;
+    gap: 0;
+    padding: 0.75rem 0.25rem;
+    background: var(--se-surface);
+    border: 1px solid var(--se-border);
+    border-radius: 14px;
+    box-shadow: var(--se-shadow-sm);
+    margin: 0.55rem 0 0.85rem;
+}
+.se-kpi-card {
+    flex: 1 1 0;
+    min-width: 0;
+    background: transparent;
+    border: none;
+    border-radius: 0;
+    box-shadow: none;
+    padding: 0.1rem 1rem;
+    border-right: 1px solid var(--se-border);
+}
+.se-kpi-card:last-child { border-right: none; }
+.se-kpi-val { font-size: 1.28rem; }
 </style>
 <script>
 (() => {
