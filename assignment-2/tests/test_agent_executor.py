@@ -156,3 +156,61 @@ def test_retry_prompt_contains_previous_rejection_reason(tmp_path, monkeypatch):
     monkeypatch.setattr(agent_executor, "request_json", fake_request)
     agent_executor.execute_agent(engine, task, tmp_path / "todo.sqlite3.artifacts")
     assert "产品范围错误" in captured["prompt"]
+
+def test_trial_resumes_failed_node_without_regenerating_verified_artifacts(tmp_path, monkeypatch):
+    plan = {
+        "plan_id": "trial",
+        "specification": "生成静态练习页",
+        "requirement_ids": ["R-1"],
+        "tasks": [
+            {
+                "id": key, "name": key, "type": kind, "requirements": ["R-1"],
+                "depends_on": deps, "outputs": [output], "acceptance": ["可检查"],
+            }
+            for key, kind, deps, output in [
+                ("T-1", "code", [], "index.html"),
+                ("T-2", "test", ["T-1"], "test.js"),
+                ("T-3", "human", ["T-2"], "report.md"),
+            ]
+        ],
+    }
+    calls = []
+
+    def fake_request(prompt, *, capture):
+        task_id = json.loads(prompt.split("\n", 1)[1])["task"]["id"]
+        calls.append(task_id)
+        if calls == ["T-1", "T-2"]:
+            raise ModelRequestError("模型输出被截断")
+        output = "index.html" if task_id == "T-1" else "test.js"
+        return {"files": {output: "fixture"}}, "{}"
+
+    monkeypatch.setattr(agent_executor, "request_json", fake_request)
+    db = tmp_path / "trial.sqlite"
+    artifacts = tmp_path / "artifacts"
+    trial = Orchestrator(plan, db, trial=True)
+    with pytest.raises(PlanError, match="T-2.*截断"):
+        agent_executor.run_trial(trial, plan, artifacts)
+    assert trial.records["T-1"].status == TaskStatus.ARTIFACT_VERIFIED
+    assert trial.records["T-2"].status == TaskStatus.FAILED
+    with pytest.raises(PlanError, match="计划内容已改变"):
+        Orchestrator(plan, db)
+
+    resumed = Orchestrator(plan, db, trial=True)
+    records = agent_executor.run_trial(resumed, plan, artifacts)
+    assert calls == ["T-1", "T-2", "T-2"]
+    assert records["T-1"].attempts == 1
+    assert records["T-2"].attempts == 2
+    assert records["T-2"].status == TaskStatus.ARTIFACT_VERIFIED
+    assert records["T-3"].attempts == 0
+    assert not any(event["event"] == "accepted" for event in resumed.events())
+
+    from orchestrator.assembly import assemble_trial
+
+    preview = assemble_trial(resumed, artifacts)
+    assert (preview / "index.html").read_text(encoding="utf8") == "fixture"
+    assert (preview / "test.js").is_file()
+    with pytest.raises(PlanError):
+        resumed.accept("T-1", "tester", "check")
+    (artifacts / "T-1" / "attempt-1" / "index.html").write_text("changed", encoding="utf-8")
+    with pytest.raises(PlanError, match="T-1 的断点产物校验失败"):
+        agent_executor.run_trial(resumed, plan, artifacts)

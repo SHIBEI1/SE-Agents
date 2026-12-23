@@ -143,3 +143,52 @@ def _ensure_acyclic(tasks: dict[str, dict[str, Any]]) -> None:
                 ready.append(child)
     if visited != len(tasks):
         raise PlanError("任务依赖存在循环：" + ", ".join(sorted(k for k, v in indegree.items() if v)))
+
+
+
+def compare_plans(
+    baseline: dict[str, Any],
+    candidate: dict[str, Any],
+    *,
+    changed_requirements: set[str] | None = None,
+    scope_changed: bool = False,
+) -> dict[str, list[str]]:
+    """Calculate which tasks need fresh evidence before adopting a candidate."""
+    validate_plan(baseline)
+    validate_plan(candidate)
+    before = {task["id"]: task for task in baseline["tasks"]}
+    after = {task["id"]: task for task in candidate["tasks"]}
+    added = after.keys() - before.keys()
+    removed = before.keys() - after.keys()
+    changed = {
+        task_id for task_id in before.keys() & after.keys()
+        if before[task_id] != after[task_id]
+    }
+    affected_requirements = (changed_requirements or set()) | (
+        set(baseline["requirement_ids"]) ^ set(candidate["requirement_ids"])
+    )
+    scoped = {
+        task_id for task_id, task in after.items()
+        if scope_changed or affected_requirements.intersection(task["requirements"])
+    }
+    direct = added | changed | scoped
+    dependents: dict[str, list[str]] = defaultdict(list)
+    for task_id, task in after.items():
+        for dependency in task["depends_on"]:
+            dependents[dependency].append(task_id)
+    affected = set(direct)
+    queue = deque(sorted(direct))
+    while queue:
+        for dependent in dependents[queue.popleft()]:
+            if dependent not in affected:
+                affected.add(dependent)
+                queue.append(dependent)
+    return {
+        "added": sorted(added),
+        "removed": sorted(removed),
+        "changed": sorted(changed),
+        "requirement_impacted": sorted(scoped - added - changed),
+        "downstream": sorted(affected - direct),
+        "revalidate": sorted(affected),
+        "reuse_candidates": sorted(after.keys() - affected),
+    }

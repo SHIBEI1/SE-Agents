@@ -8,6 +8,7 @@ from integration.secret_guard import redact_secrets
 
 from .agent import ModelRequestError
 from .agent import request_json as model_request
+from .engine import TaskStatus
 from .plan import PlanError
 from .source_checks import apply_patches, validate_syntax
 
@@ -45,10 +46,18 @@ def execute_agent(engine, task, root):
             "previous_files": previous_files,
             "specification": engine.specification,
             "task": task,
+            "output_owners": {path: item["id"] for item in engine.plan["tasks"]
+                              for path in item["outputs"]},
             "dependencies": context,
             "上次失败或退回原因": previous_result,
         }
+        if engine.plan.get("change_request"):
+            payload["approved_change_request"] = engine.plan["change_request"]
         response, raw = request_json(
+            "Never add a package.json unless listed in task.outputs. Use node builtins for mjs tests. Use concise table-driven tests. Escape all JSON strings correctly. Implement ONLY task.outputs. output_owners lists the whole project for coordination. "
+            "Files owned by other tasks will be created separately. Reference their exact paths "
+            "and agree on interfaces, but never generate or duplicate them. Keep browser scripts "
+            "compatible with the HTML loading mode and with each other. "
             "Implement this task. Return a JSON object with files mapping relative path to complete "
             "UTF-8 source text. Generate exactly the declared outputs. Use the dependency files as "
             "the interface contract. For Python use the standard library; HTML/CSS/JS follow the specification. "
@@ -141,3 +150,41 @@ def _fail_if_running(engine, task_id: str, reason: str) -> None:
             engine.fail(task_id, redact_secrets(reason))
     except Exception:
         pass
+
+
+
+def run_trial(engine, plan, root):
+    """Continue one trial from its verified checkpoints, without signing off tasks."""
+    if plan != engine.plan:
+        raise PlanError("试跑计划与当前状态库不匹配")
+    engine.verify_trial_checkpoint()
+    tasks = {task["id"]: task for task in plan["tasks"] if task["type"] != "human"}
+    for key, record in engine.records.items():
+        if key in tasks and record.status == TaskStatus.AWAITING_ACCEPTANCE:
+            engine.verify_trial_artifact(key)
+        elif key in tasks and record.status == TaskStatus.FAILED:
+            engine.retry(key)
+
+    while ready := [key for key in engine.ready_tasks() if key in tasks]:
+        task_id = ready[0]
+        try:
+            execute_agent(engine, tasks[task_id], root)
+            engine.verify_trial_artifact(task_id)
+        except PlanError as exc:
+            raise PlanError(f"{task_id}：{exc}") from exc
+    return engine.records
+
+def generate_trial(engine, plan, root):
+    """Retry invalid generated outputs, never bypass checkpoint validation."""
+    retries = {}
+    while True:
+        try:
+            return run_trial(engine, plan, root)
+        except PlanError as exc:
+            failed = [k for k, r in engine.records.items() if r.status == TaskStatus.FAILED]
+            if len(failed) != 1 or not str(exc).startswith(failed[0] + "："):
+                raise
+            key = failed[0]
+            if retries.get(key, 0) >= 2 or "HTTP 40" in str(exc):
+                raise
+            retries[key] = retries.get(key, 0) + 1
