@@ -50,9 +50,9 @@ def main():
         saved = service.config(run)
         if (
             saved.mode != config.mode
-            or saved.max_calls > 48
-            or saved.max_tokens > 150_000
-            or saved.max_seconds > 900
+            or saved.max_calls is None or saved.max_calls > 48
+            or saved.max_tokens is None or saved.max_tokens > 150_000
+            or saved.max_seconds is None or saved.max_seconds > 900
             or saved.auto_expand_budget is not False
         ):
             raise ValueError("只允许继续同预算样例")

@@ -178,7 +178,7 @@ def test_phase_automatic_growth_respects_task_limit(tmp_path, limit):
 
 def test_automatic_budget_recovery_stops_when_no_requests_are_made(tmp_path, monkeypatch):
     service = Service(tmp_path)
-    run = service.create("没有进展", RunConfig(auto_expand_budget=True))
+    run = service.create("没有进展", RunConfig(max_calls=48, auto_expand_budget=True))
     board = service.store.board(run)
     board.budget_pause = DeliberationPause(kind="calls")
     board.outcome = "partial"
@@ -230,7 +230,7 @@ def test_sqlite_history_from_recommendation_trial_remains_readable(tmp_path):
 
 def test_automatic_budget_does_not_treat_network_failures_as_progress(tmp_path, monkeypatch):
     service = Service(tmp_path)
-    run = service.create("接口异常不自动烧预算", RunConfig(auto_expand_budget=True))
+    run = service.create("接口异常不自动烧预算", RunConfig(max_tokens=160_000, auto_expand_budget=True))
     board = service.store.board(run)
     board.budget_pause = DeliberationPause(kind="tokens")
     board.outcome = "partial"
@@ -284,3 +284,104 @@ def test_specification_reservations_from_meeting_room_run(tmp_path):
     assert service.store.stage_token_usage(run, "specification") == 142111
     with pytest.raises(BudgetLimit, match="规格生成阶段"):
         service.store.reserve(run, "engineering_design:tech", "tech", "x", "x", 74008, config)
+
+
+@pytest.mark.parametrize("explicit", [True, False])
+def test_specification_can_use_unspent_budget_only_by_default(tmp_path, explicit):
+    from integration.budgets import FULL_BUDGET
+
+    service = Service(tmp_path)
+    custom = {"specification": StageBudget(max_tokens=190000)} if explicit else {}
+    run = service.create("会议室预约", RunConfig(workflow_mode="full", **FULL_BUDGET, stage_budgets=custom))
+    config = service.config(run)
+    service.store.begin(run)
+
+    def reserve(task, tokens):
+        return service.store.reserve(run, task + ":tech", "tech", task, task, tokens, config)
+
+    reserve("prior", 175000)
+    reserve("report_delivery", 125000)
+    if explicit:
+        with pytest.raises(BudgetLimit, match="规格生成阶段"):
+            reserve("engineering_design", 80000)
+        return
+    reserve("engineering_design", 80000)
+    reserve("report_recheck", 220000)
+    reserve("task_decompose", 200000)
+    with pytest.raises(BudgetLimit):
+        reserve("plan_review", 1)
+
+
+@pytest.mark.parametrize("kind", ["tokens", "calls"])
+def test_build_resume_extends_only_the_charged_pool(tmp_path, kind):
+    service = Service(tmp_path)
+    config = RunConfig(build_max_tokens=100, build_max_calls=1)
+    run = service.create("构建重试", config)
+    service.store.begin(run)
+    reserve = service.store.reserve
+    reserve(run, "project_probe:tech", "tech", "a", "a", 100, config)
+    with pytest.raises(BudgetLimit):
+        reserve(run, "project_file:tech", "tech", "b", "b", 1, config)
+    board = SimpleNamespace(project_build=True, budget_pause=DeliberationPause(kind=kind))
+    pause = service.resumable_pause({"status": "partial"}, board, config)
+    old, _ = service.resume_bounds(pause, config)
+    assert old == (100 if kind == "tokens" else 1)
+    assert not service.automatic_budget_options({}, pause, config)
+    updated, _ = service.extend_budget(pause, config, old + 1)
+    assert getattr(updated, "build_max_" + kind) == old + 1
+    assert (updated.max_calls, updated.max_tokens) == (config.max_calls, config.max_tokens)
+
+
+def test_new_runs_have_no_default_cumulative_or_stage_ceiling(tmp_path):
+    service = Service(tmp_path)
+    run = service.create("新任务", RunConfig(workflow_mode="full"))
+    cfg = service.config(run)
+    assert cfg.max_calls is cfg.max_tokens is cfg.max_seconds is None
+    assert cfg.build_max_calls is cfg.build_max_tokens is None
+    assert not cfg.stage_budgets
+    service.store.begin(run)
+    with service.store.connect(write=True) as db:
+        db.execute("UPDATE runs SET elapsed=7200 WHERE id=?", (run,))
+    reserve = service.store.reserve
+    for task in ("engineering_design", "project_file"):
+        reserve(run, task + ":tech", "tech", task, task, 2_000_000, cfg)
+
+
+def test_optional_spending_limit_uses_lower_ceiling_and_requires_price():
+    from integration.budgets import optional_limits
+
+    assert optional_limits(0, 0, 0)["max_tokens"] is None
+    assert optional_limits(0, 3, 1)["max_tokens"] == 333333
+    assert optional_limits(900, 3, 1)["max_tokens"] == 900
+    with pytest.raises(ValueError):
+        optional_limits(0, 0, 3)
+
+
+def test_pre_upgrade_null_build_limits_keep_old_ceiling(tmp_path):
+    from integration.budgets import BUILD_BUDGET
+
+    service = Service(tmp_path)
+    run = service.create("旧版", RunConfig(max_tokens=800_000))
+    raw = json.loads(service.store.run(run)["config"])
+    raw.pop("budget_version")
+    raw.pop("token_price_per_million")
+    with service.store.connect(write=True) as db:
+        db.execute("UPDATE runs SET config=? WHERE id=?", (json.dumps(raw), run))
+    old = service.config(run)
+    assert old.build_max_tokens == BUILD_BUDGET["max_tokens"]
+    assert old.build_max_calls == BUILD_BUDGET["max_calls"]
+    assert old.max_tokens == 800_000
+
+
+def test_price_estimate_and_explicit_token_limit_survive_reload(tmp_path):
+    from integration.budgets import optional_limits
+
+    service = Service(tmp_path)
+    run = service.create("估算", RunConfig(**optional_limits(0, 10, 1)))
+    service.store.begin(run)
+    cfg = service.config(run)
+    call, _ = service.store.reserve(run, "demo:tech", "tech", "a", "a", 80000, cfg)
+    service.store.end_call(call, "ok", {"total_tokens": 70000}, 1)
+    with pytest.raises(BudgetLimit):
+        service.store.reserve(run, "next:tech", "tech", "b", "b", 30001, cfg)
+    assert service.run_metrics(run)["estimated_cost_cny"] == pytest.approx(0.7)

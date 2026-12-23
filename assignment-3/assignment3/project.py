@@ -542,8 +542,12 @@ def backend_smoke(files: dict[str, str], plan: RuntimeAcceptance) -> str:
                    JWT_SECRET="local-acceptance-secret", ADMIN_PASSWORD="local-acceptance-password")
         if plan.runtime == "python":
             module = ".".join(PurePosixPath(plan.entry).with_suffix("").parts)
+            probe = f"import importlib;importlib.import_module({module!r})"
+            if "/" not in plan.entry and f"{module}/__init__.py" in files:
+                # Importing the package would skip the actual launch script.
+                probe = f"import runpy;runpy.run_path({plan.entry!r})"
             command = [sys.executable, "-I", "-S", "-X", "utf8", "-c",
-                       f"import sys,importlib;sys.path.insert(0,'.');importlib.import_module({module!r})"]
+                       f"import sys;sys.path.insert(0,'.');{probe}"]
         elif node := shutil.which("node"):
             command = [node, "--check", "./" + plan.entry]
         else:
@@ -561,6 +565,20 @@ def select_repair_files(file_map: dict[str, str], acceptance_output: str,
     if sum(map(len, file_map.values())) <= 60_000:
         return file_map.copy()
     log = acceptance_output.replace("\\", "/")
+    if "SQLite objects created in a thread" in log:
+        # A query traceback alone omits the connection owner. Include lifecycle
+        # excerpts even when the entire application exceeds the context budget.
+        markers = ("connection", "connect(", "ThreadingHTTP", "handle_request", "create_app", "init_db(")
+        snippets = {}
+        for path, body in file_map.items():
+            if not path.endswith(".py") or path.startswith("tests/"):
+                continue
+            if path in log or any(token in body for token in markers):
+                snippets[path] = "# 仅摘录连接与请求生命周期相关行\n" + "\n".join(
+                    line for line in body.splitlines() if "def " in line or any(k in line for k in markers)
+                )
+        if snippets:
+            return snippets
     paths = [path for path in file_map if path in log]
     if runtime_plan:
         paths.extend(test for test in runtime_plan.tests if PurePosixPath(test).name in log)
@@ -932,15 +950,15 @@ def generate_files(
         indent=2,
     )
 
-    best_passed_tests = 0
+    minimum_tests = 0
 
     def verify(label: str) -> ProjectAcceptance:
-        key = prefix + f"cold-verify-v2:{digest([best_passed_tests, label, file_map, contract, verify_locally, runtime_plan.model_dump() if runtime_plan else None])}"
+        key = prefix + f"cold-verify-v4:{digest([minimum_tests, label, file_map, contract, verify_locally, runtime_plan.model_dump() if runtime_plan else None])}"
         if saved := model.store.cached(model.run_id, key):
             return ProjectAcceptance.model_validate_json(saved)
         stage("project_verify")
         outcome = verify_project(model, {**file_map, CONTRACTS: contract}, runtime_plan, verify_locally)
-        outcome = guard_test_counts(outcome, best_passed_tests)
+        outcome = guard_test_counts(outcome, minimum_tests)
         model.store.activity(
             model.run_id, outcome.summary, outcome.elapsed, kind="acceptance",
             state=outcome.status, subject=label,
@@ -949,10 +967,24 @@ def generate_files(
         return outcome
 
     acceptance = verify("首次验收")
-    last_failure = None
-    for attempt in range(1, 5):
-        best_passed_tests = max(best_passed_tests, acceptance.test_metrics.get("passed", 0))
-        if acceptance.status != "failed":
+    verified_files = file_map.copy()
+    best_files, best_acceptance = verified_files, acceptance
+    attempt = stalled = 0
+    baseline = sum(acceptance.test_metrics.values())
+    seen = {digest(file_map)}
+
+    def progress(outcome):
+        # Extra tests and changing error messages must not buy unlimited retries.
+        passed = min(baseline, outcome.test_metrics.get("passed", 0))
+        checks = min(len(runtime_plan.checks), outcome.output.count("通过：")) if runtime_plan else 0
+        return passed, checks
+
+    while acceptance.status == "failed":
+        attempt += 1
+        metrics = acceptance.test_metrics
+        minimum_tests = max(minimum_tests, sum(metrics.get(k, 0) for k in ("passed", "failed", "skipped")))
+        if not acceptance.cold_start and "冷启动" in acceptance.summary:
+            notes.append("请修复本机临时目录配置后重新验收，未请求模型修改项目。")
             break
         try:
             repair_input = {
@@ -983,14 +1015,9 @@ def generate_files(
             by_path = {}
             for issue in repair.findings:
                 by_path.setdefault(issue.path, []).append(issue.issue)
-            # Always revisit project tests named in a traceback, including setup errors
-            # that the model may otherwise classify as an application defect.
-            failure_paths = re.findall(r'(?m)^\s*File "([^"]+)", line \d+', acceptance.output)
+            # A traceback through a test is not evidence that its assertions are wrong.
             for path in runtime_plan.tests:
-                if (
-                    any(name.replace("\\", "/").endswith("/" + path) for name in failure_paths)
-                    or f"{path} 没有实际运行的测试用例" in acceptance.output
-                ):
+                if f"{path} 没有实际运行的测试用例" in acceptance.output:
                     by_path.setdefault(path, []).append(
                         f"运行日志指向此测试。保留业务断言并修复可复现失败。\n{acceptance.output}"
                     )
@@ -999,14 +1026,24 @@ def generate_files(
                 if entry.path in by_path:
                     generate(entry, by_path[entry.path])
             if file_map != before:
+                fingerprint = digest(file_map)
+                if fingerprint in seen:
+                    notes.append("修复返回重复源码，已停止循环并保留最近验收结果。")
+                    break
+                seen.add(fingerprint)
                 label = "修复后复验" if attempt == 1 else f"第 {attempt} 次修复后复验"
                 acceptance = verify(label)
+                verified_files = file_map.copy()
                 if acceptance.status == "failed":
-                    if (acceptance.summary == last_failure
-                            and acceptance.test_metrics.get("passed", 0) <= best_passed_tests):
-                        notes.append("连续两轮修复失败摘要相同，测试通过数未增加，停止修复。")
-                        break
-                    last_failure = acceptance.summary
+                    baseline = baseline or sum(acceptance.test_metrics.values())
+                    if progress(acceptance) > progress(best_acceptance):
+                        best_files, best_acceptance = verified_files, acceptance
+                        stalled = 0
+                    else:
+                        stalled += 1
+                        if stalled >= 2:
+                            notes.append("连续两轮没有增加已通过的测试或 HTTP 检查，停止修复。")
+                            break
                 if acceptance.status != "failed":
                     notes = [f"{item.path}：{item.issue}" for item in review(3).findings]
             else:
@@ -1018,7 +1055,14 @@ def generate_files(
             notes.append(f"运行验收后的修复或复查未完成。{exc}")
             model.store.activity(model.run_id, notes[-1], kind="review", state="failed")
             break
-    return file_map, notes, contract, acceptance
+    if acceptance.status == "failed" and (
+        progress(acceptance) < progress(best_acceptance)
+    ):
+        notes.append("最后一次修复使通过数下降，已保留通过数较高的已验收版本，仍未通过。")
+        return best_files, notes, contract, best_acceptance.model_copy(update={
+            "output": best_acceptance.output + "\n已回退的修复结果：" + acceptance.summary,
+        })
+    return verified_files, notes, contract, acceptance
 
 
 def rename_exclusive(source: Path, destination: Path) -> None:

@@ -4,7 +4,7 @@ import streamlit as st
 from assignment3.observability.charts import debate_chart, render_chart, score_chart
 
 from assignment1.deliberation import rankings
-from integration.budgets import PHASE_LABELS, TASK_PHASE
+from integration.budgets import PHASE_LABELS, PHASE_TASKS
 from integration.presentation import (
     EVIDENCE,
     ISSUE_KIND,
@@ -13,7 +13,7 @@ from integration.presentation import (
     STANCE,
     ranking_rows,
 )
-from integration.schemas import DIMENSIONS, ROLE_NAMES, Blackboard, RunConfig
+from integration.schemas import DIMENSIONS, ROLE_NAMES, Blackboard, RunConfig, StageBudget
 from integration.ui_theme import (
     render_metric_strip,
     render_section_header,
@@ -303,8 +303,11 @@ def render_discussion(board: Blackboard, config: RunConfig, calls: list[dict], k
         trace_view(board)
     with st.expander("阶段预算与模型用量", icon=":material/monitoring:"):
         budget_rows = []
-        for phase, limit in config.stage_budgets.items():
-            group = [row for row in calls if TASK_PHASE.get(row["task"].partition(":")[0]) == phase]
+        for phase, tasks in PHASE_TASKS.items():
+            group = [row for row in calls if row["task"].partition(":")[0] in tasks and row["status"] != "cached"]
+            if phase not in config.stage_budgets and (not group or phase == "recommendation"):
+                continue
+            limit = config.stage_budgets.get(phase, StageBudget())
             known_tokens = sum(row["tokens"] or 0 for row in group)
             unknown = sum(row["tokens"] is None for row in group)
             budget_rows.append({

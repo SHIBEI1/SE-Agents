@@ -666,6 +666,7 @@ def test_upstream_conflict_is_repaired_and_reconfirmed(tmp_path, engineering_rep
                 return {"findings": [{"task_id": "T003", "severity": "major",
                                       "issue": f"R02 的验收条件无法执行。{impossible}",
                                       "upstream_conflict": True}]}
+            assert "相关评审意见" in payload and payload["实际修改任务"]
             assert payload["设计规格"]["requirements"][1]["acceptance"] == corrected
             assert payload["任务计划"]["tasks"][2]["done_criteria"] == [corrected]
             assert impossible not in str(payload["已同步的技术报告"])
@@ -1144,3 +1145,67 @@ def test_quality_threshold():
     review = PlanReview(score=80, dimensions={k: dict(score=80, issues=[]) for k in DIMENSIONS})
     review.check_quality({})
     assert review.findings[0].severity == "major"
+
+
+def test_plan_repair_updates_cases_without_dropping_siblings():
+    from integration.planning import TaskRepair, VerificationCase
+
+    task = DevelopmentPlan.model_validate(plan()).tasks[-1]
+    original = VerificationCase(id="C1", acceptance_id="AC-R01", given="有账户", when="密码错误", then="返回401")
+    other = original.model_copy(update={"id": "C2"})
+    task.test_cases = [original, other]
+    changed = original.model_copy(update={"then": "返回401且不设置会话"})
+    extra = original.model_copy(update={"id": "C3", "when": "账号停用"})
+    patch = TaskRepair(id=task.id, done_criteria=task.done_criteria, test_cases=[changed, extra])
+    result = patch.apply_to(task)
+    assert result.test_cases == [changed, other, extra]
+    assert task.test_cases == [original, other]
+    assert patch.apply_to(result) == result
+    patch.test_cases = [changed.model_copy(update={"acceptance_id": "AC-R02"})]
+    with pytest.raises(ValueError, match="不可改绑"):
+        patch.apply_to(task)
+
+
+def test_review_dimensions_alias_never_bypasses_validation():
+    from orchestrator.quality_checks import DIMENSIONS
+
+    from integration.planning import PlanReview
+
+    dimensions = {k: {"score": 84, "issues": []} for k in DIMENSIONS}
+    review = PlanReview.model_validate({"score": 84, "score_dimensions": dimensions})
+    review.check_quality({})
+    assert review.findings[0].severity == "major"
+    with pytest.raises(ValueError):
+        PlanReview.model_validate({"score": 84, "score_dimensions": dimensions, "dimensions": dimensions})
+
+
+def test_local_repair_review_keeps_previous_findings(tmp_path, engineering_replies, monkeypatch):
+    from orchestrator.quality_checks import DIMENSIONS
+
+    from integration import models
+
+    previous = models.mock_reply
+    observed = []
+
+    def reply(phase, role, payload):
+        if phase == "plan_review":
+            fixed = "自动修复说明" in payload
+            score = 91 if fixed else 84
+            if fixed:
+                assert payload["实际修改任务"] == ["T003"]
+                assert payload["相关评审意见"]["findings"][0]["task_id"] == "T003"
+            return {"findings": [] if fixed else [
+                {"task_id": "T003", "severity": "minor", "issue": "密码错误的返回码不明确"}],
+                "score": score, "dimensions": {k: dict(score=score, issues=[]) for k in DIMENSIONS}}
+        if phase == "plan_repair":
+            observed.append(payload["允许修复的任务"])
+            return {"summary": "补齐错误响应", "tasks": [{"id": "T003", "done_criteria": ["错误密码返回401"]}]}
+        return previous(phase, role, payload)
+
+    monkeypatch.setattr(models, "mock_reply", reply)
+    service = Service(tmp_path)
+    run = service.create("设计规格", RunConfig(workflow_mode="planning"))
+    service.execute(run)
+    row = approve(service, run)
+    assert observed == [["T003"]], row
+    assert not service.request(run)["payload"]["approval_blocked"]

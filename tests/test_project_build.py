@@ -1100,7 +1100,7 @@ def test_repair_source_budget():
     prepare_input("repair", {"源码": selected, "项目接口索引": build_interface_index(files)}, "", 4096)
 
 
-@pytest.mark.parametrize(("passed", "skipped"), [(1, 0), (2, 1)])
+@pytest.mark.parametrize(("passed", "skipped"), [(1, 0), (2, 1), (2, 0)])
 def test_runtime_repair_rejects_test_shrink(tmp_path, monkeypatch, passed, skipped):
     from integration.schemas import ProjectAcceptance
 
@@ -1125,8 +1125,13 @@ def test_runtime_repair_rejects_test_shrink(tmp_path, monkeypatch, passed, skipp
         return {"findings": []}
 
     monkeypatch.setattr(models, "mock_reply", reply)
-    result = generate_files(ModelRunner(service.store, run, config), "demo", "demo", verify_locally=True)[-1]
+    delivered, notes, _, result = generate_files(
+        ModelRunner(service.store, run, config), "demo", "demo", verify_locally=True,
+    )
     assert result.status == "failed" and "恢复被删测试与断言" in result.output
+    if passed == 1:
+        assert delivered == files and result.test_metrics["passed"] == 2
+        assert any("通过数下降" in note for note in notes)
 
 
 def test_mixed_truncation_and_invalid_json_resumes_compact_request(tmp_path, monkeypatch):
@@ -1148,3 +1153,47 @@ def test_mixed_truncation_and_invalid_json_resumes_compact_request(tmp_path, mon
     monkeypatch.setattr(service.store, "cached_phase", lambda *args: [])
     with pytest.raises(models.ModelOutputTruncated):
         ModelRunner(service.store, run, config, resuming=True).run("project_file", "tech", payload, SourceFile)
+
+
+def test_thread_failure_context_includes_connection_owner():
+    from assignment3.project import select_repair_files
+
+    files = {"db.py": "conn = sqlite3.connect(path)", "service.py": "self.connection = conn",
+             "auth.py": "def login(conn): pass", "static/ui.js": "x" * 70000}
+    context = select_repair_files(files, "SQLite objects created in a thread ... auth.py", None)
+    assert set(context) == {"db.py", "service.py", "auth.py"}
+    assert "self.connection = conn" in context["service.py"]
+
+
+@pytest.mark.parametrize("improves", [True, False])
+def test_repair_continues_only_while_making_progress(tmp_path, monkeypatch, improves):
+    from integration.schemas import ProjectAcceptance
+
+    service = Service(tmp_path)
+    cfg = RunConfig()
+    run = service.create("自动修复", cfg)
+    service.store.begin(run)
+    files = {"index.html": "<html><body>demo</body></html>", "app.test.js": "// tests", "README.md": "# demo"}
+    checks = []
+
+    def verify(*args):
+        passed = len(checks) if improves else 0
+        checks.append(passed)
+        return ProjectAcceptance(status="passed" if passed == 5 else "failed", summary=f"round {len(checks)}",
+                                 test_metrics={"passed": passed, "failed": 5 - passed})
+
+    def reply(phase, role, payload):
+        if phase == "project_plan":
+            return {"contracts": "demo", "files": [
+                {"path": p, "purpose": p, "dependencies": []} for p in files]}
+        if phase == "project_file":
+            return {"content": f"# update {len(checks)}" if payload["修复意见"] else files[payload["当前文件"]["path"]]}
+        if phase == "project_runtime_repair":
+            return {"findings": [{"path": "README.md", "issue": "同步更新"}]}
+        return {"findings": []}
+
+    monkeypatch.setattr("assignment3.project.verify_project", verify)
+    monkeypatch.setattr(models, "mock_reply", reply)
+    result = generate_files(ModelRunner(service.store, run, cfg), "demo", "demo", verify_locally=True)[-1]
+    assert checks == (list(range(6)) if improves else [0, 0, 0])
+    assert result.status == ("passed" if improves else "failed")

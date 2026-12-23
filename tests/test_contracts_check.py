@@ -24,3 +24,18 @@ def test_interfaces_and_contracts():
         "missing_local_symbol", "missing_static_asset", "missing_dom_id", "unmatched_api_route"}
     assert len(check_cross_file_contracts(files, known_paths={"later.js"})) == 3
     assert build_interface_index({"broken.py": "def ("}) == {"broken.py": {}}
+
+
+def test_package_precedes_same_named_entry():
+    from types import SimpleNamespace
+
+    from assignment3.project import backend_smoke
+
+    files = {"app.py": "entry_only = 1", "app/__init__.py": "from . import auth",
+             "app/auth.py": "enabled = True", "scripts/init_db.py": "from app import auth"}
+    assert not check_cross_file_contracts(files)
+    files["scripts/init_db.py"] = "from app import entry_only"
+    issue, = check_cross_file_contracts(files)
+    assert "app/__init__.py" in issue["issue"]
+    files["app.py"] = "raise ValueError('entry broken')"
+    assert "entry broken" in backend_smoke(files, SimpleNamespace(runtime="python", entry="app.py"))

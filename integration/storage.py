@@ -8,7 +8,13 @@ from itertools import count
 from pathlib import Path
 from uuid import uuid4
 
-from integration.budgets import BUILD_BUDGET, BUILD_TASKS, PHASE_LABELS, PHASE_TASKS, TASK_PHASE
+from integration.budgets import (
+    BUILD_TASKS,
+    PHASE_LABELS,
+    PHASE_TASKS,
+    TASK_PHASE,
+    specification_ceiling,
+)
 from integration.context_budget import cached_tokens
 from integration.presentation import STAGES, STATUS
 from integration.schemas import Blackboard, BudgetPhase, DeliberationPause, RunConfig, canonical
@@ -494,17 +500,18 @@ class Store:
             row = db.execute("SELECT * FROM runs WHERE id=?", (run_id,)).fetchone()
             if row["cancel"]:
                 raise Cancelled()
-            remaining = config.max_seconds - row["elapsed"] - (time.time() - row["started"])
+            remaining = ((config.max_seconds - row["elapsed"] - (time.time() - row["started"]))
+                         if config.max_seconds is not None else float("inf"))
             if remaining <= 0:
                 raise BudgetLimit("达到运行时间上限。", DeliberationPause(kind="seconds"))
             task_name = task.partition(":")[0]
             is_build_task = task_name in BUILD_TASKS
             usage = self._usage(db, run_id, BUILD_TASKS, exclude=not is_build_task)
-            max_calls = (config.build_max_calls or BUILD_BUDGET["max_calls"]) if is_build_task else config.max_calls
-            max_tokens = (config.build_max_tokens or BUILD_BUDGET["max_tokens"]) if is_build_task else config.max_tokens
-            if usage["n"] >= max_calls:
+            max_calls = config.build_max_calls if is_build_task else config.max_calls
+            max_tokens = config.build_max_tokens if is_build_task else config.max_tokens
+            if max_calls is not None and usage["n"] >= max_calls:
                 raise BudgetLimit("达到模型请求次数上限。", DeliberationPause(kind="calls"))
-            if usage["tokens"] + estimate > max_tokens:
+            if max_tokens is not None and usage["tokens"] + estimate > max_tokens:
                 raise BudgetLimit(
                     "剩余 Token 预算不足以启动下一次请求。", DeliberationPause(kind="tokens"),
                 )
@@ -514,12 +521,12 @@ class Store:
                 if task_name == "score":
                     signed = self._usage(db, run_id, ("signoff",))
                     protected = max(0, config.validation_reserve_calls - signed["n"])
-                    if usage["n"] + 1 + protected > config.max_calls:
+                    if config.max_calls is not None and usage["n"] + 1 + protected > config.max_calls:
                         raise BudgetLimit("剩余调用额度留给必要签署。", DeliberationPause(kind="calls"))
                     protected_tokens = max(
-                        0, int(config.max_tokens * config.validation_reserve_fraction) - signed["tokens"],
+                        0, int((config.max_tokens or 0) * config.validation_reserve_fraction) - signed["tokens"],
                     )
-                    if usage["tokens"] + estimate + protected_tokens > config.max_tokens:
+                    if config.max_tokens is not None and usage["tokens"] + estimate + protected_tokens > config.max_tokens:
                         raise BudgetLimit("剩余 Token 额度留给必要签署。", DeliberationPause(kind="tokens"))
                 elif task_name not in final_tasks:
                     used = self._usage(db, run_id, final_tasks)
@@ -527,15 +534,15 @@ class Store:
                     required_calls = config.validation_reserve_calls + (4 if task_name != "score_feedback" else 0)
                     protected_calls = max(0, required_calls - used["n"])
                     protected_tokens = max(
-                        0, int(config.max_tokens * config.validation_reserve_fraction) - used["tokens"],
+                        0, int((config.max_tokens or 0) * config.validation_reserve_fraction) - used["tokens"],
                     )
-                    if usage["n"] + 1 + protected_calls > config.max_calls:
+                    if config.max_calls is not None and usage["n"] + 1 + protected_calls > config.max_calls:
                         raise BudgetLimit("剩余调用额度留给候选评分与签署。", DeliberationPause(kind="calls"))
-                    if usage["tokens"] + estimate + protected_tokens > config.max_tokens:
+                    if config.max_tokens is not None and usage["tokens"] + estimate + protected_tokens > config.max_tokens:
                         raise BudgetLimit("剩余 Token 额度留给候选评分与签署。", DeliberationPause(kind="tokens"))
             if config.uses_funnel and phase in {"problem", "exploration", "negotiation", "trade_study", "refinement"}:
-                reserved = int(config.max_tokens * config.validation_reserve_fraction)
-                if usage["tokens"] + estimate + reserved > config.max_tokens:
+                reserved = int((config.max_tokens or 0) * config.validation_reserve_fraction)
+                if config.max_tokens is not None and usage["tokens"] + estimate + reserved > config.max_tokens:
                     raise BudgetLimit("剩余 Token 额度留给规格生成与验证。", DeliberationPause(kind="tokens"))
             phases = [TASK_PHASE[task_name]] if task_name in TASK_PHASE else []
             if task_name in PHASE_TASKS["recommendation"]:
@@ -549,7 +556,13 @@ class Store:
                         f"{PHASE_LABELS[phase]}阶段的模型请求次数已达上限。",
                         DeliberationPause(kind="calls", phase=phase),
                     )
-                if limit.max_tokens is not None and stage["tokens"] + estimate > limit.max_tokens:
+                ceiling = limit.max_tokens
+                if phase == "specification" and limit.use_unspent_tokens and ceiling and config.max_tokens:
+                    ceiling = specification_ceiling(
+                        config.max_tokens, config.validation_reserve_fraction,
+                        usage["tokens"] - stage["tokens"], ceiling,
+                    )
+                if ceiling is not None and stage["tokens"] + estimate > ceiling:
                     raise BudgetLimit(
                         f"{PHASE_LABELS[phase]}阶段剩余 Token 预算不足。",
                         DeliberationPause(kind="tokens", phase=phase),

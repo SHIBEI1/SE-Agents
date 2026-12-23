@@ -184,6 +184,33 @@ def task_text(task):
                      *(v for c in task.test_cases for v in (c.given, c.when, c.then))])
 
 
+def bind_acceptance(tasks, spec, repairs):
+    """Rebuild derived IDs and preserve cases when a unique verification task exists."""
+    mapping = {r.id: r.acceptance_id for r in spec.requirements}
+    for task in tasks:
+        expected = [mapping[ref] for ref in task.requirement_ids]
+        if task.acceptance_ids != expected:
+            repairs.append(dict(stage="task_decompose", action="bind_acceptance", task=task.id,
+                                previous=task.acceptance_ids, expected=expected))
+            task.acceptance_ids = expected
+    for task in tasks:
+        if task.kind in {"test", "human"}:
+            continue
+        for case in task.test_cases:
+            candidates = [t for t in tasks if t.kind in {"test", "human"}
+                          and case.acceptance_id in t.acceptance_ids]
+            automated = [t for t in candidates if t.kind == "test"]
+            if len(automated) == 1:
+                candidates = automated
+            if len(candidates) != 1:
+                raise ValueError(f"{case.id} 缺少唯一的验收任务，请核对 {case.acceptance_id}")
+            target = candidates[0]
+            target.test_cases.append(case)
+            repairs.append(dict(stage="task_decompose", action="move_case", case=case.id,
+                                source=task.id, target=target.id))
+        task.test_cases = []
+
+
 def clean_plan(board, plan, config):
     f = funnel.state(board)
     plan.scope_hash = f.baseline.scope_hash
@@ -209,7 +236,6 @@ def clean_plan(board, plan, config):
         for field in ("done_criteria", "deliverables"):
             setattr(task, field, [v for text in getattr(task, field) if (v := funnel.clean_text(board, text))])
         expected = {"AC-" + ref for ref in task.requirement_ids}
-        task.acceptance_ids = [a for a in task.acceptance_ids if a in expected]
         task.test_cases = [c for c in task.test_cases if c.acceptance_id in expected
                            and not funnel.restricted(board, "。".join([c.given, c.when, c.then]))]
         if task.requirement_ids and task.module_ids and task.title and task.deliverables and task.done_criteria:
@@ -217,6 +243,7 @@ def clean_plan(board, plan, config):
     removed = {t.id for t in plan.tasks} - {t.id for t in keep}
     for task in keep:
         task.depends_on = [ref for ref in task.depends_on if ref not in removed]
+    bind_acceptance(keep, board.engineering.design, f.repairs)
     revised.tasks = keep
     revised.rationale = funnel.clean_text(board, plan.rationale) or "按首版需求和模块依赖拆解"
     if revised != plan:

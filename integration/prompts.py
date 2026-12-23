@@ -190,7 +190,8 @@ TASKS = {
         "你是 PM Agent，根据已确认设计规格分解开发任务，输出可供程序编排的任务计划。"
         "任务使用 T001 等唯一编号，逐项写明 owner、kind、requirement_ids、module_ids、"
         "depends_on、deliverables、done_criteria、estimate_hours 和 priority。"
-        "从验收映射复制 acceptance_ids。test/human 按实际场景列出 test_cases，每条含唯一 id、"
+        "逐项复制 requirement_ids 对应的全部 acceptance_ids，不得缺漏。code/doc/research 的 test_cases 必须为空。"
+        "仅 test/human 按实际场景列出 test_cases，每条含唯一 id、"
         "acceptance_id、given、when、then。缺少依据时留空，禁止编造结果。"
         "每项都返回完整任务字段，尤其是 estimate_hours 和 priority。"
         "done_criteria 通常写 2–6 项，最多 16 项。保留不同的验收行为，合并重复描述。"
@@ -211,6 +212,8 @@ TASKS = {
         "保持仍适用任务的编号，已经确认的范围和契约不得擅自改写。"
     ),
     "plan_review": (
+        "顶层仅返回 score、dimensions、findings。五维分数放在 dimensions 中，不要写 score_dimensions。"
+        "每个维度只列可执行的精简扣分项，upstream_conflict 仅能出现在具体 finding 内。"
         "你独立检查任务计划是否完整承接设计规格，依赖是否合理，完成标准能否验收。"
         "对照每条Must需求、模块接口和测试任务，指出具体遗漏、语义依赖错误及越界任务。"
         "重大缺陷用 major，建议用 minor。task_id 引用实际任务，整体问题可为null。"
@@ -218,6 +221,8 @@ TASKS = {
         "重大问题指出当前原文与哪条有效要求冲突，以及为什么现有其他关联任务不能补足。"
         "测试在开发、集成、专项层同时覆盖同一行为属于正常交叉验证，重复或职责表述均最多是 minor。"
         "不得把已删除的步骤、旧版本的验收或报告中的旧审查结论当作当前生效要求。"
+        "复评对照相关评审意见与实际修改任务，逐条验证修复结果，不能仅采信自动修复说明。"
+        "各维度按实际影响独立打分，区分已修复、仍存在和新问题，每项扣分须写明任务编号与可核实依据。"
         "结合全部任务及其依赖判断覆盖。如果数据库、HTTP 处理和测试由相互依赖的任务分别负责，"
         "它们可以共同满足需求。避免要求每张卡重复依赖中已写明的细节。"
         "不得把假设中的源码行为当成任务内容。对于遗漏，先检查关联任务及交付物，再判断是否没有承接。"
@@ -242,6 +247,9 @@ TASKS = {
         "只输出定向修复。summary 用非技术用户能理解的话说明问题和处理结果。"
         "计划自身的问题只修改 tasks。每项引用原任务 id，返回该任务的全部 done_criteria，"
         "只在需要时修改 title 或 depends_on。同步修复所有受影响的任务，保留其他标准。"
+        "涉及用例拆分、补充或更正时，必须在 test/human 任务的 test_cases 提交完整变更用例，"
+        "逐条写 id、acceptance_id、given、when、then。按 id 更新或新增，保留原验收编号。"
+        "未涉及的用例自动保留，不要只修改 done_criteria 就宣称用例已修复。"
         "先逐字审查规格中与评审有关的验收原文，旧评审可能只指出任务症状，没有标记规格根因。"
         "若验收原文与报告或任务共享同一技术矛盾，必须同时提交 requirements、受影响的 tasks 和 report_edits。"
         "requirements 不能留空，否则系统仍会以有矛盾的规格为准。比如原需求写「手动停止服务」并期待 HTTP 200，"
@@ -431,6 +439,8 @@ TASKS = {
     ),
     "project_runtime_repair": (
         "基于真实运行日志、共享契约和项目源码定位失败根因。"
+        "若出现 SQLite 跨线程连接异常，追查持有连接的应用与请求处理器，在请求线程独立获取并关闭连接，"
+        "不得仅关闭线程检查、串行化测试或只改测试代码。"
         "每条 finding 的 path 必须逐字使用文件清单中的完整相对路径。"
         "不得引用临时文件、外部依赖或未交付的文件。覆盖需要同步修改的实现和测试。"
         "固定的验收约定不可更改。保持业务断言和测试覆盖。"

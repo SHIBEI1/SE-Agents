@@ -83,6 +83,64 @@ def compact_board_context(payload, option_id=None, option_version=None, *, fold=
     return data
 
 
+def compact_plan_repair(payload, limit):
+    """Project review inputs without changing the full plan or stored artifacts."""
+    data = dict(payload)
+    if "设计规格" in data and "质量指标" in data and estimate_tokens(data) > limit:
+        design = dict(data["设计规格"])
+        context = design.get("decision_context")
+        if context and data.get("funnel"):
+            # Requirements are already in the design and the signed funnel.
+            design["decision_context"] = {k: v for k, v in context.items()
+                                          if k not in {"user_requirements", "inferred_requirements", "inference_reasons"}}
+            # Planning reviews compare the trace links and executable scenarios.
+            # Keep every flow edge and acceptance assertion, omit duplicate prose.
+            if design.get("requirements") and design.get("flows"):
+                design["flows"] = [{k: v for k, v in flow.items() if k != "steps"}
+                                   for flow in design["flows"]]
+                design.pop("overview", None)
+                data["规格说明"] = "流程仅列追溯关系，步骤原文已省略。以需求验收、接口契约与测试用例核对。"
+            data["设计规格"] = design
+            data["funnel"] = {k: v for k, v in data["funnel"].items()
+                              if k not in {"aliases", "required_features", "requirements", "rule"}}
+    if "需求基线" in data and data["需求基线"] == data.get("规格", {}).get("requirements"):
+        data.pop("需求基线", None)
+        data["基线说明"] = "需求基线与规格中的 requirements 相同。"
+    for key in ("已评审选定的建设方案", "候选方案及版本", "产品可执行状态", "结构化问题定义"):
+        if estimate_tokens(data) <= limit:
+            return data
+        data.pop(key, None)
+    if estimate_tokens(data) <= limit:
+        return data
+    report_key = "已同步的技术报告" if "已同步的技术报告" in data else "已有技术报告"
+    report = data.get(report_key) or {}
+    if not report:
+        return data
+    focus = canonical([data.get(k) for k in (
+        "重大评审问题", "各维扣分点", "用户补充说明", "自动修复说明", "复核请求", "相关评审意见",
+    )])
+    selected = {}
+    data[report_key] = selected
+    data["报告说明"] = "仅展示相关原文行。只能引用已提供的原文，不能推断其他章节缺失。"
+    # Keep exact lines across sections so repeated contradictions can be patched together.
+    phrases = {focus[i:i+4] for i in range(len(focus) - 3)}
+    ranked = []
+    for name, body in report.items():
+        for line in body.splitlines():
+            hits = sum(line[i:i+4] in phrases for i in range(len(line) - 3))
+            if line.strip() and (hits or name in focus):
+                ranked.append((hits + 10 * (name in focus), name, line))
+    # This is a soft projection target. Allow room for direct evidence if the
+    # mandatory payload already fills it. prepare_input still enforces the hard limit.
+    remaining = max(2000, limit - estimate_tokens(data))
+    for _, name, line in sorted(ranked, key=lambda entry: -entry[0]):
+        cost = estimate_tokens([name, line]) + 4
+        if cost <= remaining:
+            selected[name] = (selected[name] + "\n" if name in selected else "") + line
+            remaining -= cost
+    return data
+
+
 def prepare_input(system, payload, repair, limit):
     content = canonical(payload) + repair
     if estimate_tokens(system + content) > limit:

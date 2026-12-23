@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+from decimal import Decimal
+
 from integration.schemas import BudgetPhase, StageBudget
 
 BUILD_TASKS: tuple[str, ...] = (
-    "project_plan", "project_file", "project_patch", "project_review", "project_runtime_repair",
+    "project_probe", "project_plan", "project_file", "project_patch", "project_review", "project_runtime_repair",
     "project_html_tail", "project_test_outline", "project_test_case",
 )
+# Legacy presets for existing records and explicitly budgeted experiments.
 BUILD_BUDGET = {"max_calls": 140, "max_tokens": 1_200_000}
 
 FULL_BUDGET = {"max_calls": 100, "max_tokens": 800_000,
@@ -30,6 +33,23 @@ PHASE_LABELS: dict[BudgetPhase, str] = {
     "trade_study": "评分与签署", "specification": "规格生成",
     "refinement": "单方案细化", "recommendation": "首份推荐",
 }
+
+
+def optional_limits(tokens: int, price: float, amount: float) -> dict:
+    """Translate a user-supplied per-million rate into a conservative token ceiling."""
+    if amount:
+        if price <= 0:
+            raise ValueError("设置费用上限时请填写每百万 Token 的估算单价。")
+        equivalent = int(Decimal(str(amount)) * 1_000_000 / Decimal(str(price)))
+        if equivalent < 1:
+            raise ValueError("费用上限不足以支付一个 Token。")
+        tokens = min(tokens, equivalent) if tokens else equivalent
+    return {"max_tokens": tokens or None, "token_price_per_million": price or None}
+
+
+def specification_ceiling(total: int, fraction: float, other_usage: int, baseline: int) -> int:
+    """Leave room for decomposition and review; the overall limit still applies."""
+    return min(total, max(baseline, total - other_usage - int(total * fraction)))
 
 
 def default_stage_budgets() -> dict[BudgetPhase, StageBudget]:

@@ -217,6 +217,23 @@ if sys.platform == "win32":
     unittest.TestCase.doCleanups = collect_then_cleanup
 
 root = pathlib.Path.cwd()
+# Keep the origin of a thread-affinity violation even if a handler converts
+# the exception into an opaque HTTP 500. Never log SQL, request data or locals.
+import threading
+import sqlite3
+thread_errors = {}
+def trace_sqlite(frame, event, arg):
+    if event == "exception" and isinstance(arg[1], sqlite3.ProgrammingError):
+        if "created in a thread" in str(arg[1]) and len(thread_errors) < 8:
+            path = pathlib.Path(frame.f_code.co_filename)
+            if path.is_relative_to(root):
+                thread_errors.setdefault(str(path.relative_to(root)).replace(chr(92), "/"), frame.f_lineno)
+    return trace_sqlite
+def trace_request(frame, event, arg):
+    if frame.f_code.co_filename.startswith(str(root)):
+        frame.f_trace_lines = False
+        return trace_sqlite
+threading.settrace(trace_request)
 sys.path.insert(0, str(root))
 suite = unittest.TestSuite()
 for name in sys.argv[1:]:
@@ -231,7 +248,10 @@ class CountingResult(unittest.TextTestResult):
         self.passed += 1
         super().addSuccess(test)
 
-result = unittest.TextTestRunner(verbosity=2, resultclass=CountingResult).run(suite)
+result = unittest.TextTestRunner(verbosity=1, resultclass=CountingResult).run(suite)
+if not result.wasSuccessful() and thread_errors:
+    print("sqlite3.ProgrammingError: SQLite objects created in a thread can only be used in that same thread.",
+          json.dumps(thread_errors, ensure_ascii=False), flush=True)
 print("SE_AGENTS_TEST_SUMMARY", json.dumps({
     "passed": result.passed,
     "failed": len(result.failures) + len(result.errors) + len(result.unexpectedSuccesses),
@@ -301,6 +321,10 @@ def browser_smoke(plan, root, port, routes):
                         raise ValueError(f"页面访问失败 HTTP {response.status}")
                     page.locator("main:visible,h1:visible,form:visible,button:visible,"
                                  "input:visible,[role=main]:visible,canvas:visible").first.wait_for()
+                    if page.locator("form input[type=password]").count() and not page.locator(
+                        "input:visible,button:visible,a[href]:visible,select:visible,[role=button]:visible"
+                    ).count():
+                        raise ValueError("页面含登录表单却没有可见交互入口，请检查父容器的 hidden 属性与 CSS。")
                     if errors or console or requests:
                         raise ValueError((errors or console or requests)[0])
             finally:
@@ -345,6 +369,20 @@ class ColdStartDirectory(tempfile.TemporaryDirectory):
                 time.sleep(0.05 * 2**attempt)
 
 
+def cold_start_directory():
+    """Python may silently fall back to cwd if the OS temp directory is unusable."""
+    workspace = Path.cwd().resolve()
+    for parent in (Path(tempfile.gettempdir()), Path.home(), workspace.parent):
+        try:
+            parent = parent.resolve()
+            if parent.is_relative_to(workspace):
+                continue
+            return ColdStartDirectory(prefix="se-agents-check-", dir=parent)
+        except OSError:
+            continue
+    raise OSError("工作区外没有可写的冷启动临时目录，请检查 TEMP 和 TMP。")
+
+
 def verify_project(
     model: ModelRunner, files: dict[str, str], plan: RuntimeAcceptance | None, enabled: bool
 ) -> ProjectAcceptance:
@@ -387,7 +425,7 @@ def verify_project(
                 return ProjectAcceptance(
                     status="not_run", summary="本机自动验收支持仅使用 Node.js 内置模块的项目。"
                 )
-        with ColdStartDirectory(prefix="se-agents-check-") as directory:
+        with cold_start_directory() as directory:
             root = Path(directory).resolve()
             if root.is_relative_to(Path.cwd().resolve()):
                 raise ValueError("冷启动目录必须位于工作区之外")
@@ -437,8 +475,13 @@ def verify_project(
 
             def tail(output):
                 size = output.seek(0, os.SEEK_END)
-                output.seek(max(0, size - 5000))
-                return output.read().decode("utf-8", errors="replace").strip()
+                # Repeated setup failures often bury the first causal traceback.
+                output.seek(0)
+                head = output.read(3000) if size > 8000 else b""
+                if head:
+                    output.seek(size - 5000)
+                    head += b"\n...\n"
+                return (head + output.read()).decode("utf-8", errors="replace").strip()
 
             test_command = (
                 ["-c", PYTHON_TESTS, *plan.tests]
@@ -457,7 +500,7 @@ def verify_project(
                 state="running", subject="自动化测试",
             )
             with (
-                tempfile.TemporaryFile() as output,
+                tempfile.TemporaryFile(dir=root.parent) as output,
                 launch(test_command, output) as proc,
             ):
                 try:
@@ -504,7 +547,7 @@ def verify_project(
 
             def serve(checks, *, restart=False):
                 with (
-                    tempfile.TemporaryFile() as output,
+                    tempfile.TemporaryFile(dir=root.parent) as output,
                     launch(entry_command, output, prefix=entry_prefix) as proc,
                 ):
                     try:
@@ -609,14 +652,23 @@ def check_http(model, plan, port, proc, logs, output, opener, saved, replay):
         if output.seek(0, os.SEEK_END) > MAX_LOG:
             raise TimeoutError("服务日志超过大小限制。")
         if step.method != "GET" and 200 <= step.status < 400:
-            written = True
-            if step.method == "POST" and auth_action(step.path) in {"login", "signin"}:
+            action = auth_action(step.path)
+            if step.method == "POST" and action in {"login", "signin", "session", "sessions"}:
                 login = (step, saved.copy())
-            elif auth_action(step.path) in {"logout", "signout"}:
+            elif action in {"logout", "signout"} or (
+                action in {"session", "sessions"} and step.method == "DELETE"
+            ):
                 login = None
+            else:
+                written = True
+                # A subsequent write invalidates assertions about the earlier state.
+                if replay is not None:
+                    replay.clear()
         elif (written and replay is not None and step.method == "GET" and 200 <= step.status < 300
               and (step.fields or step.html)):
-            replay[:] = [(step, saved.copy(), login)]
+            # A final page-shell smoke check must not displace the business data read.
+            if step.fields or not replay or not replay[-1][0].fields:
+                replay[:] = [(step, saved.copy(), login)]
         tick = time.monotonic()
         try:
             headers = {key: str(value) for key, value in fill(step.headers).items()}

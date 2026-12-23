@@ -25,7 +25,7 @@ from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.errors import GraphRecursionError
 from langgraph.types import Command
 
-from integration.budgets import FULL_BUDGET, PHASE_LABELS, default_stage_budgets
+from integration.budgets import BUILD_BUDGET, FULL_BUDGET, PHASE_LABELS
 from integration.human import validate_answer
 from integration.model_routes import resolve_model
 from integration.models import ModelError, ModelRunner, configured_model
@@ -53,8 +53,6 @@ else:
     import fcntl as file_locks
 
 logger = logging.getLogger(__name__)
-PROJECT_TOKEN_LIMIT = 1_500_000
-BUILD_CALL_LIMIT = 80
 
 
 class Busy(RuntimeError):
@@ -145,9 +143,9 @@ class Service:
         engineering = None
         if config.workflow_mode != "legacy":
             if config.workflow_mode == "full":
-                updates = {key: value for key, value in FULL_BUDGET.items()
-                           if key not in config.model_fields_set}
-                updates["internal_deliberation"] = True
+                updates = {"internal_deliberation": True}
+                if "validation_reserve_fraction" not in config.model_fields_set:
+                    updates["validation_reserve_fraction"] = FULL_BUDGET["validation_reserve_fraction"]
                 if config.uses_funnel:
                     updates.update(decision_policy=True, auto_expand_budget=False)
                 elif "decision_policy" not in config.model_fields_set:
@@ -156,8 +154,6 @@ class Service:
                     "decision_policy", config.decision_policy,
                 ):
                     updates["autonomous_intake"] = True
-                if config.deliberation_mode == "complete":
-                    updates["stage_budgets"] = default_stage_budgets() | config.stage_budgets
                 config = config.model_copy(update=updates)
             engineering = Engineering(
                 design=design,
@@ -192,7 +188,8 @@ class Service:
         )
 
     def create_build(
-        self, source_id: str, revision: int, directory: str, *, verify_locally: bool = False
+        self, source_id: str, revision: int, directory: str, *, verify_locally: bool = False,
+        build_max_tokens: int | None = None, token_price_per_million: float | None = None,
     ) -> str:
         source = self.store.run(source_id)
         if source["revision"] != revision:
@@ -201,14 +198,10 @@ class Service:
         if not self.can_build(source, board):
             raise ValueError("请先生成并审阅技术报告，完整流程还需确认设计规格和任务计划。")
         directory = str(project_destination(directory))
-        config = configured_model().model_copy(
-            update={
-                "max_calls": BUILD_CALL_LIMIT,
-                "max_tokens": PROJECT_TOKEN_LIMIT,
-                "max_seconds": 3600,
-                "max_output_tokens": 8192,
-            }
-        )
+        config = RunConfig.model_validate({
+            **configured_model().model_dump(), "max_output_tokens": 8192,
+            "build_max_tokens": build_max_tokens, "token_price_per_million": token_price_per_million,
+        })
         board.project_build = ProjectBuild(
             source_run_id=source_id,
             source_revision=revision,
@@ -238,7 +231,7 @@ class Service:
             f"## {title}\n{body}" for title, body in board.technical_report.sections.items()
         )
         config = configured_model().model_copy(update={
-            "workflow_mode": "planning", "max_calls": 100, "max_tokens": 800_000,
+            "workflow_mode": "planning",
             "max_output_tokens": 8192,
         })
         return self.create(text, config, name=f"{source['name'][:45]}－任务编排")
@@ -273,7 +266,7 @@ class Service:
         if build:
             roles = ["tech", "devil"]
             stages = ["构建澄清", "文件规划与生成", "独立审查", "验收与修复"]
-            initial = BUILD_CALL_LIMIT
+            initial = config.build_max_calls
         else:
             roles = list(ROLE_NAMES)
             stages = ["问题定义与方案论证", "评分与签署", "需求和设计规格", "技术报告与任务编排"]
@@ -281,10 +274,8 @@ class Service:
                 stages = stages[:2] + ["需求与技术报告", "确认设计规格"]
             if config.workflow_mode == "planning":
                 stages = ["导入并确认设计规格", "任务拆解与评审", "执行编排"]
-            initial = config.max_calls if run_id or "max_calls" in config.model_fields_set else FULL_BUDGET["max_calls"]
-        automatic = config.auto_expand_budget
-        if automatic is None:
-            automatic = config.mode != "mock" and (build or not config.uses_funnel)
+            initial = config.max_calls
+        automatic = config.auto_expand_budget is True
         draft = resolve_model(config, "DRAFT").name
         review = resolve_model(config, "REVIEW").name
         code = resolve_model(config, "CODE").name
@@ -292,7 +283,7 @@ class Service:
         if build:
             models = {"tech": " / ".join(dict.fromkeys([draft, code])), "devil": review}
         return {"stages": stages, "roles": roles, "models": models,
-                "initial_calls": initial, "max_calls": MAX_MODEL_CALLS if automatic else initial}
+                "initial_calls": initial, "max_calls": MAX_MODEL_CALLS if automatic and initial and not build else initial}
 
     def run_metrics(self, run_id: str) -> dict:
         board = self.store.board(run_id)
@@ -321,7 +312,12 @@ class Service:
         hits = sum(s["cached_tokens"] for s in stages.values())
         return {
             "prompt_cache_hit_rate": hits / inputs if inputs else 0.0,
-            "budget": config.model_dump(include={*FULL_BUDGET, "stage_budgets", "max_seconds", "max_output_tokens"}),
+            "budget": config.model_dump(include={
+                *FULL_BUDGET, "stage_budgets", "max_seconds", "max_output_tokens",
+                "build_max_calls", "build_max_tokens", "token_price_per_million",
+            }),
+            "estimated_cost_cny": (sum(s["tokens"] for s in stages.values()) * config.token_price_per_million
+                                   / 1_000_000 if config.token_price_per_million else None),
             "estimated": config.mode == "mock", "stages": stages,
             "roles": self.store.stage_metrics(run_id, by_role=True),
             "totals": {key: sum(s[key] for s in stages.values())
@@ -335,7 +331,12 @@ class Service:
         }
 
     def config(self, run_id: str) -> RunConfig:
-        return RunConfig.model_validate_json(self.store.run(run_id)["config"])
+        raw = json.loads(self.store.run(run_id)["config"])
+        # Before optional ceilings, null build fields meant the fixed build allowance.
+        if "budget_version" not in raw:
+            for key, value in BUILD_BUDGET.items():
+                raw["build_" + key] = raw.get("build_" + key) or value
+        return RunConfig.model_validate(raw)
 
     @staticmethod
     def graph_config(run_id: str, config: RunConfig) -> dict:
@@ -455,13 +456,18 @@ class Service:
     def resumable_pause(run: dict, board: Blackboard, config: RunConfig) -> DeliberationPause | None:
         if run["status"] != "partial":
             return None
+        def scoped(pause):
+            if board.project_build and pause.kind in {"tokens", "calls"} and not pause.phase:
+                return pause.model_copy(update={"build": True})
+            return pause
+
         if board.budget_pause:
-            return board.budget_pause
+            return scoped(board.budget_pause)
         verdict = board.deliberation.convergence if board.deliberation else None
         if board.deliberation and (not verdict or verdict.status != "BUDGET_EXHAUSTED"):
             return None
         if board.deliberation and board.deliberation.pause:
-            return board.deliberation.pause
+            return scoped(board.deliberation.pause)
         # Historical runs recorded the stop cause only in the blackboard message.
         for phase, limit in config.stage_budgets.items():
             if limit.max_tokens is not None and board.stop_reason == f"{PHASE_LABELS[phase]}阶段剩余 Token 预算不足。":
@@ -474,7 +480,7 @@ class Service:
             "剩余 Token 预算不足以启动下一次请求。": "tokens",
             "已达到协商轮次上限。": "rounds",
         }.get(board.stop_reason)
-        return DeliberationPause(kind=kind) if kind and (kind != "rounds" or board.deliberation) else None
+        return scoped(DeliberationPause(kind=kind)) if kind and (kind != "rounds" or board.deliberation) else None
 
     @staticmethod
     def resumable_token_phase(run: dict, board: Blackboard, config: RunConfig) -> BudgetPhase | None:
@@ -488,8 +494,13 @@ class Service:
     @staticmethod
     def resume_bounds(pause: DeliberationPause, config: RunConfig) -> tuple[int, int | None]:
         field = Service.limit_field(pause)
+        if pause.build:
+            return getattr(config, "build_" + field) or BUILD_BUDGET[field], None
         if pause.phase:
-            return getattr(config.stage_budgets[pause.phase], field), getattr(config, field)
+            maximum = getattr(config, field)
+            if maximum is None and pause.kind == "calls":
+                maximum = MAX_MODEL_CALLS
+            return getattr(config.stage_budgets[pause.phase], field), maximum
         maximum = next(
             (item.le for item in RunConfig.model_fields[field].metadata if hasattr(item, "le")), None,
         )
@@ -504,9 +515,11 @@ class Service:
         data = config.model_dump()
         if pause.phase:
             data["stage_budgets"][pause.phase][field] = new_limit
+            if pause.kind == "tokens":
+                data["stage_budgets"][pause.phase]["use_unspent_tokens"] = False
         else:
-            data[field] = new_limit
-        scope = PHASE_LABELS[pause.phase] if pause.phase else "任务"
+            data["build_" + field if pause.build else field] = new_limit
+        scope = PHASE_LABELS[pause.phase] if pause.phase else "构建" if pause.build else "任务"
         label = {"tokens": "Token", "calls": "请求次数", "seconds": "运行秒数", "rounds": "协商轮次"}[pause.kind]
         return RunConfig.model_validate(data), f"{scope}{label}上限由 {old_limit:,} 调整为 {new_limit:,}，已用量保留。"
 
@@ -516,9 +529,7 @@ class Service:
         if options.get("chat") is None:
             options.pop("chat", None)
         config = self.config(run_id)
-        automatic = config.auto_expand_budget
-        if automatic is None:
-            automatic = config.mode != "mock"
+        automatic = config.auto_expand_budget is True
         unchanged = 0
         previous_calls = sum(call["status"] == "ok" for call in self.store.call_log(run_id))
         # Historical budget pauses can be resumed through the same entry point.
@@ -563,12 +574,14 @@ class Service:
             answer = None
 
     def automatic_budget_options(self, row: dict, pause: DeliberationPause, config: RunConfig) -> dict:
+        if pause.build and config.auto_expand_budget is not True:
+            return {}
         old, maximum = self.resume_bounds(pause, config)
         if maximum is not None and old >= maximum:
             if pause.phase:
                 task_pause = DeliberationPause(kind=pause.kind)
                 task_old, task_maximum = self.resume_bounds(task_pause, config)
-                if task_maximum is None or task_old < task_maximum:
+                if task_old is not None and (task_maximum is None or task_old < task_maximum):
                     target = task_old + max(8, task_old // 2)
                     if task_maximum is not None:
                         target = min(target, task_maximum)
@@ -628,7 +641,7 @@ class Service:
                         raise ValueError("图执行步数停机可直接从检查点继续。")
                 elif resume_limit is not None:
                     config, budget_note = self.extend_budget(pause, config, resume_limit)
-                elif not (pause.kind == "tokens" and pause.phase) and not (
+                elif not (pause.kind == "tokens" and (pause.phase or row["stage"] in {"plan_review", "plan_repair"})) and not (
                     pause.kind == "rounds" and config.max_negotiation_rounds > saved.deliberation.negotiation_round
                 ):
                     raise ValueError("请提高触发停机的上限后继续。")
@@ -660,12 +673,6 @@ class Service:
                 "queued", "waiting_input", "failed", "interrupted",
             }:
                 raise ValueError("该运行已结束。")
-            if (
-                config.max_tokens == 650_000
-                and self.store.board(run_id, row["revision"]).project_build
-            ):
-                # Older build tasks keep their recorded usage and can finish with the new limit.
-                config = config.model_copy(update={"max_tokens": PROJECT_TOKEN_LIMIT})
             if demo and config.mode != "mock" and not config.evaluation_only:
                 raise ValueError("演示决策仅用于模拟模式。")
             runner = ModelRunner(

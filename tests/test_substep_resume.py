@@ -2,7 +2,7 @@ import pytest
 
 from integration import models
 from integration.mock import mock_reply
-from integration.schemas import MAX_MODEL_CALLS, ROLES, RunConfig
+from integration.schemas import ROLES, RunConfig
 from integration.service import Service
 
 
@@ -52,5 +52,5 @@ def test_estimates_follow_active_limits(tmp_path):
     assert set(preview["models"]) == set(ROLES)
     build = service.estimate_stage_cost(key, "build", config=RunConfig(mode="api", model="local"))
     assert build["models"] == {"tech": "local", "devil": "local"}
-    assert build["initial_calls"] == 80 and build["max_calls"] == MAX_MODEL_CALLS
+    assert build["initial_calls"] is None and build["max_calls"] is None
     assert service.store.call_log(key) == []

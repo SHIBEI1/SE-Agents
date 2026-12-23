@@ -90,11 +90,15 @@ def _telemetry(store, run, board, config, live):
     )
     st.caption("当前会话预算 · 模型用量按已返回计量统计，复用本地结果不重复计费")
     for label, used, limit in [
-        ("请求", count, config.max_calls),
-        ("Token", tokens, config.max_tokens),
+        ("请求", count, config.build_max_calls if board.project_build else config.max_calls),
+        ("Token", tokens, config.build_max_tokens if board.project_build else config.max_tokens),
         ("秒", int(seconds), config.max_seconds),
     ]:
-        st.progress(min(1.0, used / limit), text=f"{label}  {used:,} / {limit:,}")
+        if limit is not None:
+            st.progress(min(1.0, used / limit), text=f"{label}  {used:,} / {limit:,}")
+    if config.token_price_per_million:
+        cost = tokens * config.token_price_per_million / 1_000_000
+        st.caption(f"按已返回用量估算 {cost:.4f} 元，每百万 Token {config.token_price_per_million:g} 元。")
     if board.project_build:
         render_build_monitor(store, run, board, live=live, telemetry=False)
     st.markdown("**阶段分布**")
@@ -113,7 +117,7 @@ def _resume(service, run, pause, config, actions):
         if st.button("从检查点继续", key=key):
             actions["budget"](run["id"], run["revision"])
         return
-    if config.auto_expand_budget is not False and pause.kind in {"calls", "tokens", "seconds"}:
+    if config.auto_expand_budget is True and pause.kind in {"calls", "tokens", "seconds"}:
         if st.button("自动调整预算并继续", key=key):
             actions["resume"](run["id"])
         return
@@ -124,7 +128,7 @@ def _resume(service, run, pause, config, actions):
     label = {"calls": "请求次数", "seconds": "运行秒数", "tokens": "Token", "rounds": "协商轮次"}[
         pause.kind
     ]
-    scope = pause.phase or "任务"
+    scope = pause.phase or ("构建" if pause.build else "任务")
     value = old + (50000 if pause.kind == "tokens" else 1)
     limit = st.number_input(
         f"{scope} · {label}新上限（原 {old}）",

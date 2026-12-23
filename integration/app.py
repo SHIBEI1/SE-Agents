@@ -16,7 +16,7 @@ from assignment1.discussion_ui import render_discussion
 from assignment3.observability.panel_ui import render_panel
 from dotenv import load_dotenv
 
-from integration.budgets import FULL_BUDGET, PHASE_LABELS
+from integration.budgets import PHASE_LABELS, optional_limits
 from integration.demo_sessions import load_demo_sessions
 from integration.engineering_ui import render_engineering
 from integration.human import APPROVAL_QUESTIONS, DEVELOPMENT_QUESTIONS, validate_answer
@@ -333,8 +333,22 @@ def show_cost(estimate):
     st.markdown("**模型用量核对**")
     st.caption(" → ".join(estimate["stages"]))
     st.write(" · ".join(f"{ROLE_NAMES[r]}（{estimate['models'][r]}）" for r in estimate["roles"]))
-    st.caption(f"初始上限 {estimate['initial_calls']} 次，含自动扩容最多 {estimate['max_calls']} 次。"
-               "按实际请求和服务商计价收费。")
+    st.caption("默认不设累计请求、Token 或运行时间上限。按服务商实际用量计费。")
+
+
+def budget_inputs(scope):
+    with st.container():
+        st.markdown("**可选用量限制与费用估算**")
+        st.caption("各项填 0 表示不启用。规划和构建分别计量。请使用所有模型中最高的输入或输出单价。")
+        tokens = st.number_input("累计 Token 上限", min_value=0, value=0, key=f"{scope}-tokens")
+        price = st.number_input("每百万 Token 估算单价（元）", min_value=0.0, value=0.0,
+                                format="%.4f", key=f"{scope}-price")
+        amount = st.number_input("估算费用上限（元）", min_value=0.0, value=0.0, key=f"{scope}-amount")
+        st.caption("费用按填写的单价折算为 Token 上限，与直接设置的上限取较小值。实际账单以服务商为准。")
+        limits = optional_limits(tokens, price, amount)
+        if limits["max_tokens"]:
+            st.caption(f"本次累计上限为 {limits['max_tokens']:,} Token，达到后暂停并保存进度。")
+        return limits
 
 
 def _workflow_entry():
@@ -379,12 +393,13 @@ def new_chat(
             "workflow_mode": "planning" if mode == "planning" else "full",
             "stop_after_design": mode == "design", "max_parallel_tasks": parallel,
             "deliberation_tier": st.session_state.get("tier", "auto"),
-            "chat_mode": True, **FULL_BUDGET, "max_output_tokens": 8192,
+            "chat_mode": True, **budget_inputs("new"), "max_output_tokens": 8192,
             "autonomous_intake": bool(autonomous_intake),
             "human_funnel": bool(human_funnel),
             "condition_attestation": bool(condition_attestation),
         })
     except ValueError as exc:
+        config = None
         model_error = str(exc)
     render_welcome_hero(config.model if config else None)
     if model_error:
@@ -1049,7 +1064,7 @@ if config.mode != "mock" and (pause := service.resumable_pause(run, board, confi
         if pause.kind == "graph_steps":
             if st.button("从检查点继续", key=f"resume-graph-{run_id}"):
                 schedule_budget_resume(run_id, run["revision"])
-        elif config.auto_expand_budget is not False:
+        elif config.auto_expand_budget is True:
             st.caption("请求次数、Token 和运行时间额度会自动调整。协商轮次和停滞检查仍然生效。")
             if pause.kind in {"calls", "tokens", "seconds"} and st.button(
                 "从保存的进度继续", key=f"auto-resume-{run_id}",
@@ -1057,6 +1072,9 @@ if config.mode != "mock" and (pause := service.resumable_pause(run, board, confi
                 schedule(run_id)
         else:
             limit, maximum = service.resume_bounds(pause, config)
+            if pause.kind == "tokens" and run["stage"] in {"plan_review", "plan_repair"}:
+                if st.button("按原预算重新核对计划", key=f"retry-plan-budget-{run_id}"):
+                    schedule_budget_resume(run_id, run["revision"])
             if pause.kind == "tokens" and pause.phase:
                 used = service.store.stage_token_usage(run_id, pause.phase)
                 st.caption(f"{PHASE_LABELS[pause.phase]}阶段已占用 {used:,} / {limit:,} Token。")
@@ -1064,7 +1082,7 @@ if config.mode != "mock" and (pause := service.resumable_pause(run, board, confi
                     schedule_budget_resume(run_id, run["revision"])
             if maximum is None or limit < maximum:
                 labels = {"tokens": "Token", "calls": "请求次数", "seconds": "运行秒数", "rounds": "协商轮次"}
-                scope = PHASE_LABELS[pause.phase] if pause.phase else "任务"
+                scope = PHASE_LABELS[pause.phase] if pause.phase else "构建" if pause.build else "任务"
                 suggested = limit + (50_000 if pause.kind == "tokens" else 1)
                 if maximum is not None:
                     suggested = min(suggested, maximum)
@@ -1074,6 +1092,8 @@ if config.mode != "mock" and (pause := service.resumable_pause(run, board, confi
                         max_value=maximum, value=suggested, step=1,
                     )
                     st.caption("已累计的用量和轮次继续计入对应的上限。")
+                    if pause.kind == "tokens" and config.token_price_per_million:
+                        st.caption(f"调整后估算费用上限为 {new_limit * config.token_price_per_million / 1e6:.4f} 元。")
                     if st.form_submit_button("更新上限并继续", type="primary"):
                         schedule_budget_resume(run_id, run["revision"], int(new_limit))
 elif service.can_recover_plan(run, board):
@@ -1249,6 +1269,7 @@ if service.can_build(run, board):
         estimate = None
         try:
             build_config = configured_model()
+            build_limits = budget_inputs(f"build-{run_id}")
             if build_config.mode != "mock":
                 estimate = service.estimate_stage_cost(run_id, "build", config=build_config)
                 show_cost(estimate)
@@ -1265,7 +1286,7 @@ if service.can_build(run, board):
             )
             approved = st.checkbox("我已审阅并确认这版技术方案")
             cost_ok = not estimate or st.checkbox(
-                "确认上述模型用量和调用上限", key=f"usage-{run_id}-{run['revision']}-{build_config.model}",
+                "确认上述模型用量和费用设置", key=f"usage-{run_id}-{run['revision']}-{build_config.model}",
             )
             if st.form_submit_button(
                 "开始构建项目",
@@ -1279,7 +1300,9 @@ if service.can_build(run, board):
                 else:
                     try:
                         build_id = service.create_build(
-                            run_id, run["revision"], directory, verify_locally=verify
+                            run_id, run["revision"], directory, verify_locally=verify,
+                            build_max_tokens=build_limits["max_tokens"],
+                            token_price_per_million=build_limits["token_price_per_million"],
                         )
                     except (ValueError, OSError) as exc:
                         st.error(zh(str(exc)))

@@ -45,6 +45,7 @@ MAX_MODEL_CALLS = 200
 
 
 class StageBudget(Record):
+    use_unspent_tokens: bool = Field(default=False, exclude_if=lambda value: not value)
     max_calls: int | None = Field(default=None, ge=1, le=MAX_MODEL_CALLS)
     max_tokens: int | None = Field(default=None, ge=1)
 
@@ -88,9 +89,11 @@ class RunConfig(Record):
     base_url: str | None = None
     build_max_calls: int | None = Field(default=None, ge=1)
     build_max_tokens: int | None = Field(default=None, ge=1)
-    max_calls: int = Field(default=48, ge=1, le=MAX_MODEL_CALLS)
-    max_tokens: int = Field(default=160_000, ge=1)
-    max_seconds: int = Field(default=1800, ge=1)
+    budget_version: Literal[2] = 2
+    token_price_per_million: float | None = Field(default=None, gt=0, allow_inf_nan=False)
+    max_calls: int | None = Field(default=None, ge=1, le=MAX_MODEL_CALLS)
+    max_tokens: int | None = Field(default=None, ge=1)
+    max_seconds: int | None = Field(default=None, ge=1)
     project_file_timeout_seconds: int = Field(default=180, ge=30, le=600)
     auto_expand_budget: bool | None = None
     practical_review: bool | None = None
@@ -601,6 +604,7 @@ class ConvergenceResult(Record):
 
 
 class DeliberationPause(Record):
+    build: bool = Field(default=False, exclude_if=lambda value: not value)
     kind: Literal["tokens", "calls", "seconds", "rounds", "graph_steps"]
     phase: BudgetPhase | None = None
 

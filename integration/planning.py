@@ -9,7 +9,14 @@ from graphlib import CycleError, TopologicalSorter
 from typing import Annotated, Literal
 
 from orchestrator.quality_checks import metrics, validate_review
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StringConstraints,
+    field_validator,
+    model_validator,
+)
 
 from integration.secret_guard import protected_export
 
@@ -166,6 +173,15 @@ class PlanReview(PlanningRecord):
     score: int | None = Field(default=None, strict=True, ge=0, le=100, exclude_if=lambda v: v is None)
     dimensions: dict[str, Dimension] = Field(default_factory=dict, exclude_if=lambda v: not v)
 
+    @model_validator(mode="before")
+    @classmethod
+    def normalize_dimension_name(cls, value):
+        # Accept only an unambiguous alias. Conflicting scores remain invalid.
+        if isinstance(value, dict) and "score_dimensions" in value and "dimensions" not in value:
+            value = value.copy()
+            value["dimensions"] = value.pop("score_dimensions")
+        return value
+
     def check_quality(self, facts, *, legacy_mock=False):
         if legacy_mock and self.score is None and not self.dimensions:
             return
@@ -187,10 +203,28 @@ class RequirementRepair(PlanningRecord):
 
 
 class TaskRepair(PlanningRecord):
+    test_cases: list[VerificationCase] = Field(default_factory=list, max_length=32)
     id: Reference
     title: Line | None = None
     done_criteria: list[Line] = Field(min_length=1, max_length=16)
     depends_on: list[Reference] | None = None
+
+    @field_validator("test_cases", mode="before")
+    @classmethod
+    def omitted_cases(cls, value):
+        return [] if value is None else value
+
+    def apply_to(self, task: DevelopmentTask) -> DevelopmentTask:
+        if self.id != task.id:
+            raise ValueError("修复任务编号不匹配")
+        unique(self.test_cases, "补丁测试用例")
+        cases = {case.id: case for case in task.test_cases}
+        for case in self.test_cases:
+            if case.id in cases and cases[case.id].acceptance_id != case.acceptance_id:
+                raise ValueError(f"{case.id} 不可改绑验收编号")
+            cases[case.id] = case
+        update = self.model_dump(exclude={"id", "test_cases"}, exclude_none=True)
+        return task.model_copy(deep=True, update={**update, "test_cases": list(cases.values())})
 
 
 class ReportRepair(PlanningRecord):
@@ -461,7 +495,8 @@ def validate_plan(plan: DevelopmentPlan, spec: DesignSpecification) -> None:
         for case in task.test_cases:
             if (case.acceptance_id not in expected or task.kind not in {"test", "human"}
                     or weak_acceptance(case.then)):
-                raise ValueError(f"{case.id} 测试用例无效或验收引用错误")
+                raise ValueError(f"{case.id} 测试用例无效或验收引用错误，任务 {task.id} 须为 test/human，"
+                                 f"acceptance_id 须从 {expected} 选择，then 须写可观察结果")
         if any(not set(modules[key].requirement_ids).intersection(task.requirement_ids)
                for key in task.module_ids):
             raise ValueError(f"{task.id} 的模块与需求追溯不一致。")

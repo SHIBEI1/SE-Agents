@@ -51,7 +51,7 @@ def test_stage_token_budget_can_block_while_global_budget_remains(tmp_path):
 def test_stage_token_resume_preserves_usage_and_terminal_snapshots(tmp_path):
     service = Service(tmp_path)
     identifier, first = start(
-        service, concurrency=1, stage_budgets={"problem": StageBudget(max_tokens=9_600)},
+        service, concurrency=1, max_tokens=800_000, stage_budgets={"problem": StageBudget(max_tokens=9_600)},
     )
     assert first["status"] == "partial"
     original_config = service.config(identifier)

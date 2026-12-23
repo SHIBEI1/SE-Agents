@@ -9,7 +9,6 @@ from tempfile import TemporaryDirectory
 
 from dotenv import load_dotenv
 
-from integration.budgets import FULL_BUDGET
 from integration.models import configured_model
 from integration.reporting import export_json, export_markdown
 from integration.schemas import Frame, RunConfig
@@ -128,6 +127,7 @@ def main() -> None:
     commands = parser.add_subparsers(dest="command", required=True)
     start = commands.add_parser("start", help="读取软件想法并使用真实模型生成技术报告")
     start.add_argument("file", type=Path)
+    start.add_argument("--max-tokens", type=int, help="可选累计 Token 上限，默认不限")
     start.add_argument("--tier", choices=["auto", "direct", "modular", "deliberate"], default="auto")
     start.add_argument("--workflow", choices=["full", "planning", "legacy"], default="full")
     start.add_argument("--max-parallel", type=int, choices=range(1, 5), default=2)
@@ -181,9 +181,11 @@ def main() -> None:
             return
         service = Service(args.data_dir)
         if args.command == "start":
+            if args.max_tokens is not None and args.max_tokens < 1:
+                raise ValueError("Token 上限须为正整数")
             config = configured_model().model_copy(update={
                 "workflow_mode": args.workflow, "deliberation_tier": args.tier, "max_parallel_tasks": args.max_parallel,
-                "chat_mode": args.workflow == "full", **FULL_BUDGET, "max_output_tokens": 8192,
+                "chat_mode": args.workflow == "full", "max_tokens": args.max_tokens, "max_output_tokens": 8192,
                 "autonomous_intake": args.workflow == "full" and not args.no_autonomous_intake,
                 "human_funnel": args.workflow == "full" and not args.no_human_funnel,
                 "condition_attestation": (

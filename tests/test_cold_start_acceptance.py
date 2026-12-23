@@ -185,7 +185,8 @@ def test_browser_fallback_diagnostics(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("persistent", [True, False])
-def test_restart_reauth_does_not_replay_business_write(tmp_path, persistent):
+@pytest.mark.parametrize("endpoint", ["/api/login", "/api/sessions"])
+def test_restart_reauth_does_not_replay_business_write(tmp_path, persistent, endpoint):
     app = """
 import os, sqlite3
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -203,6 +204,12 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.end_headers()
     def do_GET(self):
+        if self.path == "/home":
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.end_headers()
+            self.wfile.write(b"<main>Home</main>")
+            return
         if not authenticated:
             self.send_response(302)
             self.send_header("Location", "/login?return=/")
@@ -216,14 +223,53 @@ HTTPServer((os.environ["HOST"], int(os.environ["PORT"])), Handler).serve_forever
     files = {"app.py": app.replace("PERSIST", str(persistent)),
              "test_app.py": "import unittest\nclass Case(unittest.TestCase):\n def test_one(self): self.assertTrue(1)"}
     plan = RuntimeAcceptance(runtime="python", surface="api", entry="app.py", tests=["test_app.py"], checks=[
-        {"label": "登录", "method": "POST", "path": "/api/login"},
+        {"label": "登录", "method": "POST", "path": endpoint},
         {"label": "新增", "method": "POST", "path": "/add"},
-        {"label": "查询", "path": "/", "fields": {"count": 1}}])
+        {"label": "查询", "path": "/", "fields": {"count": 1}},
+        {"label": "首页", "path": "/home", "html": "Home"}])
+    files["app.py"] = files["app.py"].replace("/api/login", endpoint)
     service = Service(tmp_path)
     config = RunConfig()
     outcome = verify_project(ModelRunner(service.store, service.create("重登", config), config), files, plan, True)
     assert outcome.status == outcome.persistence_check["status"] == ("passed" if persistent else "failed")
+    assert outcome.persistence_check["label"] == "查询"
     assert outcome.output.count("通过：登录") == 2
     assert outcome.output.count("通过：新增") == 1
     if persistent:
         assert outcome.persistence_check["reauthenticated"]
+
+
+def test_cold_start_when_temp_falls_back_to_workspace(tmp_path, monkeypatch):
+    from assignment3.acceptance import cold_start_directory
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    monkeypatch.chdir(workspace)
+    monkeypatch.setattr(tempfile, "tempdir", str(workspace))
+    monkeypatch.setattr(Path, "home", lambda: workspace)
+    with cold_start_directory() as directory:
+        assert Path(directory).parent == tmp_path
+    assert not Path(directory).exists()
+
+
+def test_caught_sqlite_thread_error_reaches_repair_log(tmp_path):
+    (tmp_path / "test_db.py").write_text("""
+import unittest, sqlite3, threading
+class Example(unittest.TestCase):
+    def test_login(self):
+        db = sqlite3.connect(":memory:")
+        def request():
+            try:
+                db.execute("SELECT 1")
+            except sqlite3.DatabaseError:
+                pass
+        worker = threading.Thread(target=request)
+        worker.start()
+        worker.join()
+        db.close()
+        self.fail("DB_ERROR")
+""", encoding="utf8")
+    result = subprocess.run([sys.executable, "-I", "-S", "-c", PYTHON_TESTS, "test_db.py"],
+                            cwd=tmp_path, capture_output=True, timeout=10)
+    assert result.returncode == 1
+    assert b"SQLite objects created in a thread" in result.stdout and b"test_db.py" in result.stdout

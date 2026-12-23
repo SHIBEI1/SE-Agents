@@ -166,10 +166,8 @@ def main() -> None:
         "condition_attestation": True,
         "max_parallel_tasks": 2,
         "chat_mode": False,
-        "max_calls": 200,
-        "max_tokens": 3_000_000,
         "max_output_tokens": 8192,
-        "auto_expand_budget": True,
+        "auto_expand_budget": False,
     })
 
     service = Service(DATA_DIR)
@@ -203,20 +201,6 @@ def main() -> None:
         )
 
         if request is None:
-            if status in {"complete", "partial", "failed", "cancelled"}:
-                break
-            board = service.store.board(run_id)
-            pause = service.resumable_pause(row, board, config)
-            if pause:
-                try:
-                    _, maximum = service.resume_bounds(pause, config)
-                    new_limit = maximum if maximum else 6_000_000
-                    config, _note = service.extend_budget(pause, config, new_limit)
-                    print(f"     预算停机，自动放宽到 {new_limit}", flush=True)
-                    row = service.execute(run_id, budget_revision=row["revision"])
-                    continue
-                except Exception as exc:  # noqa: BLE001
-                    print(f"     无法放宽：{exc}", flush=True)
             break
 
         kind = request["kind"]

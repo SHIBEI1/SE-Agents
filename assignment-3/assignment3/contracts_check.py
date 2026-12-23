@@ -119,7 +119,7 @@ def check_imports(path, folder, modules, names, paths, report):
             module = (node.module or "").replace(".", "/")
             bases = [posixpath.join(folder, "../" * (node.level - 1))] if node.level else ["", folder]
             stem = [posixpath.normpath(posixpath.join(base, module)) for base in bases]
-            target = next((m + suffix for m in stem for suffix in (".py", "/__init__.py")
+            target = next((m + suffix for m in stem for suffix in ("/__init__.py", ".py")
                            if m + suffix in names), None)
             if not target or "*" in names[target]:
                 continue

@@ -59,3 +59,33 @@ def test_prefix_guard_and_migration(tmp_path):
     metrics = Service(tmp_path).run_metrics(run)
     assert metrics["totals"]["cached_tokens"] == 60
     assert metrics["prompt_cache_hit_rate"] == 0.3
+
+
+def test_large_plan_repair_keeps_evidence_and_original(tmp_path, monkeypatch):
+    from integration.planning import PlanRepair
+
+    service = Service(tmp_path)
+    config = RunConfig(max_context_tokens=48000)
+    run = service.create("会议室修复", config)
+    service.store.begin(run)
+    runner = ModelRunner(service.store, run, config)
+    source = {
+        "规格": {"requirements": [{"id": "R1", "acceptance": "需" * 2000}]},
+        "任务计划": {"tasks": ["原" * 7000]},
+        "重大评审问题": ["核对接口与集成契约"],
+        "已有技术报告": {"背景": "长" * 46000, "接口与集成契约": "完整原文"},
+        "硬约束原文": "不可重复预约",
+    }
+    source["需求基线"] = source["规格"]["requirements"]
+
+    def reply(phase, role, payload):
+        for key in ("规格", "任务计划", "重大评审问题", "硬约束原文"):
+            assert payload[key] == source[key]
+        assert payload["已有技术报告"] == {"接口与集成契约": "完整原文"}
+        return {"summary": "已核对"}
+
+    monkeypatch.setattr("integration.models.mock_reply", reply)
+    runner.run("plan_repair", "tech", source, PlanRepair)
+    assert len(source["已有技术报告"]) == 2 and source["需求基线"]
+    with pytest.raises(ContextBudgetExceeded):
+        runner.run("plan_repair", "tech", {**source, "任务计划": "大" * 50000}, PlanRepair)

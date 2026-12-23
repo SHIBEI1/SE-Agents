@@ -213,3 +213,32 @@ def test_noncritical_condition_goes_through_original_confirmation(tmp_path, monk
     assert funnel.state(board).spec_status == "FROZEN_WITH_NOTES"
     assert board.engineering.design.decision_context.verification_conditions["Q"] == "缓存实现待评估"
     assert not any(d.kind == "condition_attest" for d in board.decisions)
+
+
+def test_task_acceptance_rebinding_preserves_misplaced_cases(tmp_path, monkeypatch):
+    from assignment1 import scope_repair
+
+    def provider(task, role, payload):
+        data = mock_reply(task, role, payload)
+        if task == "task_decompose":
+            code, test = data["tasks"]
+            code["acceptance_ids"] = ["AC-" + code["requirement_ids"][0]]
+            code["test_cases"] = [test["test_cases"].pop()]
+        return data
+
+    monkeypatch.setattr(models, "mock_reply", provider)
+    service, run = start(tmp_path)
+    to_scope(service, run)
+    assert answer(service, run, choice="accept")["stage"] == "plan_confirm"
+    board = service.store.board(run)
+    plan = board.engineering.plan
+    code, test = plan.tasks
+    assert code.acceptance_ids == ["AC-" + ref for ref in code.requirement_ids]
+    assert not code.test_cases
+    assert {c.acceptance_id for c in test.test_cases} == set(code.acceptance_ids)
+    assert any(r["action"] == "move_case" for r in funnel.state(board).repairs)
+    assert scope_repair.clean_plan(board, plan, service.config(run)) == plan
+    code.test_cases = [test.test_cases.pop()]
+    plan.tasks.append(test.model_copy(update={"id": "second"}))
+    with pytest.raises(ValueError, match="唯一的验收任务"):
+        scope_repair.clean_plan(board, plan, service.config(run))

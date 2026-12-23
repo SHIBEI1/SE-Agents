@@ -15,7 +15,12 @@ from integration import prompts
 from integration.budgets import TASK_PHASE
 from integration.context_budget import ContextBudgetExceeded as ContextBudgetExceeded
 from integration.context_budget import ModelError as ModelError
-from integration.context_budget import compact_board_context, prepare_input
+from integration.context_budget import (
+    compact_board_context,
+    compact_plan_repair,
+    estimate_tokens,
+    prepare_input,
+)
 from integration.mock import mock_reply
 from integration.model_routes import group_for, resolve_model
 from integration.presentation import STAGES
@@ -295,18 +300,28 @@ class ModelRunner:
         output_limit = self.config.max_output_tokens
         if local:
             output_limit = min(output_limit, 2048)
+        if phase == "plan_review":
+            output_limit = min(output_limit, 2048)
         if phase == "project_patch":
             output_limit = min(output_limit, 3072)
         if phase == "project_test_outline":
             output_limit = min(output_limit, 4096)
         elif phase == "project_test_case":
             output_limit = min(output_limit, 2048)
-        if phase == "review_revision" and self.config.stage_budgets.get("negotiation"):
+        if phase == "review_revision" and self.config.workflow_mode == "full" and self.config.deliberation_mode == "complete":
             output_limit = min(output_limit, 3072, 1024 + 512 * len(payload.get("required_issue_ids", ())))
         if first_attempt >= attempt_limit and phase == "signoff" and last_diagnostic:
             raise ModelInvalidOutput(f"{task_label}已停止重复校验：{last_diagnostic}")
         for attempt in range(first_attempt, attempt_limit):
-            outgoing, content = prepare_input(system, payload, repair, self.config.max_context_tokens)
+            limit = self.config.max_context_tokens
+            request_payload = payload
+            if phase in {"plan_repair", "plan_review"}:
+                # Repeated reviews need the entire plan, not the entire upstream discussion.
+                available = min(limit - estimate_tokens(system + repair) - 1,
+                                12500 if phase == "plan_review" else 24000)
+                if estimate_tokens(payload) > available:
+                    request_payload = compact_plan_repair(payload, available)
+            outgoing, content = prepare_input(system, request_payload, repair, limit)
             provider = self.config.mode if route.deepseek or self.config.mode == "mock" else "api"
             request_estimate = estimate_input_tokens(system, content, provider=provider) + output_limit
             if local and request_estimate > self.config.scope_patch_tokens:

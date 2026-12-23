@@ -1150,11 +1150,14 @@ class Workshop:
                 payload["质量指标"] = facts
                 payload["评分要求"] = "返回总分 score 和 dimensions 各项分数与问题，键为 coverage, granularity, description, acceptance, duplication"
             if engineering.plan_repair_snapshot == self.plan_repair_snapshot(engineering):
-                repair_note = next((item.reason for item in reversed(board.decisions)
-                                    if item.kind == "plan_repair"
-                                    and item.value.get("snapshot") == engineering.plan_repair_snapshot), None)
-                if repair_note:
-                    payload["自动修复说明"] = repair_note
+                previous = next((item for item in reversed(board.decisions)
+                                 if item.kind == "plan_repair"
+                                 and item.value.get("snapshot") == engineering.plan_repair_snapshot), None)
+                if previous:
+                    payload["自动修复说明"] = previous.reason
+                    if previous.value.get("review_before"):
+                        payload["相关评审意见"] = previous.value["review_before"]
+                        payload["实际修改任务"] = previous.value["tasks"]
             if board.technical_report and engineering.design_approval is None:
                 payload["已同步的技术报告"] = board.technical_report.sections
             if action == "recheck":
@@ -1222,9 +1225,21 @@ class Workshop:
         findings = [item.model_dump() for item in engineering.plan_review.findings if item.severity == "major"]
         source = context(board)
         source.pop("已确认需求规格", None)
+        review = engineering.plan_review
+        # A score-only block plus task-specific suggestions can use a local patch.
+        targets = {f.task_id for f in review.findings if f.task_id}
+        local_only = bool(targets and all(
+            not f.upstream_conflict and (
+                (f.task_id and f.severity == "minor") or (not f.task_id and f.issue.startswith("五维评审 "))
+            )
+            for f in review.findings
+        ) and review.score is not None and review.score < 90)
 
         def apply(repair, target):
             target_engineering = target.engineering
+            if local_only and (repair.requirements or repair.report_edits
+                               or any(t.id not in targets for t in repair.tasks)):
+                raise ValueError("局部评审只允许修改本轮指出的任务")
             unique(repair.requirements, "修复需求")
             originals = {item.id: item for item in design.requirements}
             changes = {}
@@ -1275,7 +1290,7 @@ class Workshop:
                 raise ValueError("只能修复已有任务。")
             target_engineering.plan = plan.model_copy(deep=True, update={
                 "tasks": [
-                    item.model_copy(update=edits[item.id].model_dump(exclude={"id"}, exclude_none=True))
+                    edits[item.id].apply_to(item)
                     if item.id in edits else item.model_copy(deep=True) for item in plan.tasks
                 ],
             })
@@ -1290,7 +1305,7 @@ class Workshop:
                 for edit in repair.report_edits:
                     original = report.sections.get(edit.section, "")
                     if original.count(edit.before) != 1 or sections[edit.section].count(edit.before) != 1:
-                        raise ValueError("报告补丁需引用当前章节中唯一且未被覆盖的原文。")
+                        raise ValueError(f"报告补丁需引用当前章节中唯一且未被覆盖的原文。请核对 {edit.section} 中的 {edit.before[:120]}")
                     sections[edit.section] = sections[edit.section].replace(edit.before, edit.after, 1)
                 if sections != report.sections:
                     stale = changes or sections.get("需求与测试追踪") != report.sections.get("需求与测试追踪")
@@ -1299,25 +1314,44 @@ class Workshop:
                     })
                     if changes:
                         for task in target_engineering.plan.tasks:
-                            task.test_cases = [c for c in task.test_cases
-                                               if c.acceptance_id not in {"AC-" + ref for ref in changes}]
+                            refreshed = {c.id for c in edits[task.id].test_cases} if task.id in edits else set()
+                            task.test_cases = [c for c in task.test_cases if c.id in refreshed
+                                               or c.acceptance_id not in {"AC-" + ref for ref in changes}]
                     target_engineering.design_approval = None
             if funnel.state(target):
                 scope_repair.validate_outputs(target, with_plan=True)
             return target
 
-        try:
-            repair = self.model.run(
-                phase, "tech",
-                {**source, "规格": design.model_dump(), "任务计划": plan.model_dump(),
+        if local_only:
+            related = {ref for t in plan.tasks if t.id in targets for ref in t.requirement_ids}
+            source = {
+                "用户原始想法": board.idea,
+                "允许修复的任务": sorted(targets),
+                "用户补充说明": feedback,
+                "修复范围": "仅按本轮具体意见修改列明的任务及用例，不修改规格、报告和其他任务。",
+                "关联需求": [r.model_dump() for r in design.requirements if r.id in related],
+                "任务计划": {"tasks": [
+                    t.model_dump() if t.id in targets else t.model_dump(
+                        include={"id", "title", "depends_on", "requirement_ids", "done_criteria"})
+                    for t in plan.tasks if related.intersection(t.requirement_ids)
+                ]},
+                "相关评审意见": [f.model_dump() for f in review.findings],
+                "各维扣分点": {k: d.issues for k, d in review.dimensions.items()},
+            }
+        else:
+            source = {**source, "规格": design.model_dump(), "任务计划": plan.model_dump(),
                  "重大评审问题": findings,
+                 "相关评审意见": [f.issue for f in engineering.plan_review.findings if f.severity != "major"],
                  **({"各维扣分点": {k: d.issues for k, d in engineering.plan_review.dimensions.items()}}
                     if engineering.plan_review.dimensions else {}),
                  "需求基线": [item.model_dump() for item in requirements.requirements] if requirements else [],
                  "已有技术报告": report.sections if report else {},
                  "用户补充说明": feedback,
                  **(traceability.specification_context(board) if board.deliberation
-                    and board.deliberation.problem else {})},
+                    and board.deliberation.problem else {})}
+        try:
+            repair = self.model.run(
+                phase, "tech", source,
                 PlanRepair, lambda proposal: apply(proposal, board.model_copy(deep=True)),
             )
         except ModelInvalidOutput:
@@ -1349,6 +1383,10 @@ class Workshop:
                     new.id for old, new in zip(plan.tasks, revised.engineering.plan.tasks, strict=True)
                     if old != new
                 ],
+                "review_before": {
+                    "findings": [f.model_dump() for f in review.findings if f.task_id or f.upstream_conflict],
+                    "issues": {k: v.issues for k, v in review.dimensions.items() if v.issues},
+                },
                 "snapshot": new_snapshot,
             },
         ))
@@ -2435,7 +2473,7 @@ class Workshop:
                 assessments.sort(key=lambda item: board.shortlist.index(item.option_id))
             return Scorecard(assessments=assessments)
 
-        if compact and "trade_study" in self.model.config.stage_budgets and not self.model.config.uses_practical_review:
+        if compact and self.model.config.workflow_mode == "full" and self.model.config.deliberation_mode == "complete" and not self.model.config.uses_practical_review:
             # Settle each call's actual usage before reserving the next role's request.
             board.scores = {role: assess(role) for role in ROLES}
         else:
@@ -2763,7 +2801,7 @@ class Workshop:
                 lambda reply: rules.validate_signoff(board, reply),
             )
 
-        if board.deliberation and board.deliberation.problem and "trade_study" in self.model.config.stage_budgets:
+        if board.deliberation and board.deliberation.problem and self.model.config.workflow_mode == "full" and self.model.config.deliberation_mode == "complete":
             board.signoffs = {role: assess(role) for role in ROLES}
         else:
             board.signoffs = self.parallel(assess)
