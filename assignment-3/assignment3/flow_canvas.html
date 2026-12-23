@@ -1,4 +1,24 @@
 <style>
+/* 可观测面板独立主题：石墨底 + 青碧主色，与主界面浅色主题区分。
+   画布在 iframe 中渲染，变量需在本文件内定义，外层主题无法传入。 */
+:root {
+    --se-bg: #10151d;
+    --se-surface: #151b24;
+    --se-surface-2: #1c2534;
+    --se-text: #e8edf4;
+    --se-text-muted: #8b98ab;
+    --se-border: #27303f;
+    --se-border-strong: #3a475c;
+    --se-accent: #2dd4bf;
+    --se-teal: #38bdf8;
+    --se-success: #34d399;
+    --se-warning: #fbbf24;
+    --se-danger: #f87171;
+    --se-grid-dot: #26303f;
+    --se-card-radius: 12px;
+    --se-shadow-sm: 0 2px 8px rgba(0, 0, 0, .35);
+    --se-font-mono: Consolas, ui-monospace, monospace;
+}
 .workflow-canvas {
     --flow-border: var(--se-border, color-mix(in srgb, currentColor 18%, transparent));
     --flow-border-strong: var(--se-border-strong, color-mix(in srgb, currentColor 28%, transparent));

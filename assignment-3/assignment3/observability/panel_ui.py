@@ -12,11 +12,96 @@ from integration.planning import STATUS_NAMES
 from integration.presentation import CALL_STATUS, STAGES, STATUS
 from integration.schemas import ROLE_NAMES
 from integration.secret_guard import redact_secrets
-from integration.ui_theme import render_metric_strip
 
 from .collector import collect_trace
 from .diff import diff_revisions
 from .postmortem import render_postmortem_markdown
+
+# 可观测面板独立深色主题：石墨底 + 青碧主色，与主界面浅色主题区分。
+# 样式只作用于 .st-key-build-panel-body 容器；画布 iframe 的变量在 flow_canvas.html 内定义。
+_PANEL_STYLE = """
+<style>
+.st-key-build-panel-body {
+    --se-bg: #0e1218; --se-surface: #151b24; --se-surface-2: #1a2230;
+    --se-text: #e8edf4; --se-text-muted: #8b98ab;
+    --se-border: #27303f; --se-border-strong: #3a475c;
+    --se-accent: #2dd4bf; --se-teal: #38bdf8;
+    --se-success: #34d399; --se-warning: #fbbf24; --se-danger: #f87171;
+    background: var(--se-bg); color: var(--se-text);
+    border: 1px solid var(--se-border); border-radius: 14px; padding: 14px 18px 18px;
+}
+.st-key-build-panel-body [data-testid="stCaptionContainer"],
+.st-key-build-panel-body [data-testid="stTabs"] button { color: var(--se-text-muted); }
+.st-key-build-panel-body [data-testid="stTabs"] button[aria-selected="true"] { color: var(--se-accent); }
+.st-key-build-panel-body [data-testid="stDataFrame"],
+.st-key-build-panel-body [data-testid="stExpander"] {
+    background: var(--se-surface); border-color: var(--se-border);
+}
+.se-obs-metrics { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; margin: 4px 0 10px; }
+.se-obs-metric {
+    background: var(--se-surface); border: 1px solid var(--se-border);
+    border-left: 3px solid var(--se-accent); border-radius: 10px; padding: 10px 12px;
+}
+.se-obs-metric.sky { border-left-color: var(--se-teal); }
+.se-obs-metric.warn { border-left-color: var(--se-warning); }
+.se-obs-metric .k { font-size: 12px; color: var(--se-text-muted); }
+.se-obs-metric .v { font: 700 22px/1.35 Consolas, ui-monospace, monospace; color: var(--se-text); }
+.se-obs-steps { display: flex; gap: 4px; margin: 2px 0 14px; }
+.se-obs-step {
+    flex: 1; text-align: center; font-size: 12px; color: var(--se-text-muted);
+    border-top: 3px solid var(--se-border); padding-top: 6px;
+}
+.se-obs-step.done { border-top-color: var(--se-success); }
+.se-obs-step.now { border-top-color: var(--se-teal); color: var(--se-teal); font-weight: 600; }
+.se-obs-step.bad { border-top-color: var(--se-danger); color: var(--se-danger); }
+</style>
+"""
+
+# 六阶段展示顺序：把内部细分阶段按关键词归并，未匹配的归入最后一阶段。
+_STAGE_GROUPS = [
+    ("需求录入", ("frame", "problem", "chat")),
+    ("范围澄清", ("cluster", "semantic", "diverge", "synthesize", "select", "funnel",
+                  "supplement", "option", "scope", "proposal")),
+    ("技术设计", ("design", "requirements", "report", "feasibility")),
+    ("实施规划", ("task_", "plan", "orchestrate")),
+    ("验收测试", ("project", "acceptance", "build", "runtime")),
+    ("复核汇总", ("review", "postmortem", "signoff")),
+]
+
+
+def _stage_stepper(run):
+    """顶部六阶段步骤条：已完成、当前、失败分别用成功色、主色、危险色标识。"""
+    stage = run.get("stage") or ""
+    current = len(_STAGE_GROUPS) - 1
+    for index, (_, keywords) in enumerate(_STAGE_GROUPS):
+        if any(keyword in stage for keyword in keywords):
+            current = index
+            break
+    finished = run.get("status") == "completed"
+    failed = run.get("status") == "failed"
+    cells = []
+    for index, (label, _) in enumerate(_STAGE_GROUPS):
+        if failed and index == current:
+            tone = "bad"
+        elif finished or index < current:
+            tone = "done"
+        elif index == current:
+            tone = "now"
+        else:
+            tone = ""
+        cells.append(f'<div class="se-obs-step {tone}">{label}</div>')
+    st.markdown(f'<div class="se-obs-steps">{"".join(cells)}</div>', unsafe_allow_html=True)
+
+
+def _metric_cards(items):
+    """带左色条的指标卡，替代默认指标条以贴合深色面板。"""
+    tones = {"accent": "", "teal": "sky", "warning": "warn"}
+    cells = [
+        f'<div class="se-obs-metric {tones.get(tone, "")}"><div class="k">{label}</div>'
+        f'<div class="v">{value}</div></div>'
+        for label, value, tone in items
+    ]
+    st.markdown(f'<div class="se-obs-metrics">{"".join(cells)}</div>', unsafe_allow_html=True)
 
 
 def _table(rows):
@@ -80,7 +165,7 @@ def _telemetry(store, run, board, config, live):
     count = sum(r["请求"] for r in stages.values())
     tokens = sum(r["Token"] for r in stages.values())
     cached = sum(r["缓存"] for r in stages.values())
-    render_metric_strip(
+    _metric_cards(
         [
             ("累计运行", f"{seconds:.1f}s", "default"),
             ("模型调用", str(count), "accent"),
@@ -332,6 +417,8 @@ def _review(store, run_id):
 
 def render_panel(service, run, board, actions, *, live=False):
     run_id = run["id"]
+    st.markdown(_PANEL_STYLE, unsafe_allow_html=True)
+    _stage_stepper(run)
     tabs = st.tabs(
         ["流程图", "运行观测", "执行交互", "追溯复盘"], key="obs-tabs-" + run_id, on_change="rerun"
     )
