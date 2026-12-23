@@ -54,25 +54,25 @@ def test_snapshot(demo, tmp_path, monkeypatch):
 
 @pytest.mark.parametrize(("winerror", "failures", "expected"), [(32, 2, 3), (32, 8, 5), (5, 1, 1)])
 def test_cold_start_directory_cleanup(monkeypatch, tmp_path, winerror, failures, expected):
-    original = tempfile.TemporaryDirectory.cleanup
+    original = shutil.rmtree
     calls = 0
 
-    def cleanup(directory):
+    def cleanup(path, *args, **kwargs):
         nonlocal calls
         calls += 1
         if calls <= failures:
             error = PermissionError("locked")
             error.winerror = winerror
             raise error
-        original(directory)
+        original(path, *args, **kwargs)
 
     directory = ColdStartDirectory(dir=tmp_path)
-    monkeypatch.setattr(tempfile.TemporaryDirectory, "cleanup", cleanup)
+    monkeypatch.setattr(shutil, "rmtree", cleanup)
     monkeypatch.setattr("assignment3.acceptance.time.sleep", lambda delay: None)
     if failures >= expected:
         with pytest.raises(PermissionError):
             directory.cleanup()
-        original(directory)
+        original(directory.name)
     else:
         directory.cleanup()
     assert calls == expected
@@ -173,6 +173,7 @@ def test_browser_fallback_diagnostics(tmp_path, monkeypatch):
 
     def goto(url):
         callbacks["console"](SimpleNamespace(type="error", text="broken"))
+        callbacks["response"](SimpleNamespace(status=404, url=url + "favicon.ico", request=SimpleNamespace(method="GET")))
         for status in (404, 500):
             callbacks["response"](SimpleNamespace(status=status, url=url, request=SimpleNamespace(method="GET")))
 

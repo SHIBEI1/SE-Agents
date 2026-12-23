@@ -43,6 +43,41 @@ def test_model_adapter_uses_workspace_compatible_endpoint(monkeypatch, tmp_path)
     assert options["base_url"] == "https://example.invalid/v1"
     assert options["model"] == "test-model"
     assert options["response_format"] == {"type": "json_object"}
+    assert options["max_tokens"] == 8192
+
+
+def test_model_adapter_retries_rate_limit_and_json_fence(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("MODEL_API_KEY", "test-credential")
+    monkeypatch.setenv("MODEL_BASE_URL", "https://example.invalid/v1")
+    monkeypatch.setenv("MODEL_NAME", "test-model")
+    monkeypatch.setattr(agent.time, "sleep", lambda _: None)
+    calls = 0
+
+    def complete(**kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            req = SimpleNamespace(method="POST", url="https://example.invalid/v1", headers={})
+            resp = SimpleNamespace(status_code=429, headers={}, request=req, text="busy")
+            raise agent.APIStatusError("busy", response=resp, body={})
+        return SimpleNamespace(choices=[
+            SimpleNamespace(finish_reason="stop", message=SimpleNamespace(content='```json\n{"ok":true}\n```'))
+        ])
+
+    class Client:
+        def __init__(self, **kwargs):
+            self.chat = SimpleNamespace(completions=SimpleNamespace(create=complete))
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            return None
+
+    monkeypatch.setattr(agent, "OpenAI", Client)
+    assert agent.request_json("test") == {"ok": True}
+    assert calls == 2
 
 
 def todo_engine(tmp_path: Path) -> tuple[Orchestrator, dict]:

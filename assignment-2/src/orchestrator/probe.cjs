@@ -4,9 +4,24 @@ const fs = require('node:fs');
 const {files, scenario} = JSON.parse(fs.readFileSync(0, 'utf8'));
 const origin = 'https://preview.invalid/';
 const errors = [], observations = [];
+async function launchBrowser() {
+  for (const channel of ['msedge', 'chrome', undefined]) {
+    try {
+      const options = {
+        headless: true,
+        args: ['--disable-background-networking', '--host-resolver-rules=MAP * ~NOTFOUND'],
+      };
+      if (channel) options.channel = channel;
+      return await chromium.launch(options);
+    } catch (_) {
+      // 尝试下一个可用浏览器通道
+    }
+  }
+  throw Error('未找到可用的 Edge、Chrome 或 Chromium 浏览器');
+}
+
 async function check() {
-  const browser = await chromium.launch({channel: 'msedge', headless: true,
-    args: ['--disable-background-networking','--host-resolver-rules=MAP * ~NOTFOUND']});
+  const browser = await launchBrowser();
   try {
     const ctx = await browser.newContext({serviceWorkers:'block',acceptDownloads:false});
     await ctx.route('**/*', async route => {
