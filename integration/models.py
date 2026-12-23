@@ -113,25 +113,54 @@ def validation_detail(exc: ValueError) -> str:
         "dict_type": "应为 JSON 对象",
         "model_type": "应为包含所需字段的 JSON 对象",
     }
-    errors = exc.errors(include_input=False, include_url=False)
-    return "；".join(
-        f"{'.'.join(map(str, error['loc'])) or '整体输出'}："
-        + (str(error.get("ctx", {}).get("error", "校验不通过"))[:800]
-           if error["type"] == "value_error"
-           else descriptions.get(error["type"], "格式或类型不符合要求"))
-        + (
-            f"（允许值：{error['ctx']['expected']}）"
-            if error["type"] == "literal_error" and error.get("ctx", {}).get("expected")
-            else f"（最多 {error['ctx']['max_length']} 字符）"
-            if error["type"] == "string_too_long"
-            else f"（最多 {error['ctx']['max_length']} 条）"
-            if error["type"] == "too_long" and "max_length" in error.get("ctx", {})
-            else f"（至少 {error['ctx']['min_length']} 条）"
-            if error["type"] == "too_short" and "min_length" in error.get("ctx", {})
-            else ""
-        )
-        for error in errors[:3]
-    )
+    # 回显模型实际写出的枚举值，重试提示才能针对性纠正；其余类型只保留字段路径。
+    errors = exc.errors(include_input=True, include_url=False)
+    return "；".join(_one_validation_error(error, descriptions) for error in errors[:3])
+
+
+def _one_validation_error(error: dict, descriptions: dict[str, str]) -> str:
+    path = ".".join(map(str, error["loc"])) or "整体输出"
+    if error["type"] == "value_error":
+        return f"{path}：{str(error.get('ctx', {}).get('error', '校验不通过'))[:800]}"
+    text = descriptions.get(error["type"], "格式或类型不符合要求") + "（"
+    ctx = error.get("ctx", {})
+    if error["type"] == "literal_error" and ctx.get("expected"):
+        text += f"允许值：{ctx['expected']}"
+        actual = error.get("input")
+        if actual is not None:
+            shown = str(actual)
+            text += f"；实际输出：{shown[:60]}{'…' if len(shown) > 60 else ''}"
+    elif error["type"] == "string_too_long":
+        text += f"最多 {ctx['max_length']} 字符"
+    elif error["type"] == "too_long" and "max_length" in ctx:
+        text += f"最多 {ctx['max_length']} 条"
+    elif error["type"] == "too_short" and "min_length" in ctx:
+        text += f"至少 {ctx['min_length']} 条"
+    else:
+        return f"{path}：{text.rstrip('（')}"
+    return f"{path}：{text}）"
+
+
+def provider_error_detail(exc: APIStatusError) -> str:
+    """把服务商的错误码与消息带进诊断，避免只剩一个状态码。"""
+    body = getattr(exc, "body", None)
+    code = message = ""
+    if isinstance(body, dict):
+        error = body.get("error")
+        if isinstance(error, dict):
+            code = str(error.get("code") or error.get("type") or "")
+            message = str(error.get("message") or "")
+        elif isinstance(body.get("message"), str):
+            message = body["message"]
+    text = " ".join(part for part in (code, message) if part).strip() or str(exc)
+    hints = {
+        "arrearage": "账户欠费或额度不足，请到服务商控制台充值后重试",
+        "insufficient_quota": "账户额度已用尽，请充值或更换密钥",
+        "model_not_found": "模型名不可用，请核对 MODEL_NAME 或 DEEPSEEK_MODEL",
+        "invalid_api_key": "密钥无效或已过期，请更新 .env 后重启",
+    }
+    hint = hints.get(code.strip().lower())
+    return redact_secrets(f"{hint}（{text}）" if hint else text)[:300]
 
 
 def _call_subject(phase: str, payload: dict) -> str:
@@ -419,6 +448,8 @@ class ModelRunner:
                 label = f"状态码 {status}" if status else (
                     "请求超时" if isinstance(exc, APITimeoutError) else "连接错误"
                 )
+                if isinstance(exc, APIStatusError):
+                    label = f"{label}：{provider_error_detail(exc)}"
                 self.store.end_call(
                     call_id, "rejected" if rejected else "unknown",
                     {"total_tokens": 0} if rejected else usage,

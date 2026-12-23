@@ -422,6 +422,11 @@ def validate_source(path: str, source: SourceFile) -> None:
                              "删除大型内嵌第三方库，使用浏览器原生能力；不能交付截断源码。")
         if document.scripts:
             raise ValueError(f"{path} 的 script 标签未闭合。请补全脚本，勿内嵌大型第三方库。")
+        if not re.search(r"<\w+", content):
+            raise ValueError(
+                f"{path} 只有占位符或纯文本，没有任何 HTML 元素。"
+                "请生成包含标题、表单、列表或按钮等真实元素的完整页面，不要只输出 __CONTENT__ 占位符。"
+            )
         for index, script in enumerate(document.inline, 1):
             check_javascript(f"{path} 内联脚本 {index}", script)
     if extension in {".js", ".mjs", ".cjs"}:
@@ -757,9 +762,20 @@ def generate_files(
                 def check_patch(patch: SourcePatch) -> None:
                     check(apply_source_patch(existing, patch))
 
-                patch = model.run("project_patch", "tech", patch_payload, SourcePatch, check_patch)
-                result = apply_source_patch(existing, patch)
-                check(result)
+                try:
+                    patch = model.run("project_patch", "tech", patch_payload, SourcePatch, check_patch)
+                    result = apply_source_patch(existing, patch)
+                    check(result)
+                except BuildModelTimeout:
+                    raise
+                except (ModelError, ValueError) as exc:
+                    # 局部补丁反复为空、重叠或未改变文件时退回整文件重写，避免修复循环空转。
+                    model.store.activity(
+                        model.run_id,
+                        f"{entry.path} 的局部补丁未通过校验，改用整文件重写：{str(exc)[:160]}",
+                        kind=kind, state="running", subject=entry.path,
+                    )
+                    result = None
             else:
                 result = None
             try:
@@ -875,6 +891,9 @@ def generate_files(
             for issue in check_cross_file_contracts(file_map, known_paths=set(entries)):
                 path = issue["path"]
                 if issue["severity"] == "warning":
+                    if issue["code"] == "missing_static_asset":
+                        # 模板引用的静态资源缺失只影响样式或前端脚本加载，不阻断构建与后端验收。
+                        continue
                     if layer < LAYERS[2] and any(name == LAYERS[2] for name, _ in layers):
                         continue
                     if layer == LAYERS[3] or (issue["code"] == "missing_dom_id" and not any(

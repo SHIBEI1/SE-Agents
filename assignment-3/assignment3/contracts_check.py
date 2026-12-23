@@ -151,7 +151,8 @@ def check_cross_file_contracts(file_map: dict[str, str], *, known_paths: set[str
         for asset in item.get("script_srcs", []):
             resolved = posixpath.normpath(posixpath.join(folder, asset)).lstrip("/")
             if resolved not in paths and asset.lstrip("/") not in paths:
-                report(path, "missing_static_asset", f"缺少静态资源 {asset}")
+                # 静态资源缺失只是页面样式/脚本 404，不阻断后端与验收，降级为警告避免生成死循环。
+                report(path, "missing_static_asset", f"缺少静态资源 {asset}", "warning")
         for key in set(item.get("dom_ids", [])) - ids:
             if not re.search(r"""\bid\s*=\s*['"]""" + re.escape(key) + r"""['"]""", file_map[path]):
                 report(path, "missing_dom_id", f"页面缺少 id={key}", "warning")

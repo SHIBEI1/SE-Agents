@@ -175,7 +175,18 @@ def validate_feasibility(board: Blackboard, options: list[Option], reply: Feasib
             raise ValueError("硬约束分析必须引用当前方案版本。")
         checked = [item.constraint_id for item in row.checks]
         if set(checked) != required.keys() or len(checked) != len(required):
-            raise ValueError("每项用户约束必须独立登记且不能重复。")
+            missing = [key for key in required if key not in checked]
+            duplicated = sorted({key for key in checked if checked.count(key) > 1})
+            extra = [key for key in dict.fromkeys(checked) if key not in required]
+            detail = "；".join(part for part in (
+                f"缺少 {'、'.join(missing)}" if missing else "",
+                f"多出 {'、'.join(extra)}" if extra else "",
+                f"重复 {'、'.join(duplicated)}" if duplicated else "",
+            ) if part)
+            raise ValueError(
+                f"方案 {row.option_id} 的约束登记不完整（{detail or '未提供检查项'}）。"
+                f"checks 必须逐个登记 constraints 的键 {'、'.join(required)}，每个键只出现一次。"
+            )
         available = {ref for a in option.assumptions for ref in a.evidence_ids}
         available |= {
             issue.evidence_id for issue in board.objections
@@ -192,7 +203,12 @@ def validate_feasibility(board: Blackboard, options: list[Option], reply: Feasib
                 if expectation and any(evidence[i].judgment != expectation for i in check.evidence_ids):
                     raise ValueError("硬约束结论与证据判定不符。")
             elif check.evidence_ids or (check.result == "PASS" and check.basis == "unverified"):
-                raise ValueError("未经验证的约束不得登记为通过或引用证据。")
+                raise ValueError(
+                    f"方案 {row.option_id} 的约束 {check.constraint_id} 登记为 "
+                    f"{check.result}/{check.basis} 不合法：basis 为 unverified 时只能填 UNKNOWN 或 FAIL，"
+                    "不得填 PASS，也不要填 evidence_ids；"
+                    "只有 basis 为 evidence 且证据已登记时才能引用 evidence_ids。"
+                )
             if required[check.constraint_id] == "范围与限制待确定" and check.result != "UNKNOWN":
                 raise ValueError("用户尚未明确的限制只能登记为 UNKNOWN。")
 
