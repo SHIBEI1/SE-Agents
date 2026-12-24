@@ -6,6 +6,7 @@ import os
 import re
 import time
 from concurrent.futures import ThreadPoolExecutor
+from datetime import date, datetime
 from pathlib import Path
 
 import streamlit as st
@@ -45,7 +46,9 @@ from integration.ui_theme import (
     render_metric_strip,
     render_section_header,
     render_sidebar_brand,
+    render_sidebar_overview,
     render_sidebar_section_label,
+    render_sidebar_task_meta,
     render_status_pills,
     render_task_header,
     render_theme_switcher,
@@ -541,6 +544,43 @@ if future is not None and future.done():
         st.error("任务未能继续，请稍后恢复。")
 active = st.session_state.get("work") is not None
 
+def _history_datetime(created: float | str | None) -> datetime | None:
+    if isinstance(created, (int, float)):
+        try:
+            return datetime.fromtimestamp(float(created))
+        except (OSError, ValueError, OverflowError):
+            return None
+    if isinstance(created, str) and created:
+        try:
+            return datetime.fromisoformat(created.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+    return None
+
+
+def _history_group(created: float | str | None) -> str:
+    """把历史任务按创建时间归到 今天 / 昨天 / 更早。"""
+    stamp = _history_datetime(created)
+    if stamp is None:
+        return "更早"
+    gap = (date.today() - stamp.date()).days
+    if gap <= 0:
+        return "今天"
+    return "昨天" if gap == 1 else "更早"
+
+
+def _history_time(created: float | str | None) -> str:
+    stamp = _history_datetime(created)
+    if stamp is None:
+        return "时间未知"
+    gap = (date.today() - stamp.date()).days
+    if gap <= 0:
+        return stamp.strftime("%H:%M")
+    if gap == 1:
+        return "昨天"
+    return stamp.strftime("%m-%d")
+
+
 def _task_icon(task: dict, selected: str | None) -> str:
     if task["id"] == selected:
         return ":material/folder_open:"
@@ -570,21 +610,50 @@ with st.sidebar:
     if st.session_state.get("task_selection") not in history:
         st.session_state.task_selection = None
     selected = st.session_state.task_selection
+    render_sidebar_overview(list(history.values()))
     render_sidebar_section_label("历史任务", len(history))
     search = st.text_input("搜索任务", placeholder="搜索任务名称...", label_visibility="collapsed")
+    status_options = {
+        "全部状态": None,
+        "进行中": {"queued", "running"},
+        "需要关注": {"waiting_input", "partial", "failed", "interrupted"},
+        "已完成": {"completed"},
+        "已停止": {"cancelled"},
+    }
+    status_label = st.selectbox(
+        "筛选任务状态", list(status_options), label_visibility="collapsed", key="history-status"
+    )
+    allowed = status_options[status_label]
+    groups: dict[str, list[tuple[str, dict]]] = {}
     for task_id, task in history.items():
         if search.strip().casefold() not in task["name"].casefold():
             continue
-        if st.button(
-            task["name"],
-            key=f"select-{task_id}",
-            width="stretch",
-            disabled=active,
-            type="secondary" if task_id == selected else "tertiary",
-            icon=_task_icon(task, selected),
-        ):
-            st.session_state.next_task = task_id
-            st.rerun()
+        if allowed is not None and task.get("status") not in allowed:
+            continue
+        groups.setdefault(_history_group(task.get("created")), []).append((task_id, task))
+    for group in ("今天", "昨天", "更早"):
+        entries = groups.get(group, [])
+        if not entries:
+            continue
+        st.caption(group)
+        for task_id, task in entries:
+            with st.container(key=f"history-entry-{task_id}"):
+                if st.button(
+                    task["name"],
+                    key=f"select-{task_id}",
+                    width="stretch",
+                    disabled=active,
+                    type="secondary" if task_id == selected else "tertiary",
+                    icon=_task_icon(task, selected),
+                ):
+                    st.session_state.next_task = task_id
+                    st.rerun()
+                render_sidebar_task_meta(
+                    task.get("status", ""), STATUS.get(task.get("status"), "未知状态"),
+                    _history_time(task.get("created")),
+                )
+    if not groups:
+        st.caption("没有匹配的任务，请调整关键词或状态筛选。")
     if selected is None:
         name, parallel, autonomous_intake, human_funnel, condition_attestation = new_task_settings()
     render_theme_switcher()
