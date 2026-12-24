@@ -350,6 +350,32 @@ class Service:
     def pending(snapshot) -> dict | None:
         return snapshot.interrupts[0].value if snapshot.interrupts else None
 
+    def fork_last_decision(self, run_id, revision):
+        from integration.workflow import RESTORE_GATES
+
+        with self.worker_lock(), SqliteSaver.from_conn_string(str(self.checkpoints)) as cp:
+            row = self.store.run(run_id)
+            if row["status"] != "failed" or row["revision"] != revision:
+                raise ValueError("任务已更新，请刷新。")
+            config = self.config(run_id).without_recovery()
+            graph = Workshop(self.store, None).build(cp)
+            for snap in graph.get_state_history(self.graph_config(run_id, config)):
+                if not snap.interrupts or len(snap.next) != 1 or snap.next[0] not in RESTORE_GATES:
+                    continue
+                source = snap.values["revision"]
+                board = self.store.board(run_id, source)
+                if board.project_build:
+                    continue
+                new_id = self.store.create(board, config, name="重新确认 · " + row["name"][:48])
+                state = {**snap.values, "run_id": new_id, "revision": 0}
+                target = self.graph_config(new_id, config)
+                graph.update_state(target, state, as_node="restore_" + snap.next[0])
+                if graph.get_state(target).next != snap.next:
+                    raise ValueError("恢复检查点不匹配，已停止。")
+                self.store.activity(new_id, f"从 {run_id} 第 {source} 版返回人工确认", kind="recovery")
+                return new_id
+            raise ValueError("未找到可回退的人工确认点，可以修改原始需求另建任务。")
+
     def request(self, run_id: str) -> dict | None:
         if self.store.run(run_id)["status"] != "waiting_input":
             return None

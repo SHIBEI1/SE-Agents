@@ -1,4 +1,6 @@
 """Build a request projection without changing the authoritative blackboard."""
+import re
+
 from integration.schemas import canonical
 
 CLOSED = {"resolved", "rejected", "waived", "adjudicated", "deferred", "retained"}
@@ -119,13 +121,16 @@ def compact_plan_repair(payload, limit):
     focus = canonical([data.get(k) for k in (
         "重大评审问题", "各维扣分点", "用户补充说明", "自动修复说明", "复核请求", "相关评审意见",
     )])
-    selected = {}
+    selected = {name: body for name, body in report.items()
+                if name == "独立审查与遗留问题" and "- **重大**" in body}
     data[report_key] = selected
     data["报告说明"] = "仅展示相关原文行。只能引用已提供的原文，不能推断其他章节缺失。"
     # Keep exact lines across sections so repeated contradictions can be patched together.
     phrases = {focus[i:i+4] for i in range(len(focus) - 3)}
     ranked = []
     for name, body in report.items():
+        if name in selected:
+            continue
         for line in body.splitlines():
             hits = sum(line[i:i+4] in phrases for i in range(len(line) - 3))
             if line.strip() and (hits or name in focus):
@@ -141,13 +146,89 @@ def compact_plan_repair(payload, limit):
     return data
 
 
+def project_report_context(payload, limit):
+    """Only shorten advisory review prose. Keep authoritative artifacts untouched."""
+    data = dict(payload)
+    title = "独立审查与遗留问题"
+    focus = canonical([data.get(k) for k in ("当前文件", "修改意见", "修复意见", "复核请求", "重大评审问题")])
+    terms = set(re.findall(r"[a-zA-Z][\w./-]{2,}|[\u4e00-\u9fff]{2,6}", focus, re.ASCII))
+    budget = max(128, min(2400, limit // 8))
+
+    def select(body):
+        if estimate_tokens(body) <= budget:
+            return body
+        # Unknown or severe findings are mandatory. Never split a finding from its fix.
+        blocks = list(dict.fromkeys(re.split(r"\n\n(?=- \*\*)", body)))
+        keep = [b for b in blocks if not b.startswith("- **一般**。")]
+        optional = [b for b in blocks if b.startswith("- **一般**。")]
+        free = budget - estimate_tokens(keep) - 100
+        for block in sorted(optional, key=lambda b: -sum(t in b for t in terms)):
+            cost = estimate_tokens(block) + 2
+            if cost <= free:
+                keep.append(block)
+                free -= cost
+        omitted = len(blocks) - len(keep)
+        if omitted:
+            keep.append(f"（另有 {omitted} 条一般意见见原报告，不表示问题已解决。禁止据此判定验收通过。）")
+        return "\n\n".join(keep)
+
+    for key in ("已确认报告", "输入设计规格", "已有技术报告", "已同步的技术报告"):
+        source = data.get(key)
+        if isinstance(source, dict) and isinstance(source.get(title), str):
+            data[key] = {**source, title: select(source[title])}
+        elif isinstance(source, str) and key == "已确认报告":
+            data[key] = re.sub(r"(?ms)(^## 独立审查与遗留问题\r?\n)(.*?)(?=^## |\Z)",
+                               lambda m: m[1] + select(m[2]) + "\n\n" if estimate_tokens(m[2]) > budget
+                               else m[0], source)
+    for key in ("修复意见", "修改意见"):
+        rows = data.get(key)
+        if isinstance(rows, list) and all(isinstance(row, str) for row in rows):
+            data[key] = list(dict.fromkeys(rows))
+    scope = data.get("funnel")
+    if isinstance(scope, dict) and scope.get("requirements") and scope["requirements"] == data.get("唯一首版骨架"):
+        data["funnel"] = {k: v for k, v in scope.items() if k != "requirements"}
+        data["范围提示"] = "funnel.requirements 完整见唯一首版骨架。"
+    return data
+
+
+def compact_design_input(system, payload, repair, limit):
+    """Project the design request without modifying the approved documents."""
+    def size(value):
+        return estimate_tokens(system + canonical(value) + repair)
+
+    if size(payload) < min(30000, limit):
+        return payload
+    data = dict(payload)
+    report = data.get("输入设计规格")
+    baseline = data.get("已确认需求")
+    if isinstance(baseline, dict) and baseline.get("requirements"):
+        if report == baseline:
+            data.pop("输入设计规格")
+        elif isinstance(report, dict) and isinstance(report.get("详细需求与验收标准"), str):
+            data["输入设计规格"] = dict(report)
+            data["输入设计规格"].pop("详细需求与验收标准")
+            data["需求来源说明"] = "需求与验收原文完整见已确认需求。"
+
+    if size(data) >= min(45000, limit):
+        report = data.get("输入设计规格")
+        if isinstance(report, dict):
+            # Delivery sequencing is reconstructed downstream from the design.
+            deferred = {"工程组织与部署", "开发阶段与交付验收", "需求与测试追踪"}
+            data["输入设计规格"] = {name: text for name, text in report.items() if name not in deferred}
+    return data
+
+
 def prepare_input(system, payload, repair, limit):
     content = canonical(payload) + repair
     if estimate_tokens(system + content) > limit:
         payload = compact_board_context(payload, fold=True)
         content = canonical(payload) + repair
         if estimate_tokens(system + content) > limit:
-            raise ContextBudgetExceeded(f"结构化折叠后输入仍超过 {limit} tokens，已阻止发送")
+            largest = sorted(payload, key=lambda k: estimate_tokens(payload[k]), reverse=True)[:3]
+            raise ContextBudgetExceeded(
+                f"整理后输入估计 {estimate_tokens(system + content)} Token，超过 {limit} tokens，已阻止发送。"
+                f"占用较大的字段：{'、'.join(largest)}。请缩小对应范围或分批处理。"
+            )
     return payload, content
 
 

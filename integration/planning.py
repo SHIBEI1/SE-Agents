@@ -110,6 +110,23 @@ class DesignSpecification(PlanningRecord):
     )
 
 
+class DesignModulesPart(PlanningRecord):
+    title: Line
+    overview: Line
+    modules: list[DesignModule] = Field(min_length=1, max_length=24)
+    constraints: list[Line] = Field(default_factory=list, max_length=16)
+    assumptions: list[Line] = Field(default_factory=list, max_length=16)
+
+
+class DesignContractsPart(PlanningRecord):
+    interfaces: list[DesignInterface] = Field(max_length=48)
+    entities: list[DataEntity]
+
+
+class DesignFlowsPart(PlanningRecord):
+    flows: list[BusinessFlow]
+
+
 class VerificationCase(PlanningRecord):
     id: Reference
     acceptance_id: Line

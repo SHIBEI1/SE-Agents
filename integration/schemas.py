@@ -97,6 +97,15 @@ class RunConfig(Record):
     project_file_timeout_seconds: int = Field(default=180, ge=30, le=600)
     auto_expand_budget: bool | None = None
     practical_review: bool | None = None
+    recovery_task: str = ""
+    recovery_id: str = ""
+    recovery_note: str = Field(default="", max_length=1200)
+    recovery_model: str = Field(default="", pattern=r"^[A-Za-z0-9_.-]{0,100}$")
+    recovery_expand: bool = False
+    recovery_stream: bool = True
+    recovery_timeout: int = Field(default=300, ge=120, le=600)
+    recovery_limit: int = Field(default=8192, ge=256, le=32768)
+    requirements_output_limit: int | None = Field(default=None, ge=256, le=32768)
     max_output_tokens: int = Field(default=4096, ge=256, le=8192)
     concurrency: int = Field(default=2, ge=1, le=4)
     max_draft_revisions: int = Field(default=1, ge=0, le=1)
@@ -120,6 +129,12 @@ class RunConfig(Record):
     min_grade_spread: int = Field(default=2, ge=2, le=4)
     stage_budgets: dict[BudgetPhase, StageBudget] = Field(default_factory=dict)
     weights: dict[str, float] = Field(default_factory=lambda: WEIGHTS.copy())
+
+    def without_recovery(self):
+        return self.model_copy(update={
+            "recovery_task": "", "recovery_id": "", "recovery_model": "", "recovery_note": "",
+            "recovery_expand": False, "recovery_limit": 8192, "recovery_stream": True, "recovery_timeout": 300,
+        })
 
     @property
     def uses_funnel(self) -> bool:

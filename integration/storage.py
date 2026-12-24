@@ -324,6 +324,26 @@ class Store:
         with self.connect() as db:
             return self._before_budget_snapshots(db, run_id, revision)
 
+    def prepare_retry(self, run_id, revision, previous_config, task, limit, note="", model="", expand=False,
+                      *, stream=False, timeout=300):
+        config = RunConfig.model_validate_json(previous_config)
+        base = task.partition(":manual-")[0]
+        updated = RunConfig.model_validate({
+            **config.model_dump(), "recovery_task": base, "recovery_id": uuid4().hex,
+            "recovery_stream": stream, "recovery_timeout": timeout,
+            "recovery_expand": expand, "recovery_limit": limit, "recovery_note": note.strip(), "recovery_model": model.strip(),
+        })
+        with self.connect(write=True) as db:
+            changed = db.execute(
+                "UPDATE runs SET config=? WHERE id=? AND revision=? AND config=? "
+                "AND status='failed' AND cancel=0 AND EXISTS (SELECT 1 FROM calls "
+                "WHERE run_id=runs.id AND task=? AND status IN ('invalid_output','unknown','rejected'))",
+                (updated.model_dump_json(), run_id, revision, previous_config, task),
+            ).rowcount
+            if not changed:
+                raise ValueError("任务已更新，请刷新后再试。")
+            self._event(db, run_id, f"人工重试 {base.split(':')[0]}，单次上限 {limit} Token", kind="budget")
+
     def update_budget(self, run_id: str, revision: int, config: RunConfig, detail: str) -> None:
         with self.connect(write=True) as db:
             changed = db.execute(
@@ -380,6 +400,15 @@ class Store:
                 )
             self._event(db, run_id, detail, elapsed, kind=kind, state=state, subject=subject,
                         span_id=span_id, parent_span_id=parent_span_id, metadata=metadata)
+
+    def live_spec_progress(self, run_id):
+        with self.connect() as db:
+            row = db.execute(
+                "SELECT a.detail FROM activities a JOIN calls c ON c.run_id=a.run_id "
+                "AND a.subject=CAST(c.id AS TEXT) WHERE a.run_id=? AND a.kind='spec_progress' "
+                "AND c.status='pending' ORDER BY a.id DESC LIMIT 1", (run_id,),
+            ).fetchone()
+            return row["detail"] if row else None
 
     def activities(self, run_id: str) -> list[dict]:
         with self.connect() as db:
@@ -575,6 +604,8 @@ class Store:
                  time.time(), span_id or self._call_span(db, run_id, subject), redact_secrets(subject or task_name)),
             )
             request_limit = config.project_file_timeout_seconds if task_name == "project_file" else 120
+            if task_name == "requirements_spec":
+                request_limit = config.recovery_timeout if ":manual-" in task else 300
             return int(cursor.lastrowid), min(request_limit, remaining)
 
     @staticmethod

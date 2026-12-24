@@ -473,10 +473,53 @@ class CombinedReview(InitialReview):
     findings: list[Finding]
 
 
+def review_batches(files, tests, limit):
+    """Keep each file whole. Tests and documentation have separate review contracts."""
+    groups = {"代码规范与接口": [], "测试覆盖与断言": [], "说明文档与启动命令": []}
+    for path in files:
+        name = PurePosixPath(path.lower())
+        if name.suffix in {".md", ".txt", ".rst"}:
+            group = "说明文档与启动命令"
+        elif (path in tests or name.name.startswith("test_") or ".test." in name.name
+              or set(name.parts) & {"tests", "test", "__tests__"}):
+            group = "测试覆盖与断言"
+        else:
+            group = "代码规范与接口"
+        groups[group].append(path)
+    for group, paths in groups.items():
+        batch, size = [], 0
+        for path in paths:
+            cost = estimate_tokens({path: files[path]})
+            if batch and (size + cost > limit or len(batch) >= 4):
+                yield group, batch
+                batch, size = [], 0
+            batch.append(path)
+            size += cost
+        if batch:
+            yield group, batch
+
+
+def check_review_scope(result, files):
+    paths = {item.path for item in result.findings}
+    if getattr(result, "choice", None):
+        paths.update(result.choice.paths)
+    if paths - set(files):
+        raise ValueError("本批只能报告当前源码中的文件，不得指定其他批次的文件。")
+    if any(len(item.issue) > 600 for item in result.findings):
+        raise ValueError("每项问题限 600 字，请只保留触发条件、定位和实际影响。")
+
+
 def review_sources(model, payload, schema, validate):
     """Keep whole files intact. Split only when the local context guard rejects input."""
     try:
-        return model.run("project_review", "devil", payload, schema, validate)
+        def scoped(result):
+            check_review_scope(result, payload["源码"])
+            if validate:
+                validate(result)
+
+        result = model.run("project_review", "devil", payload, schema, scoped)
+        scoped(result)
+        return result
     except ContextBudgetExceeded:
         files = payload["源码"]
         report = file_context(payload["已确认报告"])
@@ -840,8 +883,13 @@ def generate_files(
                 f"请从文件清单选择完整相对路径：{'、'.join(file_map)}。"
             )
 
+    segmented = os.getenv("SE_AGENTS_SEGMENTED_REVIEW") == "1"
+    scope_paths = None
+    scope_title = ""
+    asked = False
+
     def review(round_number: int) -> Review:
-        can_ask = round_number == 1 and decide is not None
+        can_ask = round_number == 1 and decide is not None and not asked
         schema = InitialReview if can_ask else Review
         payload = {
             "用户想法": idea,
@@ -852,6 +900,15 @@ def generate_files(
             "源码": file_map,
             "审查轮次": round_number,
         }
+        if scope_paths:
+            payload.update({
+                "源码": {path: file_map[path] for path in scope_paths},
+                "完整文件清单": list(file_map),
+                "项目接口索引": build_interface_index(file_map),
+                "已确认报告": file_context(report),
+                "分批审查": f"只检查{scope_title}。仅报告本批文件中可证实的问题，每项最多600字。"
+                            "其他文件只作接口参考。不要推断未展示的内容缺失，不代替运行验证。",
+            })
         key = prefix + f"review:{digest([payload, prompts.TASKS['project_review']])}"
         if saved := model.store.cached(model.run_id, key):
             return CombinedReview.model_validate_json(saved)
@@ -861,7 +918,7 @@ def generate_files(
         model.store.activity(
             model.run_id, f"源码审查发现 {len(result.findings)} 项问题", time.monotonic() - started,
             kind="review", state="needs_review" if result.findings else "passed",
-            subject=f"第 {round_number} 轮",
+            subject=f"{scope_title} 第 {round_number} 轮".strip(),
             checkpoint=(key, result.model_dump_json()),
         )
         return result
@@ -895,36 +952,71 @@ def generate_files(
             if not problems:
                 break
             if cycle == 2:
-                raise ProjectRepairError(f"{layer} 两轮局部修复后仍存在问题：{problems}")
+                first = next(iter(problems))
+                raise ProjectRepairError(f"{layer} 两轮修复后仍有 {len(problems)} 个文件待处理。"
+                                         f"{first}：{problems[first][0][:400]}")
             for entry in plan.files:
                 if entry.path in problems:
                     generate(entry, problems[entry.path], layer_patch=True)
+
+    def run_reviews(*, after_runtime=False):
+        nonlocal scope_paths, scope_title, asked
+        batches = [(None, None)]
+        if segmented:
+            tests = plan.acceptance.tests if plan.acceptance else ()
+            budget = min(12000, getattr(model.config, "max_context_tokens", 48000) // 3)
+            batches = list(review_batches(file_map, tests, budget))
+        pending = []
+        for index, (group, paths) in enumerate(batches, 1):
+            scope_paths = paths
+            scope_title = f"{index}/{len(batches)} {group}" if paths else ""
+            if paths:
+                model.store.activity(model.run_id, f"检查 {scope_title} · {'、'.join(paths)}",
+                                     kind="review", state="running", subject=scope_title)
+            result = review(3 if after_runtime else 1)
+            by_path = {}
+            for issue in result.findings:
+                by_path.setdefault(issue.path, []).append(issue.issue)
+            if not after_runtime and decide and not asked and (choice := getattr(result, "choice", None)):
+                asked = True
+                reply = decide(DesignQuestion.model_validate(choice.model_dump(exclude={"paths"})))
+                choices.append(reply)
+                for path in choice.paths:
+                    by_path.setdefault(path, []).append(f"按本次用户确认调整。{reply}")
+            pending = [f"{path}（待复查）：{issue}" for path, issues in by_path.items() for issue in issues]
+            if by_path and not after_runtime:
+                before = file_map.copy()
+                for entry in plan.files:
+                    if entry.path in by_path:
+                        generate(entry, list(dict.fromkeys(by_path[entry.path])))
+                if file_map != before:
+                    result = review(2)
+                    pending = [f"{item.path}：{item.issue}" for item in result.findings]
+                if pending and segmented and getattr(model, "resuming", False):
+                    # One targeted follow-up on explicit resume. Never send earlier batches' findings.
+                    for entry in plan.files:
+                        remaining = [f.issue for f in result.findings if f.path == entry.path]
+                        if remaining:
+                            generate(entry, ["复查仍未解决，请局部修复。", *remaining], layer_patch=True)
+                    pending = [f"{item.path}：{item.issue}" for item in review(4).findings]
+            if pending and segmented:
+                model.store.activity(model.run_id, f"{scope_title} 有 {len(pending)} 项待修复",
+                                     kind="review", subject=scope_title, state="failed",
+                                     metadata={"findings": pending})
+                raise ProjectRepairError(f"{scope_title} 未通过，后续已暂停。{pending[0][:400]}")
+            if paths:
+                model.store.activity(model.run_id, f"{scope_title} 通过", kind="review",
+                                     subject=scope_title, state="passed")
+        return pending
+
     notes = []
     try:
-        initial = review(1)
-        by_path: dict[str, list[str]] = {}
-        for issue in initial.findings:
-            by_path.setdefault(issue.path, []).append(issue.issue)
-        if decide and isinstance(initial, InitialReview) and (choice := initial.choice):
-            question = DesignQuestion.model_validate(choice.model_dump(exclude={"paths"}))
-            reply = decide(question)
-            choices.append(reply)
-            for path in choice.paths:
-                by_path.setdefault(path, []).append(f"按本次用户确认调整。{reply}")
-        if by_path:
-            notes = [
-                f"{path}（待复查）：{issue}"
-                for path, issues in by_path.items() for issue in issues
-            ]
-            before = file_map.copy()
-            for entry in plan.files:
-                if entry.path in by_path:
-                    generate(entry, by_path[entry.path])
-            if file_map != before:
-                notes = [f"{item.path}：{item.issue}" for item in review(2).findings]
+        notes = run_reviews()
     except (BuildModelTimeout, ProjectRepairError):
         raise
     except (ModelError, ValueError) as exc:
+        if segmented:
+            raise ProjectRepairError(f"{scope_title} 未完成，后续已暂停。{str(exc)[:400]}") from exc
         notes.insert(0, f"审查或修复未完成。{exc}")
         model.store.activity(model.run_id, notes[0], kind="review", state="failed")
 
@@ -987,6 +1079,12 @@ def generate_files(
             notes.append("请修复本机临时目录配置后重新验收，未请求模型修改项目。")
             break
         try:
+            diagnostic = acceptance.output
+            if segmented and len(diagnostic) > 4000:
+                lines = list(dict.fromkeys(diagnostic.splitlines()))
+                diagnostic = "\n".join(lines)
+                if len(diagnostic) > 4000:
+                    diagnostic = diagnostic[:1800] + "\n…省略中间日志，原件见验收记录…\n" + diagnostic[-2000:]
             repair_input = {
                 "共享契约": plan.contracts,
                 "用户确认的构建取舍": list(choices),
@@ -994,7 +1092,7 @@ def generate_files(
                 "文件清单": list(file_map),
                 "源码": select_repair_files(file_map, acceptance.output, runtime_plan),
                 "项目接口索引": build_interface_index(file_map),
-                "验收日志": acceptance.output,
+                "验收日志": diagnostic,
                 "固定测试入口": runtime_plan.tests,
             }
             limit = getattr(model.config, "max_context_tokens", 48000)
@@ -1005,7 +1103,7 @@ def generate_files(
                     repair_input["源码"][path] = body
                     if estimate_tokens(repair_input) > limit * 0.85:
                         del repair_input["源码"][path]
-            key = prefix + f"runtime_repair:{digest([repair_input, prompts.TASKS['project_runtime_repair']])}"
+            key = prefix + f"runtime_repair:{digest([acceptance.output, repair_input, prompts.TASKS['project_runtime_repair']])}"
             if saved := model.store.cached(model.run_id, key):
                 repair = Review.model_validate_json(saved)
             else:
@@ -1019,7 +1117,7 @@ def generate_files(
             for path in runtime_plan.tests:
                 if f"{path} 没有实际运行的测试用例" in acceptance.output:
                     by_path.setdefault(path, []).append(
-                        f"运行日志指向此测试。保留业务断言并修复可复现失败。\n{acceptance.output}"
+                        f"运行日志指向此测试。保留业务断言并修复可复现失败。\n{diagnostic}"
                     )
             before = file_map.copy()
             for entry in plan.files:
@@ -1045,13 +1143,15 @@ def generate_files(
                             notes.append("连续两轮没有增加已通过的测试或 HTTP 检查，停止修复。")
                             break
                 if acceptance.status != "failed":
-                    notes = [f"{item.path}：{item.issue}" for item in review(3).findings]
+                    notes = run_reviews(after_runtime=True)
             else:
                 notes.append("本轮运行修复未改变源码，保留最近一次验收结果。")
                 break
         except BuildModelTimeout:
             raise
         except (ModelError, ValueError) as exc:
+            if segmented and acceptance.status != "failed":
+                raise ProjectRepairError(f"运行后复查未通过。{str(exc)[:400]}") from exc
             notes.append(f"运行验收后的修复或复查未完成。{exc}")
             model.store.activity(model.run_id, notes[-1], kind="review", state="failed")
             break

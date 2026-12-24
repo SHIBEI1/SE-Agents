@@ -234,9 +234,15 @@ def running(run_id: str) -> None:
     if (future is not None and future.done()) or (future is None and run["status"] != "running"):
         st.rerun()
     board = service.store.board(run_id, run["revision"])
+    if run["stage"] == "requirements_spec":
+        st.caption(service.store.live_spec_progress(run_id) or "正在整理需求规格，等待模型响应…")
     if board.project_build:
         if run["cancel"]:
             st.caption("正在停止构建")
+        elif run["stage"] == "project_review":
+            latest = next((a for a in reversed(service.store.activities(run_id)) if a["kind"] == "review"), None)
+            if latest:
+                st.caption(latest["detail"])
         elif run["stage"] == "project_file":
             latest_file = next((
                 event for event in reversed(service.store.activities(run_id))
@@ -604,6 +610,7 @@ if selected is None:
 
 run_id = selected
 run = service.store.run(run_id)
+retry_panel = False
 board = service.store.board(run_id, run["revision"])
 config = service.config(run_id)
 build_panel(run, board, live=active or run["status"] == "running")
@@ -611,6 +618,90 @@ status = "构建中" if board.project_build and run["status"] == "running" else 
 render_task_header(run, board, config, status)
 if not active:
     task_controls(run_id, run)
+    if run["status"] == "failed" and config.mode != "mock":
+        with st.container(border=True):
+            st.error(zh(redact_secrets(run["error"] or "执行失败")))
+            calls = service.store.call_log(run_id)
+            failed = next((c for c in reversed(calls) if c["task"].startswith(run["stage"] + ":")), None)
+            if "已阻止发送" in (run["error"] or ""):
+                retry_panel = True
+                st.warning("本次在发送前已停止。提高输出上限无法缩短输入，若整理后仍超限，请返回确认点调整范围。")
+                if st.button("重新整理输入并继续", key=f"compact-{run_id}"):
+                    schedule(run_id)
+            elif failed and failed["status"] in {"invalid_output", "unknown", "rejected"} and run["stage"] != "scope_repair":
+                retry_panel = True
+                task = failed["task"]
+                batch = [c for c in calls if c["task"] == task]
+                diagnostic = redact_secrets(failed["diagnostic"] or run["error"] or "")
+                spec = run["stage"] == "requirements_spec"
+                timeout_failure = spec and ("超时" in diagnostic or diagnostic in {"状态码 408", "状态码 504"})
+                elapsed = sum(c["elapsed"] or 0 for c in batch)
+                key = f"{run_id}-{config.recovery_id}"
+                current = config.recovery_limit if ":manual-" in task else (
+                    (config.requirements_output_limit if spec else None) or config.max_output_tokens
+                )
+                st.subheader("需求规格尚未生成" if spec else "失败恢复")
+                st.caption(f"本轮 {len(batch)} 次请求，共等待 {elapsed:.0f} 秒 · {diagnostic}")
+                if timeout_failure:
+                    st.info("保留已确认的方案，从整理需求规格继续。超时请求的用量未知，可能已计费。")
+                elif "截断" in diagnostic:
+                    st.info("上次输出没有写完，建议提高单次上限并精简说明。")
+                elif failed["status"] == "rejected":
+                    st.warning("请先检查接口授权、模型名称和剩余额度。")
+                elif failed["status"] == "unknown":
+                    st.info("未收到完整结果，请检查网络和接口。上次请求可能已计费。")
+                else:
+                    st.info("输出未通过检查。可补充修复建议，需求冲突请返回人工确认。")
+                options = sorted({current, 8192, 16384, 32768})
+                default = 16384 if spec and "截断" in diagnostic and current < 16384 else current
+                stream, timeout = False, 300
+                with st.expander("高级设置 · 模型、输出与修复建议"):
+                    if spec:
+                        stream = st.checkbox("流式接收（接口需支持）",
+                                             value=(failed["model"] or config.model).lower().startswith("qwen"),
+                                             key=f"stream-{key}")
+                        timeout = st.selectbox("请求超时（秒）", [120, 300, 450, 600], index=1, key=f"timeout-{key}")
+                    limit = st.selectbox("单次输出上限（Token）", options, index=options.index(default),
+                                         key=f"limit-{key}")
+                    expand = spec and limit < 32768 and st.checkbox(
+                        "截断后自动加倍，最高 32768 Token（可能增加费用）", key=f"expand-{key}")
+                    model = st.text_input("仅本节点更换模型（同一接口）",
+                                          value=config.recovery_model if ":manual-" in task else "",
+                                          placeholder=failed["model"] or config.model, max_chars=100, key=f"model-{key}")
+                    note = st.text_area("修复建议（选填）",
+                                        value=config.recovery_note if ":manual-" in task else "",
+                                        placeholder="例如，精简描述，保留全部需求编号和验收标准。", max_chars=1200,
+                                        key=f"note-{key}")
+                if spec:
+                    st.write(f"{'流式接收' if stream else '普通接收'} · 超时 {timeout} 秒 · 输出上限 {limit} Token")
+                    st.caption("请求超时后停止，不重复发送。格式错误或截断时本轮最多请求 3 次。成功后继续后续流程。")
+                else:
+                    st.caption("保留进度，最多 3 次请求，仍受预算与节点限制。")
+                if st.button("从需求规格继续" if spec else "保存设置并重试当前节点", key=f"adjust-{key}", type="primary"):
+                    try:
+                        if redact_secrets(note) != note or redact_secrets(model) != model:
+                            raise ValueError("请勿在此填写密钥。")
+                        service.store.prepare_retry(run_id, run["revision"], run["config"], task,
+                                                    limit, note, model, expand, stream=stream, timeout=timeout)
+                        schedule(run_id)
+                    except ValueError as exc:
+                        st.error(zh(redact_secrets(str(exc))))
+            if config.workflow_mode == "full":
+                st.caption("返回会从最近可恢复的人工决策点创建副本，后续步骤需重新执行。")
+                if st.button("返回上一次人工确认（另存任务）", key=f"back-{run_id}"):
+                    try:
+                        schedule(service.fork_last_decision(run_id, run["revision"]))
+                    except (Busy, ValueError) as exc:
+                        st.error(zh(str(exc)))
+                with st.expander("修改原始需求，另建任务"):
+                    st.caption("保留原任务和附件。新任务从头评审，会重新消耗额度。")
+                    idea = st.text_area("修改需求", board.idea, height=240, max_chars=10000, key=f"edit-{run_id}")
+                    if st.button("另存为新任务并开始", disabled=not idea.strip() or idea.strip() == board.idea.strip(),
+                                 key=f"fork-{run_id}"):
+                        try:
+                            schedule(service.create(idea.strip(), config.without_recovery(), design_reference=board.design_reference))
+                        except ValueError as exc:
+                            st.error(zh(redact_secrets(str(exc))))
 transcript = service.store.chat_messages(run_id)
 thread = st.container(border=False, key=f"thread-{run_id}")
 with thread:
@@ -660,7 +751,7 @@ if service.can_recheck_practical(run, board, config):
 
 if plan_failed:
     st.error(zh(run["error"] or "任务计划生成或评审失败。"))
-    if st.button("继续任务", key=f"resume-plan-{run_id}"):
+    if not retry_panel and st.button("继续任务", key=f"resume-plan-{run_id}"):
         schedule(run_id)
 
 if board.deliberation and board.deliberation.selected_tier:
@@ -1140,11 +1231,11 @@ elif config.mode != "mock" and service.can_reopen_signoff(run, board):
         st.info("方案已保存，可以提交事实证据或退回调整。")
         if st.button("补充签署证据", key=f"reopen-signoff-{run_id}", type="primary"):
             schedule(run_id)
-elif not plan_failed and (board.stop_reason or run["error"]):
+elif not retry_panel and not plan_failed and (board.stop_reason or run["error"]):
     with thread:
         message("assistant", zh(run["error"] or board.stop_reason))
 if (
-    not plan_failed and config.mode != "mock"
+    not retry_panel and not plan_failed and config.mode != "mock"
     and run["status"] in {"queued", "interrupted", "failed"}
     and st.button("继续构建" if board.project_build else "继续任务")
 ):
@@ -1279,6 +1370,8 @@ if service.can_build(run, board):
         with st.form(f"build-{run_id}"):
             st.caption("工作台将在指定目录生成源码、测试和启动说明。目录不存在时会自动创建。")
             directory = st.text_input("项目目录", placeholder="~/Downloads/我的软件项目")
+            if os.getenv("SE_AGENTS_SEGMENTED_REVIEW") == "1":
+                st.caption("依次检查代码、测试文件和说明文档。每批未通过会先修复。勾选下项后才会实际运行程序。")
             verify = st.checkbox(
                 "运行本机验收",
                 help="Python 项目复用工作台的 Python。会在临时目录执行生成的代码。"

@@ -48,6 +48,9 @@ from langgraph.types import Overwrite, interrupt
 from integration.human import validate_answer
 from integration.models import ModelError, ModelInvalidOutput, ModelRunner
 from integration.planning import (
+    DesignContractsPart,
+    DesignFlowsPart,
+    DesignModulesPart,
     DesignSpecification,
     DevelopmentPlan,
     PlanEdit,
@@ -151,6 +154,10 @@ def saved_critiques(store: Store, run_id: str, payload: dict) -> dict[Role, Crit
     return saved
 
 
+RESTORE_GATES = ("decision_gate", "select", "shortlist", "proposal_confirm", "requirements_confirm",
+                 "design_confirm", "plan_confirm")
+
+
 class Workshop:
     def __init__(self, store: Store, model: ModelRunner):
         self.store = store
@@ -212,6 +219,10 @@ class Workshop:
         }
         for name, fn in stages.items():
             graph.add_node(name, fn)
+        # Fork only at explicit human gates. Never restore a stale approval.
+        for gate in RESTORE_GATES:
+            graph.add_node("restore_" + gate, lambda state: {})
+            graph.add_edge("restore_" + gate, gate)
         branches = [f"diverge_{role}" for role in ROLES]
         for role, branch in zip(ROLES, branches, strict=True):
             graph.add_node(branch, self.divergence_node(role))
@@ -1015,20 +1026,46 @@ class Workshop:
             if board.deliberation:
                 traceability.validate_ruling_links(board, spec, board.deliberation.trace.links)
 
-        draft = self.model.run(
-            "engineering_design", "tech",
-            {"输入设计规格": engineering.source_text or (
-                 baseline.model_dump() if self.model.config.evaluation_only else board.technical_report.sections
-             ),
-             "已确认需求": baseline.model_dump() if baseline else None,
-             **({} if funnel.state(board) else board.design_reference_context()),
-             "修改意见": engineering.feedback,
-             **(funnel.scoped_input(board, traceability.specification_context(board))
-                if funnel.state(board) else traceability.specification_context(board)),
-             **({"对照实验": True} if self.model.config.evaluation_only else {})},
-            scope_repair.Draft if funnel.state(board) else DesignSpecification,
-            None if funnel.state(board) else check,
-        )
+        payload = {"输入设计规格": engineering.source_text or (
+             baseline.model_dump() if self.model.config.evaluation_only else board.technical_report.sections
+         ),
+         "已确认需求": baseline.model_dump() if baseline else None,
+         **({} if funnel.state(board) else board.design_reference_context()),
+         "修改意见": engineering.feedback,
+         **(funnel.scoped_input(board, traceability.specification_context(board))
+            if funnel.state(board) else traceability.specification_context(board)),
+         **({"对照实验": True} if self.model.config.evaluation_only else {})}
+        if baseline and self.model.config.mode != "mock" and not self.model.config.evaluation_only:
+            def part(label, schema, **references):
+                return self.model.run(
+                    "engineering_design", "tech",
+                    {**payload, **references, "分段设计": label}, schema,
+                )
+
+            modules = part("只输出模块、全局约束和假设，模块关联已确认需求编号。", DesignModulesPart)
+            module_index = [{"id": m.id, "requirements": m.requirement_ids} for m in modules.modules]
+            contracts = part("只输出接口与数据实体，沿用已生成模块编号。", DesignContractsPart,
+                             模块索引=module_index)
+            flows = part("只输出业务流程，引用已有需求、模块、接口和实体编号。", DesignFlowsPart,
+                         模块索引=module_index,
+                         接口索引=[{"id": item.id, "source": item.source_module, "target": item.target_module}
+                                   for item in contracts.interfaces],
+                         实体索引=[{"id": item.id, "module": item.module_id}
+                                   for item in contracts.entities])
+            assembled = {
+                **modules.model_dump(), **contracts.model_dump(), **flows.model_dump(),
+                "requirements": [r.model_dump() for r in baseline.requirements],
+            }
+            schema = scope_repair.Draft if funnel.state(board) else DesignSpecification
+            draft = schema.model_validate(assembled)
+            if not funnel.state(board):
+                check(draft)
+        else:
+            draft = self.model.run(
+                "engineering_design", "tech", payload,
+                scope_repair.Draft if funnel.state(board) else DesignSpecification,
+                None if funnel.state(board) else check,
+            )
         if f := funnel.state(board):
             engineering.design = engineering.design_approval = None
             try:

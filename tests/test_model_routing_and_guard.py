@@ -83,3 +83,56 @@ def test_redaction(config, tmp_path, monkeypatch):
         assert key not in text
         if render == export_json:
             assert json.loads(text)["name"] == MASK
+
+
+def test_manual_recovery_after_truncation(config, tmp_path, monkeypatch):
+    sent = []
+
+    def create(**kw):
+        sent.append(kw)
+        return NS(usage=None, choices=[NS(finish_reason="length", message=NS(content="{"))])
+
+    monkeypatch.setattr(models, "OpenAI", lambda **kw: NS(close=lambda: None, chat=NS(completions=NS(create=create))))
+    service = Service(tmp_path)
+    config = config.model_copy(update={"max_output_tokens": 8192})
+    run = service.create("测试恢复", config)
+    store = service.store
+    store.begin(run)
+    runner = models.ModelRunner(store, run, config)
+    with pytest.raises(models.ModelOutputTruncated):
+        runner.run("requirements_spec", "user", {}, Frame)
+    store.finish(run, "failed", "截断")
+    row = store.run(run)
+    task = store.call_log(run)[-1]["task"]
+    args = (run, row["revision"], row["config"], task, 16384, "压缩说明", "alternate", True)
+    store.prepare_retry(*args)
+    with pytest.raises(ValueError):
+        store.prepare_retry(*args)
+    updated = service.config(run)
+    assert not updated.without_recovery().recovery_id
+    store.begin(run)
+    retry = models.ModelRunner(store, run, updated, resuming=True)
+    with pytest.raises(models.ModelOutputTruncated):
+        retry.run("requirements_spec", "user", {}, Frame)
+    with pytest.raises(models.ModelError, match="请求次数上限"):
+        retry.run("requirements_spec", "user", {}, Frame)
+    assert [x["max_tokens"] for x in sent] == [8192] * 3 + [16384, 32768, 32768]
+    assert all(x["model"] == "alternate" and "压缩说明" in x["messages"][1]["content"] for x in sent[3:])
+    assert len(store.call_log(run)) == 6
+
+
+def test_quota_rejection_no_retry(config, tmp_path, monkeypatch):
+    import httpx
+
+    def create(**kw):
+        response = httpx.Response(429, request=httpx.Request("POST", "https://default.invalid"))
+        raise models.APIStatusError("insufficient_quota", response=response, body=None)
+
+    monkeypatch.setattr(models, "OpenAI", lambda **kw: NS(close=lambda: None, chat=NS(completions=NS(create=create))))
+    service = Service(tmp_path)
+    run = service.create("额度检查", config)
+    service.store.begin(run)
+    runner = models.ModelRunner(service.store, run, config)
+    with pytest.raises(models.ModelError, match="额度或余额不足"):
+        runner.run("requirements_spec", "user", {}, Frame)
+    assert len(service.store.call_log(run)) == 1

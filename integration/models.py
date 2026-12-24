@@ -4,11 +4,13 @@ import json
 import os
 import time
 from collections.abc import Callable
+from dataclasses import replace
 from threading import Lock
 from typing import TypeVar
 from urllib.parse import urlsplit
 
-from openai import APIConnectionError, APIStatusError, APITimeoutError, OpenAI
+import httpx
+from openai import APIConnectionError, APIError, APIStatusError, APITimeoutError, OpenAI
 from pydantic import BaseModel, ValidationError
 
 from integration import prompts
@@ -17,9 +19,11 @@ from integration.context_budget import ContextBudgetExceeded as ContextBudgetExc
 from integration.context_budget import ModelError as ModelError
 from integration.context_budget import (
     compact_board_context,
+    compact_design_input,
     compact_plan_repair,
     estimate_tokens,
     prepare_input,
+    project_report_context,
 )
 from integration.mock import mock_reply
 from integration.model_routes import group_for, resolve_model
@@ -29,6 +33,42 @@ from integration.secret_guard import guard_request, redact_secrets
 from integration.storage import Store
 
 T = TypeVar("T", bound=BaseModel)
+
+
+class IncompleteStream(ModelError):
+    pass
+
+
+def read_spec_stream(stream, store, run_id, started, timeout, call_id):
+    parts = []
+    size = 0
+    finish = usage = None
+    last = started - 10
+    try:
+        for chunk in stream:
+            now = time.monotonic()
+            if now - started >= timeout:
+                raise TimeoutError
+            if chunk.usage is not None:
+                usage = chunk.usage.model_dump(mode="json")
+            if not chunk.choices:
+                continue
+            choice = chunk.choices[0]
+            finish = choice.finish_reason or finish
+            # Never persist intermediate reasoning or unvalidated JSON.
+            if choice.delta and choice.delta.content:
+                parts.append(choice.delta.content)
+                size += len(parts[-1])
+            if now - last >= 10:
+                store.check_cancel(run_id)
+                store.activity(run_id, f"已接收需求正文 {size} 字" if size else "模型正在准备需求正文",
+                               kind="spec_progress", subject=str(call_id))
+                last = now
+    finally:
+        stream.close()
+    if finish not in {"stop", "length"}:
+        raise IncompleteStream("需求响应未正常结束，已停止，未保存不完整的规格。")
+    return "".join(parts), usage, finish == "length"
 
 
 class BuildModelTimeout(ModelError):
@@ -212,6 +252,9 @@ class ModelRunner:
         if self.config.uses_funnel and not local:
             system += ("\n若提供 funnel，仅处理 active_candidates 内的方向，遵守用户偏好、排除项及已冻结范围。"
                        "禁止把延期或排除功能纳入首版，禁止新增产品方向或扩大范围。")
+        if phase == "engineering_design" and payload.get("分段设计"):
+            system += ("\n按分段设计和下方 JSON Schema 输出本段字段。"
+                       "已确认需求由程序合并，无需复述。契约优先写可执行规则，避免重复论述。")
         contract = schema.model_json_schema()
         if self.config.workflow_mode == "full" and not phase.startswith("project_"):
             contract = prompt_schema(contract) | {"title": contract.get("title", schema.__name__)}
@@ -230,6 +273,17 @@ class ModelRunner:
             task = f"{phase}:{role}:{input_hash}:{prompt_hash}:{stage}:{self.config.model if self.config.mode == 'mock' else route.name}"
             if self.config.mode != "mock":
                 task += ":" + digest(route.endpoint)[:16]
+        spec_limit = self.config.requirements_output_limit if phase == "requirements_spec" else None
+        if spec_limit and spec_limit != self.config.max_output_tokens:
+            task += f":limit-{spec_limit}"
+        manual = bool(self.config.recovery_id and task == self.config.recovery_task and not local)
+        if manual:
+            task += ":manual-" + self.config.recovery_id
+            if self.config.recovery_model:
+                route = replace(route, name=self.config.recovery_model)
+            if self.config.recovery_note:
+                payload = {**payload, "人工修复建议（遵守已确认范围和输出格式）": self.config.recovery_note}
+                input_hash = digest(payload)
         report_stage = phase.startswith("report_")
         repairable_stage = report_stage or file_stage or phase in {
             "project_plan", "project_probe", "project_review", "project_runtime_repair", "project_patch", "project_html_tail", "project_test_outline", "project_test_case",
@@ -257,7 +311,9 @@ class ModelRunner:
                     self.restored.add(task)
                 self.store.activity(self.run_id, f"复用 {phase} 结果", kind="cache_hit", subject=subject)
                 return result
-        if file_stage or (self.resuming and not self.config.uses_funnel and (report_stage or phase == "critique")):
+        if not manual and (file_stage or (
+            self.resuming and not self.config.uses_funnel and (report_stage or phase == "critique")
+        )):
             for saved_task, saved in self.store.cached_phase(self.run_id, phase):
                 if saved_task.startswith(task_prefix):
                     try:
@@ -297,7 +353,11 @@ class ModelRunner:
             if last_diagnostic
             else ""
         )
-        output_limit = self.config.max_output_tokens
+        if manual:
+            # A deliberate retry has its own bounded batch, even across process restarts.
+            first_attempt = len(previous)
+            attempt_limit = min(attempt_limit, 3)
+        output_limit = self.config.recovery_limit if manual else spec_limit or self.config.max_output_tokens
         if local:
             output_limit = min(output_limit, 2048)
         if phase == "plan_review":
@@ -314,14 +374,24 @@ class ModelRunner:
             raise ModelInvalidOutput(f"{task_label}已停止重复校验：{last_diagnostic}")
         for attempt in range(first_attempt, attempt_limit):
             limit = self.config.max_context_tokens
+            # Keep diagnostics in the ledger, but do not echo an unbounded exception back to the model.
+            hint = repair if len(repair) <= 1600 else repair[:1200] + "…（中间已省略）…" + repair[-320:]
             request_payload = payload
+            if phase in {"requirements_spec", "engineering_design", "project_probe", "project_plan", "project_review",
+                         "project_file", "project_patch", "plan_repair", "plan_review"}:
+                request_payload = project_report_context(payload, limit)
+                if phase == "engineering_design":
+                    request_payload = compact_design_input(system, request_payload, hint, limit)
+                if attempt == first_attempt and estimate_tokens(request_payload) < estimate_tokens(payload):
+                    self.store.activity(self.run_id, f"整理上下文：估算 {estimate_tokens(payload)} → "
+                                        f"{estimate_tokens(request_payload)} Token，完整原件保留。", kind="context")
             if phase in {"plan_repair", "plan_review"}:
                 # Repeated reviews need the entire plan, not the entire upstream discussion.
-                available = min(limit - estimate_tokens(system + repair) - 1,
+                available = min(limit - estimate_tokens(system + hint) - 1,
                                 12500 if phase == "plan_review" else 24000)
-                if estimate_tokens(payload) > available:
-                    request_payload = compact_plan_repair(payload, available)
-            outgoing, content = prepare_input(system, request_payload, repair, limit)
+                if estimate_tokens(request_payload) > available:
+                    request_payload = compact_plan_repair(request_payload, available)
+            outgoing, content = prepare_input(system, request_payload, hint, limit)
             provider = self.config.mode if route.deepseek or self.config.mode == "mock" else "api"
             request_estimate = estimate_input_tokens(system, content, provider=provider) + output_limit
             if local and request_estimate > self.config.scope_patch_tokens:
@@ -354,7 +424,11 @@ class ModelRunner:
                         "simulated": True,
                     }
                 else:
+                    streaming = phase == "requirements_spec" and (
+                        self.config.recovery_stream if manual else route.name.lower().startswith("qwen")
+                    )
                     completion = client.chat.completions.create(
+                        **({"stream": True, "stream_options": {"include_usage": True}} if streaming else {}),
                         model=route.name,
                         messages=[
                             {"role": "system", "content": system},
@@ -369,13 +443,15 @@ class ModelRunner:
                         ),
                         timeout=timeout,
                     )
-                    usage = completion.usage.model_dump(mode="json") if completion.usage else None
-                    raw = completion.choices[0].message.content if completion.choices else None
-                    truncated = bool(
-                        completion.choices and completion.choices[0].finish_reason == "length"
-                    )
+                    if streaming:
+                        raw, usage, truncated = read_spec_stream(
+                            completion, self.store, self.run_id, started, timeout, call_id
+                        )
+                    else:
+                        usage = completion.usage.model_dump(mode="json") if completion.usage else None
+                        raw = completion.choices[0].message.content if completion.choices else None
+                        truncated = bool(completion.choices and completion.choices[0].finish_reason == "length")
                     if truncated:
-                        output_limit = self.config.max_output_tokens
                         raise ValueError("模型输出被截断")
                     if not raw:
                         raise ValueError("模型返回空响应")
@@ -413,6 +489,10 @@ class ModelRunner:
                         raise
                 if validate:
                     validate(result)
+            except (httpx.TransportError, TimeoutError, IncompleteStream) as exc:
+                label = "请求超时" if isinstance(exc, (httpx.TimeoutException, TimeoutError)) else "响应中断"
+                self.store.end_call(call_id, "unknown", usage, time.monotonic() - started, diagnostic=label)
+                raise ModelError(f"{task_label}{label}，未收到完整结果，已停止自动重试。") from None
             except (APIConnectionError, APIStatusError) as exc:
                 status = getattr(exc, "status_code", None)
                 rejected = status is not None and 400 <= status < 500 and status not in {408, 499}
@@ -424,14 +504,27 @@ class ModelRunner:
                     {"total_tokens": 0} if rejected else usage,
                     time.monotonic() - started, diagnostic=label,
                 )
+                if phase == "requirements_spec" and (
+                    isinstance(exc, APITimeoutError) or status in {408, 504}
+                    or (status is None and time.monotonic() - started >= 30)
+                ):
+                    raise ModelError(f"{task_label}未收到完整结果（{label}），已停止自动重试。") from None
                 # A long construction request already spent its full network timeout.
                 # Let the user resume from the saved file instead of silently waiting again.
                 if phase.startswith("project_") and (isinstance(exc, APITimeoutError) or status == 408):
                     raise BuildModelTimeout(f"{task_label}调用模型超时，已保存此前的构建进度。") from None
+                if status == 402 or (status in {400, 403, 429} and any(
+                    term in str(exc).lower() for term in ("insufficient_quota", "insufficient balance",
+                    "insufficient_balance", "quota exceeded", "arrearage", "余额不足", "额度耗尽")
+                )):
+                    raise ModelError(f"{task_label}模型额度或余额不足，请核对额度后手动继续。") from None
                 if attempt + 1 < attempt_limit and (status is None or status in {408, 429} or status >= 500):
                     time.sleep(0.5 * (attempt + 1))
                     continue
                 raise ModelError(f"{task_label}调用模型失败（{label}）。") from None
+            except APIError:
+                self.store.end_call(call_id, "unknown", usage, time.monotonic() - started, diagnostic="响应异常")
+                raise ModelError(f"{task_label}接口响应异常，请检查模型和接口设置。") from None
             except ValueError as exc:
                 detail = redact_secrets(validation_detail(exc))
                 self.store.end_call(
@@ -442,6 +535,14 @@ class ModelRunner:
                     diagnostic=detail,
                 )
                 diagnostics.append(detail)
+                if truncated and phase == "requirements_spec" and attempt + 1 < attempt_limit:
+                    # Automatic escalation only within an explicitly selected ceiling.
+                    ceiling = 32768 if manual and self.config.recovery_expand else output_limit
+                    if output_limit < ceiling:
+                        output_limit = min(ceiling, output_limit * 2)
+                        self.store.activity(self.run_id, f"截断后调整单次上限为 {output_limit}", kind="budget")
+                    repair = "上次 JSON 被截断。请压缩描述、去除重复内容，保留所有必填字段、需求与验收标准，返回完整 JSON。"
+                    continue
                 if (repairable_stage or not repair) and attempt + 1 < attempt_limit:
                     repair = f"\n上次校验问题：{detail}。请按要求重新返回完整的 JSON。"
                     if file_stage:
@@ -463,7 +564,7 @@ class ModelRunner:
             self.store.complete_call(call_id, result.model_dump_json(), usage, time.monotonic() - started)
             self.store.check_cancel(self.run_id)
             return result
-        raise ModelError(f"{task_label}已达到请求次数上限。")
+        raise ModelError(f"{task_label}已达到请求次数上限。请在失败恢复区确认后重新尝试。")
 
 
 def allowed_generated_annotations(phase: str, errors: list[dict]) -> bool:
