@@ -749,7 +749,13 @@ class Store:
 
     def trace_bundle(self, run_id: str) -> dict:
         run = self.run(run_id)
-        data = dict(run_meta=run, activities=self.activities(run_id),
+        from integration.delivery import delivery_evidence
+
+        board = self.board(run_id, run["revision"])
+        config = RunConfig.model_validate_json(run["config"])
+        data = dict(mode=config.mode, delivery=delivery_evidence(board),
+                    decisions=[d.model_dump(mode="json") for d in board.decisions],
+                    run_meta=run, activities=self.activities(run_id),
                     model_calls=self.call_log(run_id, include_cached=True),
                     chat_messages=self.chat_messages(run_id),
                     revisions_summary=self.list_revisions(run_id))

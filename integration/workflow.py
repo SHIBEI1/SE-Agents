@@ -64,6 +64,7 @@ from integration.planning import (
     unique,
     validate_baseline,
     validate_plan,
+    validate_unique_outputs,
 )
 from integration.reporting import export_design_spec, export_markdown
 from integration.schemas import (
@@ -866,7 +867,7 @@ class Workshop:
         explicit = kind == "requirements_confirm" and (
             state.get("tier") in {"direct", "modular"} or self.model.config.deliberation_tier == "deliberate"
         )
-        explicit = explicit or (kind == "design_confirm" and self.model.config.stop_after_design)
+        explicit = self.model.config.explicit_spec_approval or explicit or (kind == "design_confirm" and self.model.config.stop_after_design)
         if funnel.state(board) and not require_review and not state.get("plan_action") and not explicit:
             answer = self.automatic({"approve": True, "snapshot": expected}, "冻结范围校验通过")
         else:
@@ -977,6 +978,11 @@ class Workshop:
                     evidence.judgment if evidence.judgment == "supported" else "refuted"
                 )
                 bound = True
+            if ref in conditions and ref in decision_policy.constraints(board):
+                evidence.constraint_id = ref
+                evidence.option_id = option.id
+                evidence.option_version = option.version
+                bound = True
             if not bound:
                 raise ValueError(f"确认项 {ref} 不属于当前待验证条件。")
             record_event(
@@ -992,7 +998,7 @@ class Workshop:
         # 核对事实异议/硬约束，重新评估收敛，再生成状态为 ready 的规格。门禁不放宽。
         return self.commit(
             state, "condition_attestation", board, halt=False, revise=False,
-            attest_confirmed=True, attest_pending=False, evidence_submitted=True,
+            attest_confirmed=True, attest_pending=False, evidence_submitted=True, checking_facts=True,
             negotiation_budget_stop=False,
             review_targets=[option.id] if board.deliberation.problem else [],
         )
@@ -1060,6 +1066,12 @@ class Workshop:
         board = self.store.board(state["run_id"], state["revision"])
         return self.confirm_engineering(state, "design_confirm", board.engineering.design)
 
+    @staticmethod
+    def approved_design_notes(board):
+        return [d.reason for d in board.decisions if d.kind == "design_confirm" and d.actor == "human"
+                and d.value.get("approve") and d.value.get("snapshot") == board.engineering.design_approval
+                and d.value.get("risk_ack")]
+
     def task_decompose(self, state: GraphState) -> GraphState:
         board = self.load(state, "task_decompose")
         engineering = board.engineering
@@ -1079,6 +1091,7 @@ class Workshop:
         engineering.plan = self.model.run(
             "task_decompose", "pm",
             {"设计规格": engineering.design.model_dump(),
+             "当前设计人工风险确认说明": self.approved_design_notes(board),
              "报告测试用例": [c.model_dump() for c in board.technical_report.test_cases]
                               if board.technical_report else [],
              "验收映射": {r.id: {"id": r.acceptance_id, "condition": r.acceptance,
@@ -1094,7 +1107,11 @@ class Workshop:
              "上一版评审意见": old_review.model_dump() if old_review else {},
              "最大并行任务数": engineering.max_parallel,
              "修改意见": [latest_feedback] if latest_feedback else []},
-            DevelopmentPlan, None if funnel.state(board) else lambda plan: validate_plan(plan, engineering.design),
+            DevelopmentPlan,
+            None if funnel.state(board) else lambda plan: validate_plan(plan, engineering.design),
+            # In funnel mode clean_plan removes out-of-scope tasks before validate_plan
+            # checks output ownership; only a cached (already validated) plan may bypass it.
+            **({"cache_validate": validate_unique_outputs} if funnel.state(board) else {}),
         )
         if funnel.state(board):
             engineering.plan_approval = None
@@ -1146,6 +1163,8 @@ class Workshop:
         unchanged = action == "unchanged" and engineering.plan_review is not None
         if not unchanged:
             payload = {"设计规格": engineering.design.model_dump(), "任务计划": engineering.plan.model_dump()}
+            if notes := self.approved_design_notes(board):
+                payload["当前设计人工风险确认说明"] = notes
             if facts:
                 payload["质量指标"] = facts
                 payload["评分要求"] = "返回总分 score 和 dimensions 各项分数与问题，键为 coverage, granularity, description, acceptance, duplication"
@@ -1225,6 +1244,8 @@ class Workshop:
         findings = [item.model_dump() for item in engineering.plan_review.findings if item.severity == "major"]
         source = context(board)
         source.pop("已确认需求规格", None)
+        if notes := self.approved_design_notes(board):
+            source["当前设计人工风险确认说明"] = notes
         review = engineering.plan_review
         # A score-only block plus task-specific suggestions can use a local patch.
         targets = {f.task_id for f in review.findings if f.task_id}
@@ -1679,6 +1700,12 @@ class Workshop:
 
     def technical_report(self, state: GraphState) -> GraphState:
         board = self.load(state, "technical_report")
+        if board.outcome == "partial":
+            scope = funnel.state(board)
+            if scope and (board.stop_reason or "").startswith("冻结范围校验未通过"):
+                scope.issues = [i for i in scope.issues
+                                if not (i.artifact_type == "technical_report" and i.code in {"INVALID_ARTIFACT", "PATCH_FAILED"})]
+                board.outcome = board.stop_reason = None
         f = funnel.state(board)
         if f:
             baseline = board.engineering.requirements
@@ -1738,6 +1765,14 @@ class Workshop:
         build = board.project_build
         if not build or not board.technical_report:
             raise ModelError("构建任务缺少已确认的技术报告。")
+        if build.design_fingerprint or build.plan_fingerprint:
+            eng = board.engineering
+            if (not eng or not eng.design or not eng.plan
+                    or build.design_fingerprint != fingerprint(eng.design)
+                    or build.plan_fingerprint != fingerprint(eng.plan)
+                    or eng.design_approval != build.design_fingerprint
+                    or eng.plan_approval != build.plan_fingerprint):
+                raise ModelError("构建来源规格或计划与确认版本不一致。")
         if build.report_hash != digest(board.technical_report.model_dump()):
             raise ModelError("技术报告与确认的版本不一致，请重新确认。")
         run_id = state["run_id"]
@@ -1749,6 +1784,12 @@ class Workshop:
         decisions = [
             build_decision(item.value) for item in board.decisions if item.kind == "project_clarify"
         ]
+
+        if board.engineering and build.design_fingerprint:
+            decisions.extend(self.approved_design_notes(board))
+            decisions.append("按确认任务计划逐项交付文件：" + str({
+                task.id: task.deliverables for task in board.engineering.plan.tasks
+            }))
 
         def decide(question: DesignQuestion) -> str:
             kind = "project_review_clarify"
@@ -1792,10 +1833,19 @@ class Workshop:
         except (ValueError, OSError) as exc:
             raise ModelError(f"构建未能完成。{exc}") from exc
         board.project_result = result
-        passed = result.acceptance is not None and result.acceptance.status == "passed"
+        from integration.delivery import delivery_evidence
+
+        evidence = delivery_evidence(board)
+        # The build run records project execution. Delivery additionally
+        # requires a clean task-to-file mapping and is gated independently.
+        passed = evidence["runtime"] == "passed"
         board.outcome = "completed" if passed and not result.review_notes else "partial"
         summary = result.acceptance.summary if result.acceptance else "该版本未记录运行验收。"
         board.stop_reason = f"项目已写入。{summary}"
+        if evidence["runtime"] == "unverified":
+            board.stop_reason += "浏览器或自动化测试未验证。"
+        if evidence["deviations"]:
+            board.stop_reason += "；".join(evidence["deviations"])
         if result.review_notes:
             board.stop_reason += "源码审查仍有待处理事项。"
         return self.commit(state, "project_build", board)
@@ -2545,6 +2595,25 @@ class Workshop:
         trade_study.evaluate(board, config)
         return self.commit(state, "score_feedback", board)
 
+    def attestation_checkpoint(self, state):
+        """Only advance over an unchanged, diagnostic-only snapshot from old select."""
+        key, base = state["run_id"], state["revision"]
+        latest = self.store.run(key)["revision"]
+        if latest != base + 1:
+            return state
+        prior = self.store.board(key, base)
+        current = self.store.board(key, latest)
+        funnel.guard(prior)
+        funnel.guard(current)
+        reason = "普通节点不能更换 H3 基线"
+        funnel.state(prior).spec_status = "BLOCKED"
+        funnel.record_issue(prior, "baseline", "BASELINE_INTEGRITY", reason)
+        prior.outcome, prior.stop_reason = "partial", reason
+        if current != prior:
+            return state
+        self.store.activity(key, "补证复核沿用原 H3 和人工选择，保留旧版重复冻结的失败记录。")
+        return {**state, "revision": latest}
+
     def select(self, state: GraphState) -> GraphState:
         board = self.load(state, "select")
         if board.deliberation:
@@ -2557,6 +2626,16 @@ class Workshop:
             rankings = rules.rankings(board, self.model.config.weights)
             if f := funnel.state(board):
                 eligible = get_eligible_candidates(board)
+                if f.scope_frozen:
+                    # A resumed pre-fix attestation can already be scheduled at select.
+                    # Preserve the human selection without re-snapshotting H3.
+                    selected_id = board.deliberation.frozen_option
+                    if selected_id not in eligible or ai_selected.id != selected_id:
+                        board.outcome, board.stop_reason = "partial", "原锁定方向未通过补证复核，请人工复查。"
+                        return self.commit(state, "select", board, halt=True)
+                    if state.get("attest_confirmed"):
+                        state = self.attestation_checkpoint(state)
+                    return self.commit(state, "select", board, halt=False)
                 rows = [{**row, **funnel.brief(board, eligible[row["option_id"]])}
                         for row in rankings if row["option_id"] in eligible]
                 if f.direction_frozen or len(rows) == 1:

@@ -310,6 +310,9 @@ def browser_smoke(plan, root, port, routes):
 
                 page.on("console", lambda msg: console.append(msg.text) if msg.type == "error" else None)
                 page.on("response", response_error)
+                page.on("requestfailed", lambda req: requests.append(
+                    {"url": req.url, "error": req.failure}) if req.resource_type in
+                    {"script", "document", "stylesheet", "fetch", "xhr"} else None)
                 allowed = root.as_uri() + "/" if plan.surface == "static" else origin + "/"
                 page.route("**/*", lambda r: r.continue_() if r.request.url.startswith(allowed)
                            else r.abort())
@@ -319,8 +322,15 @@ def browser_smoke(plan, root, port, routes):
                     response = page.goto(url)
                     if response and not response.ok:
                         raise ValueError(f"页面访问失败 HTTP {response.status}")
-                    page.locator("main:visible,h1:visible,form:visible,button:visible,"
-                                 "input:visible,[role=main]:visible,canvas:visible").first.wait_for()
+                    expected = [step.html for step in getattr(plan, 'checks', [])
+                                if step.method == "GET" and step.html and origin + step.path == url]
+                    if expected:
+                        for fragment in expected:
+                            if "<" not in fragment:
+                                page.get_by_text(fragment, exact=False).first.wait_for()
+                    if not expected or any("<" in fragment for fragment in expected):
+                        page.locator("main:visible,h1:visible,form:visible,button:visible,"
+                                     "input:visible,[role=main]:visible,canvas:visible").first.wait_for()
                     if page.locator("form input[type=password]").count() and not page.locator(
                         "input:visible,button:visible,a[href]:visible,select:visible,[role=button]:visible"
                     ).count():

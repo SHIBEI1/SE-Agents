@@ -31,6 +31,18 @@ from integration.storage import Store
 T = TypeVar("T", bound=BaseModel)
 
 
+class ProviderFailure(ModelError):
+    """Provider errors must never trigger source rewrites."""
+
+
+def retryable_provider_error(status, detail):
+    permanent = ("insufficient_quota", "insufficient balance", "余额不足", "欠费",
+                 "billing_hard_limit", "invalid_api_key", "model_not_found")
+    return (status is None or status in {408, 429} or status >= 500) and not any(
+        token in detail.lower() for token in permanent
+    )
+
+
 class BuildModelTimeout(ModelError):
     pass
 
@@ -219,6 +231,7 @@ class ModelRunner:
         schema: type[T],
         validate: Callable[[T], None] | None = None,
         *, subject: str | None = None, span_id: str | None = None,
+        cache_validate: Callable[[T], None] | None = None,
     ) -> T:
         subject = subject or _call_subject(phase, payload)
         route = self.routes[group_for(phase, role)]
@@ -277,8 +290,14 @@ class ModelRunner:
                 result = schema.model_validate_json(cached)
                 if validate:
                     validate(result)
+                if cache_validate:
+                    cache_validate(result)
             except ValueError:
+                # A cached result that no longer satisfies the business contract must not be
+                # reused forever: drop it and fall through to a fresh model call.
                 self.store.invalidate_cached(self.run_id, task, cached)
+                self.store.activity(self.run_id, f"{phase} 缓存结果未通过业务校验，已失效并重新生成",
+                                    kind="cache_invalidated", subject=subject, span_id=span_id)
             else:
                 if self.resuming and task not in self.restored:
                     self.store.record_cached(self.run_id, task, role, input_hash, prompt_hash,
@@ -293,7 +312,12 @@ class ModelRunner:
                         result = schema.model_validate_json(saved)
                         if validate:
                             validate(result)
+                        if cache_validate:
+                            cache_validate(result)
                     except ValueError:
+                        self.store.invalidate_cached(self.run_id, saved_task, saved)
+                        self.store.activity(self.run_id, f"{phase} 恢复结果未通过业务校验，已失效",
+                                            kind="cache_invalidated", subject=subject, span_id=span_id)
                         continue
                     self.store.activity(self.run_id, f"恢复 {phase} 结果", kind="cache_hit", subject=subject)
                     return result
@@ -310,6 +334,11 @@ class ModelRunner:
         if self.resuming and phase == "score" and first_attempt == attempt_limit:
             # One explicit recovery attempt after the failed batch, never a fresh retry loop.
             attempt_limit += 1
+        if (self.resuming and phase == "project_test_outline"
+                and first_attempt >= attempt_limit and previous):
+            # A resumed build gets exactly one directed recovery attempt after the outline
+            # retries were spent; the retry prompt carries the last diagnostic.
+            attempt_limit = first_attempt + 1
         if local:
             prefix = f"{phase}:{role}:{payload['scope_hash']}:"
             spent = sum(r["task"].startswith(prefix) for r in self.store.call_log(self.run_id))
@@ -326,6 +355,10 @@ class ModelRunner:
             if last_diagnostic
             else ""
         )
+        if phase == "project_test_outline" and last_diagnostic:
+            repair += (" setup 控制在 3500 字符以内，只保留最小 DOM 模拟与 vm 引用，"
+                       "不要内联或读取 index.html 全文（被测文件由依赖清单提供）；"
+                       "cases 每项只写唯一 name 和具体 goal。")
         output_limit = self.config.max_output_tokens
         if local:
             output_limit = min(output_limit, 2048)
@@ -374,7 +407,14 @@ class ModelRunner:
             truncated = False
             try:
                 if client is None:
-                    raw = canonical(mock_reply(phase, role, outgoing))
+                    if phase.startswith("project_") and self.config.model == "mock-campus":
+                        from integration.campus_fixture import fixture
+                        raw = canonical(fixture(phase, outgoing))
+                    elif phase.startswith("project_") and self.config.model == "mock-arithmetic":
+                        from integration.arithmetic_fixture import fixture
+                        raw = canonical(fixture(phase, outgoing))
+                    else:
+                        raw = canonical(mock_reply(phase, role, outgoing))
                     total = max(1, (len(system) + len(content) + len(raw)) // 3)
                     usage = {
                         "total_tokens": total,
@@ -459,10 +499,10 @@ class ModelRunner:
                 # Let the user resume from the saved file instead of silently waiting again.
                 if phase.startswith("project_") and (isinstance(exc, APITimeoutError) or status == 408):
                     raise BuildModelTimeout(f"{task_label}调用模型超时，已保存此前的构建进度。") from None
-                if attempt + 1 < attempt_limit and (status is None or status in {408, 429} or status >= 500):
+                if attempt + 1 < attempt_limit and retryable_provider_error(status, label + str(getattr(exc, 'body', ''))):
                     time.sleep(0.5 * (attempt + 1))
                     continue
-                raise ModelError(f"{task_label}调用模型失败（{label}）。") from None
+                raise ProviderFailure(f"{task_label}调用模型失败（{label}）。") from None
             except ValueError as exc:
                 detail = redact_secrets(validation_detail(exc))
                 self.store.end_call(

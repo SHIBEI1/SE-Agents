@@ -72,6 +72,24 @@ def summarize_build(run, events, result):
     return phases, list(files.values())
 
 
+def render_delivery(run, board, build):
+    if build.plan_fingerprint:
+        from integration.delivery import delivery_evidence
+
+        info = delivery_evidence(board)
+        mode = json.loads(run["config"])["mode"]
+        st.caption(f"{mode} · 来源 {build.source_run_id} · 设计 {build.design_fingerprint[:12]} "
+                   f"· 计划 {build.plan_fingerprint[:12]}")
+        st.write({"编排完成": info["orchestrated"],
+                  "已生成任务产物数": sum(t["task_output"] for t in info["tasks"].values()),
+                  "项目已写入": info["files_written"], "运行验证": info["runtime"],
+                  "交付检查通过": info["delivery_checks_passed"]})
+        for issue in info["deviations"]:
+            st.warning(issue)
+        with st.expander("任务、需求与交付证据"):
+            st.json(info)
+
+
 def render_build_monitor(store, run, board, *, live: bool = False, telemetry: bool = True):
     build = board.project_build
     run_id = run["id"]
@@ -102,6 +120,7 @@ def render_build_monitor(store, run, board, *, live: bool = False, telemetry: bo
         badge=status,
         tone=status_tone,
     )
+    render_delivery(run, board, build)
     completed = sum(file["状态"] in {"已完成", "已写入"} for file in files)
     file_metric = f"{completed}/{len(files)}" if files else "—"
     render_metric_strip([

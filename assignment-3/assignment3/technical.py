@@ -143,6 +143,48 @@ def validate_delivery(part: Delivery, requirements: list[Requirement]) -> None:
         part.tests = [part.tests[index] for index in sorted(selected)]
 
 
+_GWT_LABEL_EN = re.compile(r"(?:Given|When|Then)\s*[:：]?\s*", re.I)
+_GWT_LABEL_ZH = re.compile(r"(?:给定|当|则|那么)\s*[:：]?\s*")
+_GWT_ORDER_EN = ({"given"}, {"when"}, {"then"})
+_GWT_ORDER_ZH = ({"给定"}, {"当"}, {"则", "那么"})
+_GWT_TRIM = " \t\r\n，,；;。、:："
+_GWT_PUNCT = "，,；;。、\n"
+
+
+def _gwt_parts(text: str, pattern, order, chinese: bool = False) -> tuple[str, str, str] | None:
+    matches = list(pattern.finditer(text))
+    if chinese:
+        # A bare Chinese "当" also appears inside words such as 当前/当时; only a label
+        # following a Chinese separator (or the start of the text) counts.
+        matches = [m for m in matches if m.start() == 0 or text[m.start() - 1] in _GWT_PUNCT]
+    if len(matches) != 3:
+        return None
+    labels = [match.group(0).rstrip(_GWT_TRIM).lower() for match in matches]
+    if any(label not in group for label, group in zip(labels, order)):
+        return None
+    if text[: matches[0].start()].strip(_GWT_TRIM):
+        return None
+    parts = []
+    for index, match in enumerate(matches):
+        end = matches[index + 1].start() if index + 1 < len(matches) else len(text)
+        parts.append(text[match.end():end].strip(_GWT_TRIM))
+    if not all(parts):
+        return None
+    return parts[0], parts[1], parts[2]
+
+
+def split_acceptance(text: str) -> tuple[str, str, str] | None:
+    """Split a three-part acceptance sentence into (given, when, then).
+
+    Besides the canonical ``Given A When B Then C`` form, real model output also uses
+    Chinese punctuation (``Given A，When B，Then C``) or Chinese labels. Anything that is
+    not an unambiguous three-part scenario returns None: the repair path must never
+    infer a missing outcome from an approved acceptance text.
+    """
+    return (_gwt_parts(text, _GWT_LABEL_EN, _GWT_ORDER_EN)
+            or _gwt_parts(text, _GWT_LABEL_ZH, _GWT_ORDER_ZH, chinese=True))
+
+
 def context(board: Blackboard) -> dict:
     result = {
         "用户原始想法": board.idea,
@@ -214,10 +256,21 @@ def build_report(model: ModelRunner, board: Blackboard) -> tuple[TechnicalReport
     scope = model.run("report_scope", "pm", {"输入": source, "目录": SCOPE}, Scope,
                       None if repair else check_scope)
     if repair:
+        for title in SCOPE:
+            if title not in scope.sections:
+                patch = scope_repair.request(model, board, "technical_report", {
+                    "chapter": title, "instruction": SCOPE[title],
+                    "features": dict(f.baseline.required_features),
+                    "偏好": f.user_preferences,
+                    "返回": "只在 content 中填写缺少章节的正文，160 至 4800 字。",
+                }, scope_repair.ChapterPatch)
+                if not patch or len(patch.content) > 4800:
+                    raise scope_repair.ScopeViolation(f"缺少必填章节：{title}。")
+                scope.sections[title] = patch.content
         scope_repair.report_sections(model, board, scope.sections)
         actors = {r.id: r.actor for r in scope.requirements if not funnel.restricted(board, r.actor)}
         rows = [Requirement(id=r.id, actor=actors.get(r.id, "用户"), behavior=r.description,
-                            priority="必须", acceptance=r.acceptance)
+                            priority={"Must": "必须", "Should": "建议", "Could": "可选"}[r.priority], acceptance=r.acceptance)
                 for r in board.engineering.requirements.requirements]
         if rows != scope.requirements:
             f.repairs.append({"stage": "report_scope", "action": "restore_signed"})
@@ -290,6 +343,9 @@ def build_report(model: ModelRunner, board: Blackboard) -> tuple[TechnicalReport
                 if not any(clause_present(clause, text) for text in expected):
                     raise ValueError(f"裁决 {ref} 的条款「{clause}」缺少对应测试预期。")
 
+    # Only the repair path needs the cache-side business check; keeping the regular
+    # call signature unchanged avoids breaking existing runner doubles.
+    run_kwargs = {"cache_validate": check_tests} if repair else {}
     delivery = compact.delivery if compact else model.run(
         "report_tests",
         "user",
@@ -297,6 +353,7 @@ def build_report(model: ModelRunner, board: Blackboard) -> tuple[TechnicalReport
          **({"必须落实的重大裁决": source["必须落实的重大裁决"]} if rulings else {})},
         Delivery,
         None if repair else check_tests,
+        **run_kwargs,
     )
     if compact and not repair:
         check_tests(delivery)
@@ -312,10 +369,10 @@ def build_report(model: ModelRunner, board: Blackboard) -> tuple[TechnicalReport
             if row.id in covered:
                 continue
             # An approved scenario can be copied verbatim. Never infer missing outcomes.
-            match = re.fullmatch(r"Given (.+) When (.+) Then (.+)", row.acceptance, re.I)
-            if match:
-                delivery.tests.append(TestCase(requirements=[row.id], scenario=match[1],
-                                              action=match[2], expected=match[3]))
+            parts = split_acceptance(row.acceptance)
+            if parts:
+                delivery.tests.append(TestCase(requirements=[row.id], scenario=parts[0],
+                                              action=parts[1], expected=parts[2]))
         if delivery.model_dump() != original_tests:
             f.repairs.append({"stage": "report_tests", "action": "restore_signed"})
         try:

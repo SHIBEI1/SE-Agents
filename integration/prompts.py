@@ -94,7 +94,7 @@ TASKS = {
         "给每个实际 option_id 及 version 逐项检查给出的 constraint_id。"
         "checks 必须逐个覆盖 constraints 的全部键，每个键只出现一次，不得遗漏、杜撰或重复。"
         "basis 为 unverified 时 result 只能填 UNKNOWN 或 FAIL，不得填 PASS，也不要填 evidence_ids；"
-        "只有 basis 为 evidence 且 evidence_ids 来自输入中的登记证据时，result 才能填 PASS 或 FAIL。"
+        "design 可填 PASS、FAIL 或 UNKNOWN，evidence_ids 必须为空。evidence 可填 PASS、FAIL 或 UNKNOWN，须引用对应登记证据。"
         "每条 rationale 用一个短句，仅写关键设计机制、冲突或缺少的验证。"
         "设计机制在文本上即可推出满足时，用 PASS 和 design，写出对应机制。"
         "需要权限、测试、外部资源或时限等事实且资料不全时，用 UNKNOWN 和 unverified。"
@@ -131,7 +131,7 @@ TASKS = {
         "为每个实际 requirement_id 提供一条 links，引用最直接的用户输入或已批准 ADR。"
         "每个 source_ids 必须存在于 user_sources 或 design_decisions。rationale 说明具体来源对应关系。"
         "仅根据已知依据建立映射。若需求同时有原始输入和方案决策依据，请同时引用。"
-        "每个已批准 ADR 必须至少关联一条需求。只建立映射，不能改写需求和验收条件。"
+        "逐一检查 design_decisions 全部键（包括 DEC 和 ADR）在 links 的 source_ids 并集中均已出现。每个已批准 ADR 必须至少关联一条需求。只建立映射，不能改写需求和验收条件。"
     ),
     "internal_resolution": (
         "根据用户目标与约束、候选方案和各角色的交叉评价，提出价值冲突与方案取舍的工作决定。"
@@ -210,7 +210,9 @@ TASKS = {
         "校验覆盖依赖编号，完成标准中仅用自然语言提到某个需求不会计为覆盖。"
         "不要用模块覆盖替代逐条需求覆盖。完成标准应指向具体行为、测试或文档检查。"
         "依赖可引用后面的任务，程序会排序；不要凭空制造串行依赖，独立模块允许并行。"
-        "代码和测试 deliverables 为项目相对路径，接口、数据初始化等共同依赖应先安排。"
+        "deliverables 每项仅写唯一项目相对文件路径，说明和测试前置记录写入 done_criteria，禁止冒号、括号注释。"
+        "不得多人拥有同一文件。共享入口仅由集成任务交付，测试和验收必须依赖所测实现，文档依赖约定接口。"
+        "接口、数据初始化等共同依赖应先安排。"
         "收到评审意见或用户反馈时，以「上一版完整任务计划」为基线重新输出完整计划。"
         "逐条解决仍成立的评审意见，优先修订原任务的验收标准和直接依赖。"
         "同一职责已有任务承接时在原任务上修改，避免每轮添加重复的补丁任务。"
@@ -220,7 +222,7 @@ TASKS = {
     "plan_review": (
         "顶层仅返回 score、dimensions、findings。五维分数放在 dimensions 中，不要写 score_dimensions。"
         "每个维度只列可执行的精简扣分项，upstream_conflict 仅能出现在具体 finding 内。"
-        "你独立检查任务计划是否完整承接设计规格，依赖是否合理，完成标准能否验收。"
+        "结合当前设计人工风险确认说明核对歧义，仍须验证每项决议均有实现和测试。你独立检查任务计划是否完整承接设计规格，依赖是否合理，完成标准能否验收。"
         "对照每条Must需求、模块接口和测试任务，指出具体遗漏、语义依赖错误及越界任务。"
         "重大缺陷用 major，建议用 minor。task_id 引用实际任务，整体问题可为null。"
         "只有确实缺失必须行为的实现或可执行验收、验收不可达、违反硬约束、严重安全隐私或数据完整性问题才用 major。"

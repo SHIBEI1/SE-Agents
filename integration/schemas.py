@@ -57,6 +57,7 @@ class RunConfig(Record):
     mode: Literal["mock", "deepseek", "api"] = "mock"
     chat_mode: bool = False
     technical_mode: bool = False
+    explicit_spec_approval: bool = Field(default=False, exclude_if=lambda value: not value)
     stop_after_design: bool = False
     workflow_mode: Literal["legacy", "full", "planning"] = "legacy"
     internal_deliberation: bool = False
@@ -527,6 +528,9 @@ class Decision(Record):
 
 
 class Evidence(Record):
+    constraint_id: str | None = Field(default=None, exclude_if=lambda v: v is None)
+    option_id: str | None = Field(default=None, exclude_if=lambda v: v is None)
+    option_version: int | None = Field(default=None, exclude_if=lambda v: v is None)
     id: str
     source: Text
     excerpt: Text
@@ -819,6 +823,8 @@ class TechnicalReport(Record):
 
 
 class ProjectBuild(Record):
+    design_fingerprint: str | None = None
+    plan_fingerprint: str | None = None
     source_run_id: str
     source_revision: int
     report_hash: str

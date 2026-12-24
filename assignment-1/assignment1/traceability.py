@@ -328,7 +328,7 @@ def validate_trace(
             raise ValueError(f"{item.requirement_id} 引用了不存在、过期或重复的需求来源。")
         used.update(refs)
     if not decisions <= used:
-        raise ValueError("每项已确认的设计决策必须关联至少一条需求。")
+        raise ValueError(f"每项已确认的设计决策必须关联至少一条需求。缺失编号：{sorted(decisions - used)}")
     validate_ruling_links(board, spec, reply.links)
 
 

@@ -1,244 +1,227 @@
-"""真实模型贯通全链路：跑通人工漏斗三轮 + 设计规格 + 需求规格 + 任务编排。
-
-在 homework1 基线上编织一个"演示决策者"，对 full 流程里的所有人工请求自动应答，
-一路采纳推荐到需求规格与任务计划，验证分支自述的最大遗留（真实模型未贯通第三轮与设计交付）。
-
-运行（在 homework1-dev 目录）：
-    DEEPSEEK_API_KEY=<key> DEEPSEEK_MODEL=deepseek-chat \
-        .venv/Scripts/python.exe -X utf8 scripts/run_full_e2e.py
-
-仅用于真实验证，非生产交互逻辑。
-"""
-
-from __future__ import annotations
-
+"""Isolated full workflow. Real decisions are entered interactively."""
 import argparse
+import io
 import json
 import os
 import sys
-import time
+import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-for folder in (ROOT, ROOT / "assignment-1", ROOT / "assignment-2/src", ROOT / "assignment-3"):
-    sys.path.insert(0, str(folder))
+sys.path[:0] = [str(ROOT / p) for p in (".", "assignment-1", "assignment-2/src", "assignment-3")]
 
+from assignment3.project import recover_project  # noqa: E402
 from dotenv import load_dotenv  # noqa: E402
+from orchestrator.contracts import validate_design_spec, validate_handoff_manifest  # noqa: E402
 
+from integration.acceptance import trace_matrix  # noqa: E402
+from integration.delivery import delivery_evidence  # noqa: E402
+from integration.model_routes import resolve_model  # noqa: E402
 from integration.models import configured_model  # noqa: E402
+from integration.schemas import RunConfig  # noqa: E402
+from integration.secret_guard import redact_secrets  # noqa: E402
 from integration.service import Service  # noqa: E402
+from integration.spec_adapter import handoff_zip, standalone_plan  # noqa: E402
+from scripts.run_benchmark_suite import answer  # noqa: E402
 
-load_dotenv(ROOT / ".env", encoding="utf-8-sig")
-
-DATA_DIR = ROOT / "data" / "full_e2e"
-IDEA = (
-    "做一个校园自习空间查询系统，帮助学生出发前查找开放空间，减少白跑。"
-    "首版只用公开或授权的数据。"
-)
-REASON = "真实贯通验证：采纳当前推荐并确认全部人工决策，继续到设计规格与任务编排。"
-
-# 同一确认请求可能被"核对假设->补证"循环多次访问，用计数决定本轮应答。
-_VISITS: dict[str, int] = {}
-
-
-def _approval_answer(kind: str, payload: dict) -> dict:
-    visit = _VISITS.get(kind, 0) + 1
-    _VISITS[kind] = visit
-    # 第一轮：有可核对假设 -> 进入逐条核对流程
-    if visit == 1 and payload.get("review_count"):
-        return {"action": "review_assumptions", "snapshot": payload["snapshot"]}
-    if payload.get("approval_blocked"):
-        if kind == "proposal_confirm" and payload.get("scope_frozen") and payload.get("evidence_targets"):
-            ids = list(payload["evidence_targets"])[:2]
-            return {
-                "action": "provide_evidence",
-                "snapshot": payload["snapshot"],
-                "issue_ids": ids,
-                "verdict": "supported",
-                "source": "校方公开自习空间开放时间页面 https://open.example.edu.cn/rooms（课程演示数据源）",
-                "excerpt": "试点空间开放时间由校方公开页面发布，字段含开放时段与更新时间，可作为首版静态数据源；验收阶段核实现场一致性。",
-            }
-        return {
-            "approve": False,
-            "snapshot": payload["snapshot"],
-            "feedback": "请补充关键异议的证据与处置后再提交。",
-        }
-    value = {"approve": True, "snapshot": payload["snapshot"]}
-    if payload.get("needs_risk_ack"):
-        value["risk_ack"] = True
-    return value
+IDEAS = {
+    "A": "静态网页四则运算练习系统。依次生成加减乘除，检查答案并计分，答错显示正确答案。"
+         "使用 index.html、Node.js 自动化测试。题目、数字输入、反馈、下一题和计分元素的 id "
+         "依次为 question、answer、result、next、score。题目格式为整数 运算符 整数，使用 +-*/，除法整除。"
+         "表单提交，答对显示正确，计分显示答对数 / 总题数。",
+    "B": "校园自习空间查询系统，使用公开或授权数据，按楼栋和开放状态筛选，展示来源和更新时间。"
+         "支持提交纠错并在重启后查询，使用 Python、SQLite 和浏览器页面。",
+}
 
 
-def auto_answer(request: dict) -> dict:
-    kind = request["kind"]
-    payload = request["payload"]
-
-    if kind in {"proposal_confirm", "requirements_confirm", "design_confirm", "plan_confirm"}:
-        return _approval_answer(kind, payload)
-
-    if kind == "funnel_directions":
-        picks = payload.get("recommended_ids") or [item["id"] for item in payload["options"][:2]]
-        value = {
-            "option_ids": picks[:3],
-            "keep_recommended": True,
-            "preferences": "优先降低查找成本，首版只做信息查询与维护，不做实时占用检测和在线预约。",
-            "excluded_features": ["实时座位占用检测", "在线预约", "导航路线规划", "支付"],
-        }
-        return value
-
-    if kind == "select":
-        rankings = payload["rankings"]
-        if not rankings:
-            raise RuntimeError("select 无可选候选")
-        recommended = payload.get("recommended_id")
-        chosen = recommended if recommended in [r["option_id"] for r in rankings] else max(
-            rankings, key=lambda r: r.get("score") or r.get("total") or 0
-        )["option_id"]
-        value = {"option_id": chosen}
-        return value
-
-    if kind == "funnel_tradeoff":
-        return {"choice": "accept"}
-
-    if kind == "funnel_assumption":
-        value = {
-            "action": "confirm",
-            "ref": payload["ref"],
-            "snapshot": payload["snapshot"],
-        }
-        if payload.get("needs_evidence"):
-            value["source"] = "课程项目约定与公开校园信息"
-            value["excerpt"] = "首版仅使用公开或已授权的数据验证原型。"
-        return value
-
-    if kind == "funnel_reopen":
-        return {"approve": True}
-
-    if kind == "condition_attest":
-        # 演示决策者以书面授权口径逐条确认待验证条件（门禁仍由独立复核关闭）。
-        return {
-            "snapshot": payload["snapshot"],
-            "confirmor": "课程验收教师（演示书面确认）",
-            "conditions": [
-                {
-                    "ref": ref,
-                    "verdict": "supported",
-                    "source": "校方书面授权说明（课程演示）",
-                    "excerpt": "校方同意首版使用其公开自习空间开放时间信息验证原型，数据以试点页面为准。",
-                }
-                for ref in payload["conditions"]
-            ],
-        }
-
-    if kind == "resolve":
-        if payload["issue"]["kind"] == "value":
-            return {"choice": "优先快速验证查询价值，接受人工更新的维护成本。"}
-        return {"verdict": "defer"}
-
-    if kind in {"design_clarify", "project_clarify", "project_review_clarify"}:
-        return {"reply": "按课程原型范围处理，你决定具体技术细节。"}
-
-    if kind == "frame":
-        return payload.get("frame") or {
-            "audience": "在校大学生",
-            "goal": "减少查找开放自习空间的时间",
-            "constraints": "六周课程项目，使用公开或授权数据验证原型。",
-        }
-
-    if kind == "shortlist":
-        return {"option_ids": [item["id"] for item in payload["options"][:3]]}
-
-    raise RuntimeError(f"未知人工请求 {kind}（payload keys={list(payload)}）")
+def save(path, data):
+    text = json.dumps(data, ensure_ascii=False, indent=2)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(redact_secrets(text), encoding="utf8")
+    tmp.replace(path)
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--resume", help="续跑已有 run_id")
-    args = parser.parse_args()
+def drive(service, key, real, state, resume=False):
+    for _ in range(64):
+        row = service.store.run(key)
+        state["stage"] = row["stage"]
+        request = service.request(key)
+        if resume and row["status"] == "partial" and not request:
+            board = service.store.board(key)
+            if any(check(row, board) for check in (
+                service.can_recover_report, service.can_recover_plan, service.can_recover_requirements
+            )):
+                resume = False
+                service.execute(key)
+                continue
+        if request:
+            state["stage"] = request["kind"]
+            print(key, state["stage"], flush=True)
+            service.execute(key, answer(request, real), demo=not real)
+        elif row["status"] in {"queued", "failed", "interrupted"}:
+            service.execute(key)
+        else:
+            return row
+        row = service.store.run(key)
+        if row["status"] in {"failed", "interrupted"}:
+            return row
+    raise ValueError("超过人工节点上限")
 
-    if not os.environ.get("DEEPSEEK_API_KEY", "").strip():
-        raise SystemExit("请先设置 DEEPSEEK_API_KEY")
 
-    config = configured_model().model_copy(update={
-        "workflow_mode": "full",
-        "human_funnel": True,
-        "autonomous_intake": True,
-        "condition_attestation": True,
-        "max_parallel_tasks": 2,
-        "chat_mode": False,
-        "max_output_tokens": 8192,
-        "auto_expand_budget": False,
-    })
-
-    service = Service(DATA_DIR)
-    if args.resume:
-        run_id = args.resume
-        saved = service.config(run_id)
-        config = saved  # 续跑沿用原配置，不再改预算
-        # 续跑时假设核对已完成，跳过 review 分支，直接补证/批准
-        _VISITS["proposal_confirm"] = 2
-        print(f"[贯通] 续跑 run_id={run_id} mode={config.mode}", flush=True)
+def configuration(args, real):
+    if real:
+        load_dotenv(ROOT / ".env", encoding="utf-8-sig")
+        cfg = configured_model()
+        routes = [(g, resolve_model(cfg, g)) for g in ("DRAFT", "CODE", "REVIEW")]
+        if not args.max_calls or args.max_calls < 2 or not sys.stdin.isatty():
+            raise ValueError("真实运行需交互终端及 --max-calls 总请求上限")
+        for group, route in routes:
+            print(group, route.name, route.endpoint)
+        print("总请求上限", args.max_calls, "将本机执行生成代码，请使用隔离环境。")
+        if input("确认配置、预算及执行风险后输入 RUN：") != "RUN":
+            raise ValueError("未授权")
     else:
-        run_id = service.create(IDEA, config)
-        print(f"[贯通] 新建 run_id={run_id} mode={config.mode}", flush=True)
+        cfg = RunConfig(model="mock-arithmetic" if args.case == "A" else "mock-campus")
+    cfg = RunConfig.model_validate({**cfg.model_dump(), "workflow_mode": "full",
+        "explicit_spec_approval": True, "autonomous_intake": True, "human_funnel": True, "condition_attestation": True,
+        "max_calls": args.max_calls if real else 100, "auto_expand_budget": False,
+        "max_output_tokens": 8192})
+    return cfg
 
-    started = time.time()
-    if not args.resume:
-        row = service.execute(run_id)
-    steps = 0
-    seen_kinds: dict[str, int] = {}
 
-    while steps < 400:
-        steps += 1
-        request = service.request(run_id)
-        row = service.store.run(run_id)
-        status, stage = row["status"], row["stage"]
-        elapsed = int(time.time() - started)
-        print(
-            f"[{steps:03d}] t+{elapsed}s status={status} stage={stage} "
-            + (f"request={request['kind']}" if request else "(无待答请求)"),
-            flush=True,
-        )
+def check_practice(out, result, state):
+    from orchestrator.verification import check
 
-        if request is None:
-            break
+    from integration.practice_check import exercise
 
-        kind = request["kind"]
-        seen_kinds[kind] = seen_kinds.get(kind, 0) + 1
-        try:
-            value = auto_answer(request)
-        except Exception as exc:  # noqa: BLE001
-            print(f"     !! 应答构造失败 {kind}: {exc}", flush=True)
-            break
-        answer = {"request_id": request["id"], "value": value, "reason": REASON}
-        print(f"     -> {kind}: {json.dumps(value, ensure_ascii=False)[:140]}", flush=True)
-        try:
-            row = service.execute(run_id, answer=answer)
-        except Exception as exc:  # noqa: BLE001
-            print(f"     !! 提交失败 {kind}: {type(exc).__name__}: {str(exc)[:300]}", flush=True)
-            break
+    root = out / "project"
+    if "index.html" not in (root / "README.md").read_text(encoding="utf8"):
+        raise ValueError("README 未说明 index.html 入口")
+    modules = ROOT / "data/browser/node_modules"
+    if modules.is_dir():
+        os.environ.setdefault("NODE_PATH", str(modules))
+    files = {name: (root / name).read_text(encoding="utf8") for name in result.files}
+    state["standalone_browser"] = check(files, None)
+    if state["standalone_browser"]["errors"]:
+        raise ValueError(str(state["standalone_browser"]["errors"]))
+    state["interaction"] = exercise(root)
 
-    row = service.store.run(run_id)
-    board = service.store.board(run_id)
-    calls = service.store.call_log(run_id)
-    print("\n===== 真实贯通结果 =====", flush=True)
-    print(f"run_id      = {run_id}", flush=True)
-    print(f"status      = {row['status']}", flush=True)
-    print(f"stage       = {row['stage']}", flush=True)
-    print(f"outcome     = {board.outcome}", flush=True)
-    print(f"stop_reason = {board.stop_reason}", flush=True)
-    print(f"设计规格    = {'已生成' if board.engineering and board.engineering.design else '未生成'}", flush=True)
-    print(f"需求规格    = {'已生成' if board.engineering and board.engineering.requirements else '未生成'}", flush=True)
-    print(f"任务计划    = {'已生成' if board.engineering and board.engineering.plan else '未生成'}", flush=True)
-    print(f"模型调用    = {len(calls)} 次", flush=True)
-    print(f"人工请求统计 = {seen_kinds}", flush=True)
-    print(f"用时        = {int(time.time() - started)}s", flush=True)
-    bad = [c for c in calls if c["status"] != "ok"]
-    if bad:
-        print(f"非 ok 调用 {len(bad)} 次：", flush=True)
-        for c in bad[:10]:
-            print(f"  {c['task'].split(':')[0]} {c['status']} {str(c.get('diagnostic'))[:200]}", flush=True)
+
+def execute(args, state):
+    out = args.output_dir.resolve()
+    real = args.real
+    cfg = configuration(args, real)
+    service = Service(out / "session")
+    if args.resume:
+        key = state["source"]
+        saved = service.config(key)
+        if (saved.mode, saved.model, saved.max_calls, saved.base_url) != (
+                cfg.mode, cfg.model, cfg.max_calls, cfg.base_url):
+            raise ValueError("续跑模式、模型、地址或预算与原会话不一致")
+    else:
+        key = state["source"] = service.create(IDEAS[args.case], cfg)
+        save(out / "report.json", state)
+    save(out / "report.json", state)
+    try:
+        row = drive(service, key, real, state, args.resume)
+        board = service.store.board(key)
+        state["stage"] = row["stage"]
+        if not service.can_build(row, board):
+            raise ValueError(str(board.stop_reason or row.get("error") or row["status"]))
+        state["stage"] = "handoff"
+        eng = board.engineering
+        package = handoff_zip(eng, key)
+        with zipfile.ZipFile(io.BytesIO(package)) as z:
+            validate_handoff_manifest(json.loads(z.read("manifest.json")))
+            spec = validate_design_spec(json.loads(z.read("spec.json")))
+            plan = standalone_plan(spec, json.loads(z.read("plan.json")))
+        (out / "handoff.zip").write_bytes(package)
+        save(out / "standalone.json", plan)
+        save(out / "matrix.json", trace_matrix(board))
+        state["orchestration"] = "completed"
+        state["task_outputs"] = {k: bool(t.output) for k, t in eng.tasks.items()}
+        state["stage"] = "create_build"
+        if not state.get("build"):
+            remaining = cfg.max_calls - len(service.store.call_log(key))
+            if remaining <= 0:
+                raise ValueError("构建请求预算耗尽")
+            state["build"] = service.create_build(key, row["revision"], str(out / "project"),
+                verify_locally=True, use_source_config=True, build_max_calls=remaining)
+            save(out / "report.json", state)
+        build = state["build"]
+        row = drive(service, build, real, state)
+        state["stage"] = row["stage"]
+        delivery = service.store.board(build)
+        state["origin"] = delivery.project_build.model_dump()
+        result = delivery.project_result
+        if not result:
+            raise ValueError(str(delivery.stop_reason or row.get("error") or row["status"]))
+        if recover_project(delivery.project_build, build) != result:
+            raise ValueError("交付文件哈希或构建标记不匹配")
+        evidence = delivery_evidence(delivery)
+        save(out / "delivery.json", evidence)
+        state["files"] = result.files
+        state["build_written"] = True
+        state["review"] = result.review_notes
+        state["stage"] = "manifest"
+        if evidence["deviations"]:
+            raise ValueError(str(evidence["deviations"]))
+        state["stage"] = "runtime"
+        acceptance = result.acceptance
+        state["runtime"] = acceptance.model_dump() if acceptance else None
+        if row["status"] != "completed" or not acceptance or acceptance.status != "passed":
+            raise ValueError(str(delivery.stop_reason))
+        if acceptance.browser_smoke["status"] != "passed" or not acceptance.test_metrics.get("passed"):
+            raise ValueError("未验证浏览器或自动化测试")
+        if args.case == "B" and acceptance.persistence_check["status"] != "passed":
+            raise ValueError("未验证重启持久化")
+        if args.case == "A":
+            state["stage"] = "browser_interaction"
+            check_practice(out, result, state)
+        state["stage"] = "complete"
+        state["status"] = "passed"
+    finally:
+        for name in ("source", "build"):
+            if state.get(name):
+                save(out / f"{name}-trace.json", service.store.trace_bundle(state[name]))
+                calls = service.store.call_log(state[name])
+                state.setdefault("usage", {})[name] = dict(
+                    calls=len(calls), tokens=sum(c["tokens"] or 0 for c in calls),
+                    elapsed=sum(c["elapsed"] or 0 for c in calls), estimated=not real,
+                )
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--mock", action="store_true")
+    modes.add_argument("--real", action="store_true")
+    parser.add_argument("--case", choices=IDEAS, default="A")
+    parser.add_argument("--max-calls", type=int)
+    parser.add_argument("--output-dir", type=Path, default=ROOT / "data/full_e2e")
+    parser.add_argument("--resume", action="store_true")
+    args = parser.parse_args()
+    out = args.output_dir
+    out.mkdir(parents=True, exist_ok=True)
+    path = out / "report.json"
+    state = {"mode": "real" if args.real else "mock", "case": args.case, "simulated_decisions": not args.real}
+    if args.resume:
+        old = json.loads(path.read_text(encoding="utf8"))
+        if any(old[k] != v for k, v in state.items()) or not old.get("source"):
+            parser.error("续跑须匹配已有案例和模式")
+        state.update({k: old[k] for k in ("source", "build") if k in old})
+    elif any(out.iterdir()):
+        parser.error("请使用空目录或 --resume")
+    state.update(status="incomplete", stage="preflight")
+    try:
+        execute(args, state)
+    except Exception as exc:
+        state.update(status="blocked", error=redact_secrets(f"{type(exc).__name__}: {exc}"))
+        print(state["stage"], state["error"], file=sys.stderr)
+    save(path, state)
+    print(path, state["status"])
+    return int(state["status"] != "passed")
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

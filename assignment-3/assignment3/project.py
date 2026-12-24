@@ -32,7 +32,14 @@ from assignment3.acceptance import (
 from assignment3.contracts_check import build_interface_index, check_cross_file_contracts
 from integration import prompts
 from integration.context_budget import ContextBudgetExceeded, estimate_tokens
-from integration.models import BuildModelTimeout, ModelError, ModelOutputTruncated, ModelRunner
+from integration.models import (
+    BuildModelTimeout,
+    ModelError,
+    ModelInvalidOutput,
+    ModelOutputTruncated,
+    ModelRunner,
+    ProviderFailure,
+)
 from integration.schemas import (
     DesignQuestion,
     ProjectAcceptance,
@@ -420,6 +427,12 @@ def validate_source(path: str, source: SourceFile) -> None:
         if "html" in document.opened and not {"body", "html"} <= document.closed:
             raise ValueError(f"{path} HTML 文档不完整，缺少 </body> 或 </html>。请输出完整紧凑页面，"
                              "删除大型内嵌第三方库，使用浏览器原生能力；不能交付截断源码。")
+        visible = re.sub(r"(?is)<(script|style|head)\b.*?</\1>|<!--.*?-->", "", content)
+        text = re.sub(r"<[^>]*>", "", visible).strip()
+        if re.fullmatch(r"(?i)(?:TODO|施工中|待实现|敬请期待|placeholder|__CONTENT__)[.。…]*", text) or (
+            not text and not re.search(r"<(?:script|input|canvas|img|video|svg)\b", content, re.I)
+        ):
+            raise ValueError(f"{path} 为空壳或占位页面。")
         if document.scripts:
             raise ValueError(f"{path} 的 script 标签未闭合。请补全脚本，勿内嵌大型第三方库。")
         if not re.search(r"<\w+", content):
@@ -650,12 +663,32 @@ def generate_files(
         for path in entries if path.endswith(".py")
     }
     file_map: dict[str, str] = {}
+    # Explicit human review decision: allow one directed repair of frozen acceptance tests.
+    # Off by default; every release is recorded as an auditable review activity.
+    allow_frozen_repair = os.environ.get("SE_AGENTS_FROZEN_TEST_REPAIR") == "1"
+    repaired_tests: set[str] = set()
 
     def generate(entry: PlannedFile, problems: list[str], *, layer_patch=False) -> None:
         action = "修复" if problems else "生成"
         kind = "file_repair" if problems else "file"
         dependency_code = {path: file_map[path] for path in entry.dependencies}
         existing = file_map.get(entry.path)
+        frozen_test = existing is not None and problems and (
+            (plan.acceptance and entry.path in plan.acceptance.tests)
+            or entry.path.startswith(("tests/", "test/"))
+            or re.search(r"(^|/)(test_|[^/]+[.]test[.])", entry.path)
+        )
+        frozen_repair = frozen_test and allow_frozen_repair and bool(problems)
+        if frozen_test and verify_locally and not frozen_repair:
+            raise ProjectRepairError(f"已冻结验收测试 {entry.path}，请修复实现或人工复核。")
+        if frozen_repair and entry.path not in repaired_tests:
+            repaired_tests.add(entry.path)
+            model.store.activity(
+                model.run_id,
+                f"用户授权定向修复冻结测试 {entry.path}（决定来源：用户授权；"
+                f"依据独立审查 {len(problems)} 项问题，不删减或跳过测试）",
+                kind="review", state="approved", subject=entry.path,
+            )
         related_code = {
             path: source for path, source in file_map.items()
             if problems and path != entry.path and path not in dependency_code
@@ -698,6 +731,8 @@ def generate_files(
                     html_prefix = incomplete_html_prefix(entry.path, cached_content)
                 model.store.activity(model.run_id, f"{entry.path} 的旧缓存未通过当前校验，重新生成当前文件。")
             else:
+                if frozen_test and not frozen_repair and cached_content != existing:
+                    raise ProjectRepairError(f"拒绝替换已冻结测试 {entry.path}。")
                 file_map[entry.path] = cached_content
                 return
         # The checkpoint above binds the complete report, including omitted sections.
@@ -720,6 +755,8 @@ def generate_files(
         )
 
         def check(output: SourceFile) -> None:
+            if frozen_test and not frozen_repair and output.content != existing:
+                raise ProjectRepairError(f"拒绝替换已冻结测试 {entry.path}。")
             validate_source(entry.path, output)
             issues = check_cross_file_contracts({**file_map, entry.path: output.content}, known_paths=set(entries))
             for issue in issues:
@@ -768,7 +805,7 @@ def generate_files(
                     check(result)
                 except BuildModelTimeout:
                     raise
-                except (ModelError, ValueError) as exc:
+                except (ModelInvalidOutput, ValueError) as exc:
                     # 局部补丁反复为空、重叠或未改变文件时退回整文件重写，避免修复循环空转。
                     model.store.activity(
                         model.run_id,
@@ -818,7 +855,7 @@ def generate_files(
                 model.run_id, str(exc), time.monotonic() - started,
                 kind=kind, state="failed", subject=entry.path, span_id=span_id,
             )
-            if isinstance(exc, BudgetLimit):
+            if isinstance(exc, (BudgetLimit, ProviderFailure)):
                 raise
             error_type = (BuildModelTimeout if isinstance(exc, BuildModelTimeout)
                           else ProjectRepairError if problems else ModelError)
@@ -892,7 +929,7 @@ def generate_files(
                 path = issue["path"]
                 if issue["severity"] == "warning":
                     if issue["code"] == "missing_static_asset":
-                        # 模板引用的静态资源缺失只影响样式或前端脚本加载，不阻断构建与后端验收。
+                        # 生成期间暂缓，完整清单在每次运行验收前复查。
                         continue
                     if layer < LAYERS[2] and any(name == LAYERS[2] for name, _ in layers):
                         continue
@@ -941,7 +978,7 @@ def generate_files(
                     generate(entry, by_path[entry.path])
             if file_map != before:
                 notes = [f"{item.path}：{item.issue}" for item in review(2).findings]
-    except (BuildModelTimeout, ProjectRepairError):
+    except (BuildModelTimeout, ProjectRepairError, ProviderFailure):
         raise
     except (ModelError, ValueError) as exc:
         notes.insert(0, f"审查或修复未完成。{exc}")
@@ -972,10 +1009,14 @@ def generate_files(
     minimum_tests = 0
 
     def verify(label: str) -> ProjectAcceptance:
-        key = prefix + f"cold-verify-v4:{digest([minimum_tests, label, file_map, contract, verify_locally, runtime_plan.model_dump() if runtime_plan else None])}"
+        key = prefix + f"cold-verify-v5:{digest([minimum_tests, label, file_map, contract, verify_locally, runtime_plan.model_dump() if runtime_plan else None])}"
         if saved := model.store.cached(model.run_id, key):
             return ProjectAcceptance.model_validate_json(saved)
         stage("project_verify")
+        missing = [i for i in check_cross_file_contracts(file_map, known_paths=set(file_map))
+                   if i["code"] in {"missing_static_asset", "unmatched_api_route"} or i["severity"] == "error"]
+        if missing:
+            return ProjectAcceptance(status="failed", summary="最终静态依赖缺失", output=json.dumps(missing, ensure_ascii=False))
         outcome = verify_project(model, {**file_map, CONTRACTS: contract}, runtime_plan, verify_locally)
         outcome = guard_test_counts(outcome, minimum_tests)
         model.store.activity(
@@ -999,6 +1040,9 @@ def generate_files(
         return passed, checks
 
     while acceptance.status == "failed":
+        if attempt >= 6:
+            notes.append("达到六轮运行修复上限，保留已验证版本。")
+            break
         attempt += 1
         metrics = acceptance.test_metrics
         minimum_tests = max(minimum_tests, sum(metrics.get(k, 0) for k in ("passed", "failed", "skipped")))
@@ -1068,7 +1112,7 @@ def generate_files(
             else:
                 notes.append("本轮运行修复未改变源码，保留最近一次验收结果。")
                 break
-        except BuildModelTimeout:
+        except (BuildModelTimeout, ProviderFailure):
             raise
         except (ModelError, ValueError) as exc:
             notes.append(f"运行验收后的修复或复查未完成。{exc}")

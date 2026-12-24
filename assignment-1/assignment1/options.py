@@ -195,8 +195,10 @@ def validate_feasibility(board: Blackboard, options: list[Option], reply: Feasib
         }
         for check in row.checks:
             if check.basis == "evidence":
+                scoped = {e.id for e in board.evidence if e.constraint_id == check.constraint_id
+                          and e.option_id == option.id and e.option_version == option.version}
                 if not check.evidence_ids or not set(check.evidence_ids) <= (
-                    available & evidence.keys()
+                    (available | scoped) & evidence.keys()
                 ):
                     raise ValueError("硬约束证据必须已经登记并关联当前方案。")
                 expectation = {"PASS": "supported", "FAIL": "refuted"}.get(check.result)

@@ -50,6 +50,12 @@ def spec_reply(task: str, payload: dict) -> dict:
 
 def primary_option(idea: str, lightweight: bool, default: dict) -> dict:
     """Match the PM recommendation to the scenario before narrowing the scope."""
+    if "校园自习空间查询系统" in idea and "SQLite" in idea:
+        return dict(default, features=["浏览与筛选", "查看来源和更新时间", "提交纠错并重启查询", "收藏"])
+    if "四则运算练习" in idea:
+        return dict(title="四则运算练习", approach="网页依次出题并核对答案", value="即时反馈",
+                    features=["四则出题", "检查答案并计分", "历史记录"], limitations="仅本次练习",
+                    assumptions=[])
     if "四则" in idea:
         return dict(title="四则计算器", approach="本机计算两个数的运算结果", value="即时得到结果",
                     features=["四则运算", "除零提示", "清空输入"], limitations="仅支持两个操作数",

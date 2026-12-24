@@ -128,6 +128,9 @@ def mock_semantic(payload: dict) -> dict:
 
 def example_acceptance(name):
     examples = {
+        "提交纠错并重启查询": "Given 自习空间 A When 提交纠错 B 后重启 Then 可读到空间 A 的纠错 B",
+        "四则出题": "Given 打开练习页 When 连续完成八题 Then 加减乘除按序各两题且除数非零",
+        "检查答案并计分": "Given 新练习 When 答对一题再答错一题 Then 显示正确答案且计分为1/2",
         "查询可用时段并拒绝并发冲突": "Given 会议室九点可用 When 两人并发预约九点 Then 恰好一条预约成功，另一条返回冲突",
         "取消预约并保留操作记录": "Given 九点已预约 When 取消预约 Then 九点重新开放且保留预约与取消记录",
         "四则运算": "Given 输入 2 和 3 When 选择加法 Then 显示结果 5",
@@ -163,7 +166,8 @@ def scope_reply(task, payload):
     if task == "scope_refine":
         item = payload["selected"]
         available = [x for x in item["features"] if x not in payload["excluded"]]
-        core, optional = available[:2], available[2:]
+        count = 3 if "提交纠错并重启查询" in available else 2
+        core, optional = available[:count], available[count:]
         return {
             "required": core, "flow": " → ".join(core),
             "data_sources": item["data_dependency"], "risks": item["limitations"],
@@ -246,10 +250,15 @@ def _mock_plan(payload, items):
         if match:
             cases.append(dict(id="TC-" + ref, acceptance_id=check["id"],
                               given=match[1], when=match[2], then=match[3]))
+    practice = "四则出题" in items.values()
+    campus = "提交纠错并重启查询" in items.values()
+    paths = {"code": ["math.js", "index.html"], "test": ["tests/math.test.js"]}
+    if campus:
+        paths = {"code": ["app.py"], "test": ["tests/test_app.py"]}
     return {"tasks": [
         {"id": kind, "title": title, "kind": kind, "owner": "开发组", "requirement_ids": list(items),
          "module_ids": [m["id"] for m in payload["设计规格"]["modules"]],
-         "depends_on": [] if kind == "code" else ["code"], "deliverables": [kind + ".py"],
+         "depends_on": [] if kind == "code" else ["code"], "deliverables": paths[kind] if practice or campus else [kind + ".py"],
          "test_cases": cases if kind == "test" else [],
          "done_criteria": [v["condition"] for v in payload["验收映射"].values()][:16], "estimate_hours": 2, "priority": "Must"}
         for kind, title in (("code", "实现首版"), ("test", "验收首版"))

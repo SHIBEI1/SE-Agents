@@ -6,7 +6,7 @@ from dotenv import load_dotenv
 from openai import APIConnectionError, APIStatusError, OpenAI
 
 from integration.model_routes import resolve_model
-from integration.models import configured_model
+from integration.models import configured_model, retryable_provider_error
 from integration.secret_guard import guard_request, redact_secrets
 
 from .plan import PlanError, validate_plan
@@ -15,7 +15,8 @@ from .plan import PlanError, validate_plan
 class ModelRequestError(RuntimeError):
     """A model request failed before a usable plan/output could be validated."""
 
-    def __init__(self, message: str, raw: str | None = None):
+    def __init__(self, message: str, raw: str | None = None, *, category='format'):
+        self.category = category
         self.raw = redact_secrets(raw)
         super().__init__(message)
 
@@ -35,7 +36,7 @@ def request_json(prompt: str, *, capture: bool = False, group="DRAFT"):
                   "Do not expose secrets or request external resources.")
         guard_request(system, prompt, route.name)
     except ValueError as exc:
-        raise ModelRequestError(str(exc)) from exc
+        raise ModelRequestError(str(exc), category='configuration') from exc
     try:
         with OpenAI(api_key=route.key, base_url=route.endpoint,
                     timeout=180, max_retries=0) as client:
@@ -49,9 +50,10 @@ def request_json(prompt: str, *, capture: bool = False, group="DRAFT"):
                 **({} if not route.deepseek else {"extra_body": {"thinking": {"type": "disabled"}}}),
             )
     except APIStatusError as exc:
-        raise ModelRequestError(f"模型接口返回 HTTP {exc.status_code}", raw=exc.response.text) from None
+        category = "transient" if retryable_provider_error(exc.status_code, exc.response.text) else "provider"
+        raise ModelRequestError(f"模型接口返回 HTTP {exc.status_code}", raw=exc.response.text, category=category) from None
     except APIConnectionError as exc:
-        raise ModelRequestError("模型接口连接失败") from exc
+        raise ModelRequestError("模型接口连接失败", category="transient") from exc
     if not completion.choices:
         raise ModelRequestError("模型响应结构不符合预期", raw=completion.model_dump_json())
     choice = completion.choices[0]

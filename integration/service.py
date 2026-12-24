@@ -183,12 +183,15 @@ class Service:
         return (
             run["status"] == "completed" and engineering.design is not None
             and engineering.design_approval == fingerprint(engineering.design)
+            and (engineering.requirements is None or
+                 engineering.requirements_approval == fingerprint(engineering.requirements))
             and engineering.plan is not None
             and engineering.plan_approval == fingerprint(engineering.plan)
         )
 
     def create_build(
         self, source_id: str, revision: int, directory: str, *, verify_locally: bool = False,
+        build_max_calls: int | None = None, use_source_config: bool = False,
         build_max_tokens: int | None = None, token_price_per_million: float | None = None,
     ) -> str:
         source = self.store.run(source_id)
@@ -199,11 +202,14 @@ class Service:
             raise ValueError("请先生成并审阅技术报告，完整流程还需确认设计规格和任务计划。")
         directory = str(project_destination(directory))
         config = RunConfig.model_validate({
-            **configured_model().model_dump(), "max_output_tokens": 8192,
+            **(self.config(source_id) if use_source_config else configured_model()).model_dump(),
+            "max_output_tokens": 8192, "build_max_calls": build_max_calls,
             "build_max_tokens": build_max_tokens, "token_price_per_million": token_price_per_million,
         })
         board.project_build = ProjectBuild(
             source_run_id=source_id,
+            design_fingerprint=board.engineering.design_approval if board.engineering else None,
+            plan_fingerprint=board.engineering.plan_approval if board.engineering else None,
             source_revision=revision,
             report_hash=digest(board.technical_report.model_dump()),
             source_name=source["name"],
@@ -381,6 +387,14 @@ class Service:
             complete_candidate(option) and candidate_deliberation(board, option).scoring_eligible
             for option in board.options
         )
+
+    @staticmethod
+    def can_recover_report(run: dict, board: Blackboard) -> bool:
+        eng = board.engineering
+        return bool(run["status"] == "partial" and run["stage"].startswith("report_")
+                    and eng and eng.requirements and eng.requirements_approval == fingerprint(eng.requirements)
+                    and not eng.design and funnel.state(board) and not board.deliberation.pause
+                    and (board.stop_reason or "").startswith("冻结范围校验未通过"))
 
     @staticmethod
     def can_recover_plan(run: dict, board: Blackboard) -> bool:
@@ -646,12 +660,13 @@ class Service:
                 ):
                     raise ValueError("请提高触发停机的上限后继续。")
             reopen_problem = recheck_coverage = reopen_conditional = review_reserve = reopen_signoff = False
-            recheck_practical = recover_spec = recover_plan = False
+            recheck_practical = recover_spec = recover_plan = recover_report = False
             if row["status"] == "partial":
                 saved = self.store.board(run_id, row["revision"])
                 recheck_practical = self.can_recheck_practical(row, saved, config)
                 reopen_problem = self.can_reopen_problem(row, saved)
                 recheck_coverage = self.can_recheck_coverage(row, saved)
+                recover_report = self.can_recover_report(row, saved)
                 recover_plan = self.can_recover_plan(row, saved)
                 recover_spec = self.can_recover_requirements(row, saved)
                 reopen_conditional = self.can_reopen_conditional(row, saved)
@@ -667,9 +682,9 @@ class Service:
                     raise ValueError("请先恢复保存的预算检查点")
                 change = funnel.change_request(saved, reopen, config.max_reopens)
                 recheck_practical = reopen_problem = recheck_coverage = review_reserve = False
-                reopen_conditional = reopen_signoff = recover_spec = recover_plan = False
+                reopen_conditional = reopen_signoff = recover_spec = recover_plan = recover_report = False
             reopen_proposal = reopen_conditional or reopen_signoff
-            if reopen is None and not (recover_plan or recover_spec or recheck_practical or reopen_problem or recheck_coverage or reopen_proposal or review_reserve or pause) and row["status"] not in {
+            if reopen is None and not (recover_report or recover_plan or recover_spec or recheck_practical or reopen_problem or recheck_coverage or reopen_proposal or review_reserve or pause) and row["status"] not in {
                 "queued", "waiting_input", "failed", "interrupted",
             }:
                 raise ValueError("该运行已结束。")
@@ -754,6 +769,13 @@ class Service:
                                 as_node="feasibility_gate",
                             )
                             snapshot = graph.get_state(graph_config)
+                    if recover_report:
+                        if (answer is not None or chat is not None or self.pending(snapshot)
+                                or snapshot.values.get("revision") != row["revision"] or snapshot.next):
+                            raise ValueError("未找到可恢复的技术报告检查点。")
+                        graph.update_state(graph_config, {"halt": False, "revise": False, "plan_action": ""},
+                                           as_node="requirements_confirm")
+                        snapshot = graph.get_state(graph_config)
                     if recover_plan:
                         if (answer is not None or chat is not None or self.pending(snapshot)
                                 or snapshot.values.get("revision") != row["revision"] or snapshot.next):

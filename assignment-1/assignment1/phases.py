@@ -206,6 +206,9 @@ def assess_feasibility(board: Blackboard, model: ModelRunner) -> None:
         evidence_ids = {ref for o in batch for a in o.assumptions for ref in a.evidence_ids} | {
             issue.evidence_id for issue in board.objections if issue.option_id in refs and issue.evidence_id
         }
+        versions = {(o.id, o.version) for o in batch}
+        evidence_ids.update(e.id for e in board.evidence if e.constraint_id in required
+                            and (e.option_id, e.option_version) in versions)
         payload = {
             "goal": board.frame.goal, "constraints": required,
             "options": [

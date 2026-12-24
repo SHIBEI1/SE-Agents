@@ -297,6 +297,23 @@ def _execution(eng, run_id, files):
     ), ready
 
 
+def standalone_plan(spec: dict, plan: dict) -> dict:
+    """Convert the portable plan back to the independent orchestrator input."""
+    from orchestrator.plan import validate_plan as validate_standalone
+
+    result = {
+        "specification": json.dumps(spec, ensure_ascii=False),
+        "requirement_ids": [item["id"] for item in spec["requirements"]],
+        "tasks": [
+            {**task, "requirements": task["requirement_ids"],
+             "outputs": task["expected_artefacts"], "acceptance": task["done_criteria"]}
+            for task in plan["tasks"]
+        ],
+    }
+    validate_standalone(result)
+    return result
+
+
 def handoff_zip(eng: Engineering, run_id: str) -> bytes:
     spec = design_contract(eng, run_id)
     if not eng.plan or eng.plan_approval != fingerprint(eng.plan):

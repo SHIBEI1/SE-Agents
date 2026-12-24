@@ -469,9 +469,30 @@ def validate_baseline(baseline, design):
         raise ValueError("设计规格与已确认需求、约束或决策版本不一致")
 
 
+def validate_unique_outputs(plan: DevelopmentPlan) -> None:
+    """Every deliverable must have exactly one owning task.
+
+    The task_decompose prompt already forbids sharing a file, but models still assign a
+    common entry point (e.g. index.html) to several tasks. The orchestrator contract only
+    checks this at handoff, when the plan is already signed; check it while the model can
+    still repair its output and invalidate a stale cached plan.
+    """
+    owners: dict[str, str] = {}
+    for task in plan.tasks:
+        for path in task.deliverables:
+            if path in owners:
+                raise ValueError(
+                    f"产物 {path} 同时属于 {owners[path]} 和 {task.id}，每个产物只能有一个负责人。"
+                    f"请只由 {owners[path]} 交付 {path}，{task.id} 改用独立文件路径，"
+                    f"并在 depends_on 中依赖 {owners[path]}。"
+                )
+            owners[path] = task.id
+
+
 def validate_plan(plan: DevelopmentPlan, spec: DesignSpecification) -> None:
     validate_spec(spec)
     task_order(plan)
+    validate_unique_outputs(plan)
     unique([case for task in plan.tasks for case in task.test_cases], "测试用例")
     requirements = {item.id for item in spec.requirements}
     modules = {item.id: item for item in spec.modules}
