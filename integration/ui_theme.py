@@ -1367,6 +1367,209 @@ main.stMain {
 }
 .se-kpi-card:last-child { border-right: none; }
 .se-kpi-val { font-size: 1.28rem; }
+
+/* ==================== 工作台与观测面板 v4 ==================== */
+.se-side-overview {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 0.45rem;
+    margin: 0.65rem 0 0.35rem;
+}
+.se-side-stat {
+    padding: 0.58rem 0.65rem;
+    border: 1px solid var(--se-border);
+    border-radius: 10px;
+    background: var(--se-surface);
+}
+.se-side-stat-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.35rem;
+    color: var(--se-text-muted);
+    font-size: 0.69rem;
+}
+.se-side-stat strong {
+    display: block;
+    margin-top: 0.18rem;
+    color: var(--se-text);
+    font-size: 1.08rem;
+    line-height: 1.1;
+}
+.se-side-stat[data-tone="accent"] strong { color: var(--se-accent); }
+.se-side-stat[data-tone="warning"] strong { color: var(--se-warning); }
+.se-side-stat-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: currentColor;
+}
+[class*="st-key-history-entry-"] { gap: 0.15rem !important; }
+.se-history-meta {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.4rem;
+    padding: 0 0.55rem 0.32rem;
+    font-size: 0.66rem;
+    color: var(--se-text-muted);
+}
+.se-history-status {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.28rem;
+    min-width: 0;
+}
+.se-history-status::before {
+    content: "";
+    width: 5px;
+    height: 5px;
+    flex: 0 0 auto;
+    border-radius: 50%;
+    background: currentColor;
+}
+.se-history-status[data-tone="accent"] { color: var(--se-accent); }
+.se-history-status[data-tone="success"] { color: var(--se-success); }
+.se-history-status[data-tone="warning"] { color: var(--se-warning); }
+.se-history-status[data-tone="danger"] { color: var(--se-danger); }
+.se-history-time { white-space: nowrap; font-variant-numeric: tabular-nums; }
+.se-task-top > div:first-child { flex: 1 1 18rem; min-width: 0; }
+.se-task-next {
+    flex: 0 1 17rem;
+    min-width: 13rem;
+    padding: 0.68rem 0.8rem;
+    border: 1px solid var(--se-border);
+    border-radius: 11px;
+    background: var(--se-bg);
+}
+.se-task-next-label {
+    color: var(--se-text-muted);
+    font-size: 0.67rem;
+    font-weight: 650;
+    letter-spacing: 0.06em;
+}
+.se-task-next strong {
+    display: block;
+    margin-top: 0.18rem;
+    color: var(--se-text);
+    font-size: 0.82rem;
+}
+.se-task-next p {
+    margin: 0.2rem 0 0;
+    color: var(--se-text-muted);
+    font-size: 0.71rem;
+    line-height: 1.45;
+}
+.se-task-next[data-tone="accent"] { border-color: var(--se-accent-border); background: var(--se-accent-soft); }
+.se-task-next[data-tone="warning"] { border-color: rgba(245, 158, 11, 0.3); background: var(--se-warning-soft); }
+.se-task-next[data-tone="danger"] { border-color: rgba(239, 68, 68, 0.3); background: var(--se-danger-soft); }
+.se-task-next[data-tone="success"] { border-color: rgba(16, 185, 129, 0.3); background: var(--se-success-soft); }
+.st-key-build-panel-body [role="tablist"] {
+    gap: 0;
+    overflow-x: auto;
+    scrollbar-width: thin;
+}
+.st-key-build-panel-body [role="tab"] {
+    flex: 0 0 auto;
+    padding: 0.48rem 0.64rem;
+    font-size: 0.78rem;
+}
+.st-key-build-panel-body .se-kpi-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 0.45rem;
+    padding: 0;
+    background: transparent;
+    border: none;
+    box-shadow: none;
+}
+.st-key-build-panel-body .se-kpi-card {
+    padding: 0.62rem 0.68rem;
+    border: 1px solid var(--se-border);
+    border-radius: 10px;
+    background: var(--se-surface);
+}
+.st-key-build-panel-body .se-kpi-card:last-child { border-right: 1px solid var(--se-border); }
+.st-key-build-panel-body .se-kpi-val { font-size: 1rem; overflow-wrap: anywhere; }
+.se-repair-list {
+    list-style: none;
+    padding: 0;
+    margin: 0.45rem 0 0.8rem;
+}
+.se-repair-item {
+    position: relative;
+    display: grid;
+    grid-template-columns: 28px minmax(0, 1fr);
+    gap: 0.6rem;
+    padding-bottom: 0.75rem;
+}
+.se-repair-item:not(:last-child)::before {
+    content: "";
+    position: absolute;
+    left: 13px;
+    top: 27px;
+    bottom: 0;
+    width: 1px;
+    background: var(--se-border-strong);
+}
+.se-repair-marker {
+    position: relative;
+    z-index: 1;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 28px;
+    height: 28px;
+    border-radius: 50%;
+    border: 1px solid var(--se-border-strong);
+    background: var(--se-surface);
+    color: var(--se-text-muted);
+    font: 650 0.68rem var(--se-font-mono);
+}
+.se-repair-item[data-tone="success"] .se-repair-marker { color: var(--se-success); border-color: var(--se-success); }
+.se-repair-item[data-tone="danger"] .se-repair-marker { color: var(--se-danger); border-color: var(--se-danger); }
+.se-repair-item[data-tone="warning"] .se-repair-marker { color: var(--se-warning); border-color: var(--se-warning); }
+.se-repair-card {
+    min-width: 0;
+    padding: 0.62rem 0.72rem;
+    border: 1px solid var(--se-border);
+    border-radius: 10px;
+    background: var(--se-surface);
+}
+.se-repair-head {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 0.5rem;
+}
+.se-repair-head strong { color: var(--se-text); font-size: 0.8rem; }
+.se-repair-detail {
+    margin: 0.32rem 0 0;
+    color: var(--se-text-secondary);
+    font-size: 0.73rem;
+    line-height: 1.45;
+    overflow-wrap: anywhere;
+}
+.se-repair-files {
+    margin-top: 0.4rem;
+    color: var(--se-accent);
+    font-size: 0.69rem;
+    overflow-wrap: anywhere;
+}
+.se-repair-time {
+    flex: 0 0 auto;
+    color: var(--se-text-muted);
+    font-size: 0.65rem;
+    font-variant-numeric: tabular-nums;
+}
+@media (max-width: 700px) {
+    .se-task-next { flex: 1 1 100%; min-width: 0; }
+    .se-kpi-grid { flex-wrap: wrap; }
+    .se-kpi-card { flex-basis: 42%; }
+}
+@media (prefers-reduced-motion: reduce) {
+    .se-pill[data-tone="accent"].is-live .se-pill-dot { animation: none; }
+}
 </style>
 <script>
 (() => {
@@ -1561,6 +1764,48 @@ def render_sidebar_section_label(title: str, count: int | None = None) -> None:
     )
 
 
+def render_sidebar_overview(tasks: list[dict]) -> None:
+    running = sum(task.get("status") in {"queued", "running"} for task in tasks)
+    attention = sum(
+        task.get("status") in {"waiting_input", "partial", "failed", "interrupted"}
+        for task in tasks
+    )
+    st.html(
+        f"""
+        <div class="se-side-overview" aria-label="任务运行概览">
+            <div class="se-side-stat" data-tone="accent">
+                <div class="se-side-stat-top"><span>正在推进</span><i class="se-side-stat-dot"></i></div>
+                <strong>{running}</strong>
+            </div>
+            <div class="se-side-stat" data-tone="warning">
+                <div class="se-side-stat-top"><span>需要关注</span><i class="se-side-stat-dot"></i></div>
+                <strong>{attention}</strong>
+            </div>
+        </div>
+        """
+    )
+
+
+def render_sidebar_task_meta(status: str, status_label: str, time_label: str) -> None:
+    tone = {
+        "running": "accent",
+        "queued": "accent",
+        "completed": "success",
+        "waiting_input": "warning",
+        "partial": "warning",
+        "interrupted": "warning",
+        "failed": "danger",
+    }.get(status, "default")
+    st.html(
+        f"""
+        <div class="se-history-meta">
+            <span class="se-history-status" data-tone="{tone}">{escape(status_label)}</span>
+            <span class="se-history-time">{escape(time_label)}</span>
+        </div>
+        """
+    )
+
+
 def render_welcome_hero(model_name: str | None) -> None:
     """Render the welcome hero card and 4-stage pipeline overview for new tasks."""
     if model_name:
@@ -1674,6 +1919,25 @@ def _pipeline_states(run: dict, board) -> list[tuple[str, str, str]]:
     ]
 
 
+def _task_next_action(run: dict, board) -> tuple[str, str, str]:
+    status = run.get("status", "queued")
+    if status == "running":
+        return "等待当前阶段完成", "可在观测面板查看实时进度，必要时停止任务。", "accent"
+    if status == "waiting_input":
+        return "处理待确认事项", "回到对话区核对问题并回复，流程将从检查点继续。", "warning"
+    if status == "partial":
+        return "检查已保存的部分结果", "确认预算或待处理项后，可继续执行剩余阶段。", "warning"
+    if status in {"failed", "interrupted"}:
+        return "查看原因并恢复任务", "先在观测面板查看通俗诊断，再选择重试或调整上限。", "danger"
+    if status in {"cancelled", "queued"}:
+        return "继续当前任务", "已保留当前检查点，可从主工作区恢复执行。", "warning"
+    if board.project_result:
+        return "检查并下载交付物", "前往交付中心获取源码、技术报告和验收记录。", "success"
+    if board.project_build:
+        return "查看构建与验收结果", "在项目构建产物中检查文件和验收日志。", "accent"
+    return "审阅当前方案", "确认需求与技术方案后，可继续任务编排或项目构建。", "success"
+
+
 def render_task_header(run: dict, board, config, status_label: str) -> None:
     """Render the active task header card with telemetry pills and a 4-stage stepper."""
     raw_status = run.get("status", "queued")
@@ -1698,6 +1962,7 @@ def render_task_header(run: dict, board, config, status_label: str) -> None:
         text = f"{mins}分{secs}秒" if mins else f"{secs}秒"
         elapsed_badge = f'<span class="se-pill">累计 {escape(text)}</span>'
 
+    next_title, next_detail, next_tone = _task_next_action(run, board)
     stage_titles = ["用户想法", "项目方案", "技术编排", "项目构建"]
     states = _pipeline_states(run, board)
     steps_html = ""
@@ -1727,6 +1992,11 @@ def render_task_header(run: dict, board, config, status_label: str) -> None:
                         <span class="se-pill">{escape(model_label)}</span>
                         {elapsed_badge}
                     </div>
+                </div>
+                <div class="se-task-next" data-tone="{next_tone}">
+                    <div class="se-task-next-label">下一步</div>
+                    <strong>{escape(next_title)}</strong>
+                    <p>{escape(next_detail)}</p>
                 </div>
             </div>
             <div class="se-stepper">{steps_html}</div>
@@ -1814,3 +2084,29 @@ def render_phase_list(phases: list[dict]) -> None:
         </div>
         """
     st.html(f'<div class="se-phase-list">{rows}</div>')
+
+
+def render_repair_timeline(rows: list[dict]) -> None:
+    items = []
+    for index, row in enumerate(rows, 1):
+        files = row.get("files") or []
+        files_html = (
+            f'<div class="se-repair-files">本轮修订：{escape("、".join(files))}</div>'
+            if files else ""
+        )
+        items.append(
+            f"""
+            <li class="se-repair-item" data-tone="{escape(row.get('tone', 'default'))}">
+                <span class="se-repair-marker">{index:02d}</span>
+                <div class="se-repair-card">
+                    <div class="se-repair-head">
+                        <strong>{escape(row['title'])}</strong>
+                        <span class="se-repair-time">{escape(row.get('time', ''))}</span>
+                    </div>
+                    <p class="se-repair-detail">{escape(row.get('detail', ''))}</p>
+                    {files_html}
+                </div>
+            </li>
+            """
+        )
+    st.html(f'<ol class="se-repair-list">{"".join(items)}</ol>')
