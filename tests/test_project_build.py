@@ -1059,7 +1059,20 @@ def test_plan_list_files_are_toposorted_and_invalid_field_path_is_reported():
         ],
     })
     validate_plan(plan)
-    assert [f.path for f in plan.files].index("app/db.py") < [f.path for f in plan.files].index("app/templates/list.html")
+    assert [f.path for f in plan.files] == [
+        "app/db.py", "app/templates/list.html", "tests/test_app.py", "README.md",
+    ]
+
+    ordered = Plan.model_validate({
+        "contracts": "demo",
+        "files": [
+            {"path": "app.py", "purpose": "入口", "dependencies": []},
+            {"path": "tests/test_app.py", "purpose": "测试", "dependencies": ["app.py"]},
+            {"path": "README.md", "purpose": "说明", "dependencies": []},
+        ],
+    })
+    validate_plan(ordered)
+    assert [f.path for f in ordered.files] == ["app.py", "tests/test_app.py", "README.md"]
 
     bad = RuntimeAcceptance.model_validate({
         "runtime": "python", "surface": "api", "entry": "app.py", "tests": ["tests/test_app.py"],

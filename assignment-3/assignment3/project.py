@@ -70,7 +70,7 @@ class PlannedFile(Record):
 
 
 def _toposort_files(entries: list[dict]) -> list[dict]:
-    """对路径唯一、依赖均存在且无环的 file 条目做拓扑重排；异常情况交由后续校验报错。"""
+    """对路径唯一、依赖均存在且无环的 file 条目做保序拓扑重排；异常情况交由后续校验报错。"""
     if not all(
         isinstance(entry, dict)
         and isinstance(entry.get("path"), str)
@@ -88,15 +88,17 @@ def _toposort_files(entries: list[dict]) -> list[dict]:
         raise ValueError("files 的 dependencies 引用了文件清单中不存在的路径。")
     ordered = []
     while remaining:
-        ready = [
-            entry for entry in remaining.values()
-            if not set(entry["dependencies"]) & remaining.keys()
-        ]
-        if not ready:
+        ready = next(
+            (
+                entry for entry in remaining.values()
+                if not set(entry["dependencies"]) & remaining.keys()
+            ),
+            None,
+        )
+        if ready is None:
             raise ValueError("files 的 dependencies 存在循环依赖。")
-        for entry in ready:
-            ordered.append(entry)
-            del remaining[entry["path"]]
+        ordered.append(ready)
+        del remaining[ready["path"]]
     return ordered
 
 

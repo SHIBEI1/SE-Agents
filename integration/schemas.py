@@ -85,7 +85,7 @@ class RunConfig(Record):
     validation_reserve_fraction: float = Field(default=0.15, ge=0, le=0.5)
     min_design_score: float = Field(default=2.0, ge=1, le=5)
     max_parallel_tasks: int = Field(default=2, ge=1, le=4)
-    model: ShortText = "deepseek-chat"
+    model: ShortText = "deepseek-flash"
     base_url: str | None = None
     build_max_calls: int | None = Field(default=None, ge=1)
     build_max_tokens: int | None = Field(default=None, ge=1)

@@ -116,7 +116,7 @@ def configured_model() -> RunConfig:
         raise ValueError("请先在项目的配置文件中填写深度求索接口密钥。")
     return RunConfig(
         mode="deepseek",
-        model=os.environ.get("DEEPSEEK_MODEL", "").strip() or "deepseek-chat",
+        model=os.environ.get("DEEPSEEK_MODEL", "").strip() or "deepseek-flash",
         technical_mode=True,
     )
 

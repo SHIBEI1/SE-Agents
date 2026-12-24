@@ -4,7 +4,7 @@
 一路 approving 到生成设计规格与需求规格。仅用于真实验证，非生产交互逻辑。
 
 运行（在 task1-delib 目录）：
-    DEEPSEEK_API_KEY=<key> DEEPSEEK_MODEL=deepseek-chat \
+    DEEPSEEK_API_KEY=<key> DEEPSEEK_MODEL=deepseek-flash \
         .venv/Scripts/python.exe scripts/run_real_sample.py
 """
 

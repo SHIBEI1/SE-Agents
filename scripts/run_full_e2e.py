@@ -4,7 +4,7 @@
 一路采纳推荐到需求规格与任务计划，验证分支自述的最大遗留（真实模型未贯通第三轮与设计交付）。
 
 运行（在 homework1-dev 目录）：
-    DEEPSEEK_API_KEY=<key> DEEPSEEK_MODEL=deepseek-chat \
+    DEEPSEEK_API_KEY=<key> DEEPSEEK_MODEL=deepseek-flash \
         .venv/Scripts/python.exe -X utf8 scripts/run_full_e2e.py
 
 仅用于真实验证，非生产交互逻辑。
