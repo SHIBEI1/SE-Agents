@@ -1149,6 +1149,15 @@ if (
     and st.button("继续构建" if board.project_build else "继续任务")
 ):
     schedule(run_id)
+elif (
+    board.project_build and run["status"] == "partial"
+    and board.project_result and board.project_result.acceptance
+    and board.project_result.acceptance.status == "failed"
+):
+    st.info(
+        f"本次构建本机验收未通过。可打开来源任务「{board.project_build.source_name}」"
+        "新建构建（可填写新目录或清理原目录后重试）。"
+    )
 
 calls = service.store.call_log(run_id)
 if not board.project_build:

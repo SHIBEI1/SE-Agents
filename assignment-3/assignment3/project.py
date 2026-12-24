@@ -5,9 +5,11 @@ import ctypes
 import errno
 import hashlib
 import json
+import keyword
 import os
 import re
 import shutil
+import socket
 import stat
 import subprocess
 import sys
@@ -20,6 +22,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, suppress
 from html.parser import HTMLParser
 from pathlib import Path, PurePosixPath, PureWindowsPath
+from typing import Literal
 
 from pydantic import ConfigDict, Field, JsonValue, field_validator
 
@@ -63,7 +66,40 @@ class PlannedFile(Record):
 
     path: Text
     purpose: Text
-    dependencies: list[str] = Field(max_length=8)
+    dependencies: list[str] = Field(max_length=16)
+
+
+def _toposort_files(entries: list[dict]) -> list[dict]:
+    """对路径唯一、依赖均存在且无环的 file 条目做保序拓扑重排；异常情况交由后续校验报错。"""
+    if not all(
+        isinstance(entry, dict)
+        and isinstance(entry.get("path"), str)
+        and isinstance(entry.get("dependencies"), list)
+        and all(isinstance(ref, str) for ref in entry["dependencies"])
+        for entry in entries
+    ):
+        return entries
+    paths = [entry["path"] for entry in entries]
+    if len(set(paths)) != len(paths):
+        return entries
+    remaining = {entry["path"]: entry for entry in entries}
+    known = set(remaining)
+    if any(set(entry["dependencies"]) - known for entry in entries):
+        raise ValueError("files 的 dependencies 引用了文件清单中不存在的路径。")
+    ordered = []
+    while remaining:
+        ready = next(
+            (
+                entry for entry in remaining.values()
+                if not set(entry["dependencies"]) & remaining.keys()
+            ),
+            None,
+        )
+        if ready is None:
+            raise ValueError("files 的 dependencies 存在循环依赖。")
+        ordered.append(ready)
+        del remaining[ready["path"]]
+    return ordered
 
 
 class Plan(Record):
@@ -89,28 +125,10 @@ class Plan(Record):
                 if "path" in metadata and metadata["path"] != path:
                     raise ValueError("files 映射键与条目的 path 不一致。")
                 entries.append({**metadata, "path": path})
-            # A JSON object's key order is not a dependency order (canonical
-            # serialization sorts keys). Order complete mappings by their graph.
-            if all(isinstance(entry.get("dependencies"), list)
-                   and all(isinstance(ref, str) for ref in entry["dependencies"]) for entry in entries):
-                remaining = {entry["path"]: entry for entry in entries}
-                ordered = []
-                known = set(remaining)
-                if any(set(entry["dependencies"]) - known for entry in entries):
-                    raise ValueError("files 的 dependencies 引用了文件清单中不存在的路径。")
-                while remaining:
-                    ready = [entry for entry in remaining.values()
-                             if not set(entry["dependencies"]) & remaining.keys()]
-                    if not ready:
-                        raise ValueError("files 的 dependencies 存在循环依赖。")
-                    for entry in ready:
-                        ordered.append(entry)
-                        del remaining[entry["path"]]
-                entries = ordered
             value = entries
         if not isinstance(value, list):
             raise ValueError("files 必须是 JSON 数组，每项包含 path、purpose、dependencies。")
-        return value
+        return _toposort_files(value)
 
     @field_validator("contracts")
     @classmethod
@@ -298,6 +316,7 @@ def apply_source_patch(original: str, patch: SourcePatch) -> SourceFile:
 class Finding(Record):
     path: Text
     issue: Text
+    severity: Literal["blocking", "minor"] = "blocking"
 
 
 class Review(Record):
@@ -337,7 +356,7 @@ def check_path(raw: str) -> None:
         or (part.startswith(".env") and part != ".env.example")
         for part in parts
     ):
-        raise ValueError(f"不允许的项目文件路径：{raw}")
+        raise ValueError(f"不允许的项目文件路径：{raw}（仅允许 ASCII 字母、数字、下划线、短横线与点，禁止中文或空格）")
 
 
 def validate_plan(plan: Plan) -> None:
@@ -346,6 +365,14 @@ def validate_plan(plan: Plan) -> None:
     for entry in plan.files:
         path = entry.path
         check_path(path)
+        if path.endswith(".py"):
+            parts = PurePosixPath(path).with_suffix("").parts
+            bad_kw = [part for part in parts if keyword.iskeyword(part)]
+            if bad_kw:
+                raise ValueError(
+                    f"{path} 的 Python 模块/包名使用了保留关键字（{'、'.join(bad_kw)}），"
+                    "无法通过 import 导入，请改名（例如用 importer/imports 替代 import）。"
+                )
         normalized = path.casefold()
         if (
             normalized in RESERVED
@@ -422,6 +449,11 @@ def validate_source(path: str, source: SourceFile) -> None:
                              "删除大型内嵌第三方库，使用浏览器原生能力；不能交付截断源码。")
         if document.scripts:
             raise ValueError(f"{path} 的 script 标签未闭合。请补全脚本，勿内嵌大型第三方库。")
+        if not re.search(r"<\w+", content):
+            raise ValueError(
+                f"{path} 只有占位符或纯文本，没有任何 HTML 元素。"
+                "请生成包含标题、表单、列表或按钮等真实元素的完整页面，不要只输出 __CONTENT__ 占位符。"
+            )
         for index, script in enumerate(document.inline, 1):
             check_javascript(f"{path} 内联脚本 {index}", script)
     if extension in {".js", ".mjs", ".cjs"}:
@@ -529,6 +561,44 @@ def partition_plan_layers(files: list[PlannedFile], acceptance: RuntimeAcceptanc
             if (group := [entry for entry in files if ranks[entry.path] == n])]
 
 
+def _startup_probe(root: Path, entry_path: str, entry_body: str, env: dict[str, str]) -> str:
+    """尝试用动态空闲端口短暂拉起 Python 服务，提前暴露建表/路由/绑定异常。"""
+    if not re.search(r'\b(?:HTTPServer|ThreadingHTTPServer|serve_forever)\b|__name__\s*==\s*["\']__main__["\']', entry_body):
+        return ""
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        port = listener.getsockname()[1]
+    run_env = {**env, "PORT": str(port), "HOST": "127.0.0.1"}
+    command = [
+        sys.executable, "-I", "-S", "-X", "utf8", "-c",
+        f"import runpy,sys;sys.path.insert(0,'.');runpy.run_path({entry_path!r},run_name='__main__')",
+    ]
+    proc = subprocess.Popen(
+        command, cwd=root, env=run_env, stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding="utf8", errors="replace",
+    )
+    deadline = time.monotonic() + 5.0
+    try:
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                _, stderr = proc.communicate(timeout=2)
+                return stderr[-2000:] or f"入口启动后立即退出（exit {proc.returncode}）"
+            try:
+                with socket.create_connection(("127.0.0.1", port), timeout=0.25):
+                    return ""
+            except OSError:
+                time.sleep(0.15)
+        return ""
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+
+
 def backend_smoke(files: dict[str, str], plan: RuntimeAcceptance) -> str:
     with tempfile.TemporaryDirectory(prefix="se-backend-") as directory:
         root = Path(directory).resolve()
@@ -557,7 +627,17 @@ def backend_smoke(files: dict[str, str], plan: RuntimeAcceptance) -> str:
                                     timeout=10, encoding="utf8", errors="replace")
         except subprocess.TimeoutExpired:
             return "入口导入超时，请避免在模块导入时直接启动服务。"
-        return result.stderr[-2000:] or "入口导入失败" if result.returncode else ""
+        def _redact_tmp(text: str) -> str:
+            text = text.replace(str(root), "<tmp>").replace(str(root).replace("\\", "/"), "<tmp>")
+            return text[-2000:]
+
+        if result.returncode:
+            return _redact_tmp(result.stderr) or "入口导入失败"
+        surface = getattr(plan, "surface", None)
+        if plan.runtime == "python" and surface and surface != "static":
+            failure = _startup_probe(root, plan.entry, files.get(plan.entry, ""), env)
+            return _redact_tmp(failure) if failure else ""
+        return ""
 
 
 def select_repair_files(file_map: dict[str, str], acceptance_output: str,
@@ -596,6 +676,65 @@ def guard_test_counts(outcome: ProjectAcceptance, best_passed_tests: int) -> Pro
     return outcome
 
 
+def _local_python_modules(paths: Set[str]) -> set[str]:
+    """收集文件清单内可见的本地 Python 模块名，兼容顶层及 src/ 目录布局。"""
+    modules: set[str] = set()
+    for path in paths:
+        if not path.endswith(".py"):
+            continue
+        parts = PurePosixPath(path).parts
+        modules.add(parts[0].removesuffix(".py"))
+        if len(parts) >= 2 and parts[0] in {"src", "app", "lib"}:
+            modules.add(parts[1].removesuffix(".py"))
+        if parts[-1] != "__init__.py":
+            modules.add(PurePosixPath(path).stem)
+    return modules
+
+
+def _file_engineering_context(entry_path: str, engineering_context: dict | None) -> dict | None:
+    if not engineering_context:
+        return None
+    tasks = [
+        task for task in engineering_context.get("tasks", [])
+        if entry_path in task.get("deliverables", [])
+    ]
+    req_ids = {rid for task in tasks for rid in task.get("requirement_ids", [])}
+    mod_ids = {mid for task in tasks for mid in task.get("module_ids", [])}
+    modules = [
+        m for m in engineering_context.get("modules", [])
+        if not mod_ids or m.get("id") in mod_ids or req_ids.intersection(m.get("requirement_ids", []))
+    ]
+    matched_mod_ids = {m.get("id") for m in modules}
+    interfaces = [
+        i for i in engineering_context.get("interfaces", [])
+        if not matched_mod_ids or i.get("source_module") in matched_mod_ids or i.get("target_module") in matched_mod_ids
+    ]
+    entities = [
+        e for e in engineering_context.get("entities", [])
+        if not matched_mod_ids or e.get("module_id") in matched_mod_ids
+    ]
+    return {
+        "关联任务与完成标准": tasks[:6],
+        "模块": modules[:8],
+        "接口": interfaces[:12],
+        "实体": entities[:8],
+    }
+
+
+def _blame_smoke_failure(file_map: dict[str, str], default_entry: str, failure: str) -> str:
+    """从启动烟测 traceback 中定位最深层的项目内故障文件，避免错修入口文件。"""
+    normalized = failure.replace("\\", "/")
+    hits = re.findall(r'File "([^"]+\.py)", line \d+', normalized)
+    for hit in reversed(hits):
+        for candidate in sorted(file_map, key=len, reverse=True):
+            if hit == candidate or hit.endswith("/" + candidate):
+                return candidate
+    return default_entry
+def _format_review_note(item: Finding) -> str:
+    prefix = "[建议] " if item.severity == "minor" else ""
+    return f"{prefix}{item.path}：{item.issue}"
+
+
 def generate_files(
     model: ModelRunner,
     idea: str,
@@ -604,6 +743,7 @@ def generate_files(
     verify_locally: bool,
     decisions: Sequence[str] = (),
     decide: Callable[[DesignQuestion], str] | None = None,
+    engineering_context: dict | None = None,
 ) -> tuple[dict[str, str], list[str], str, ProjectAcceptance]:
     def stage(phase: str) -> None:
         model.store.check_cancel(model.run_id)
@@ -640,10 +780,7 @@ def generate_files(
     startup_command = (plan.acceptance.startup_command()
                        if plan.acceptance and plan.acceptance.surface != "static" else None)
     stdlib_only = verify_locally and plan.acceptance is not None and plan.acceptance.runtime == "python"
-    local_modules = {
-        PurePosixPath(path).parts[0].removesuffix(".py")
-        for path in entries if path.endswith(".py")
-    }
+    local_modules = _local_python_modules(set(entries))
     file_map: dict[str, str] = {}
 
     def generate(entry: PlannedFile, problems: list[str], *, layer_patch=False) -> None:
@@ -671,6 +808,8 @@ def generate_files(
         }
         if related_code:
             payload["项目内相关源码"] = related_code
+        if eng_ctx := _file_engineering_context(entry.path, engineering_context):
+            payload["关联设计与任务验收"] = eng_ctx
         js_test = (entry.path.endswith((".js", ".mjs", ".cjs"))
                    and (set(PurePosixPath(entry.path).parts[:-1]) & {"test", "tests", "__tests__"}
                         or ".test." in entry.path))
@@ -757,25 +896,37 @@ def generate_files(
                 def check_patch(patch: SourcePatch) -> None:
                     check(apply_source_patch(existing, patch))
 
-                patch = model.run("project_patch", "tech", patch_payload, SourcePatch, check_patch)
-                result = apply_source_patch(existing, patch)
-                check(result)
+                try:
+                    patch = model.run("project_patch", "tech", patch_payload, SourcePatch, check_patch)
+                    result = apply_source_patch(existing, patch)
+                    check(result)
+                except BuildModelTimeout:
+                    raise
+                except (ModelError, ValueError) as exc:
+                    # 局部补丁反复为空、重叠或未改变文件时退回整文件重写，避免修复循环空转。
+                    model.store.activity(
+                        model.run_id,
+                        f"{entry.path} 的局部补丁未通过校验，改用整文件重写：{str(exc)[:160]}",
+                        kind=kind, state="running", subject=entry.path,
+                    )
+                    result = None
             else:
                 result = None
             try:
                 if result is None:
                     attempt_payload = payload
-                    if existing is None and entry.path.endswith(".py") and any(
+                    if existing is None and entry.path.endswith((".py", ".html", ".htm", ".js", ".mjs")) and any(
                         call["task"].startswith(f"project_file:tech:{digest(payload)[:20]}:")
                         and call["diagnostic"] == "请求超时"
                         for call in model.store.call_log(model.run_id)
                     ):
                         attempt_payload = dict(payload)
-                        attempt_payload.pop("已确认报告")
+                        attempt_payload.pop("已确认报告", None)
                         attempt_payload["输出要求"] = (
                             "上次生成当前文件超时。按共享契约、当前文件职责和独立验收约定紧凑实现，"
                             "目标 5000 字符以内。将其他已规划模块的职责交给对应模块，"
                             "通过文件清单和共享契约约定接口，不把模板、CSS 或其他模块实现复制到本文件。"
+                            "HTML/JS 优先使用原生浏览器能力，不内嵌大型库。"
                             "保留必要授权和输入校验，管理操作必须验证管理员身份。返回完整 JSON 源码。"
                         )
                         model.store.activity(model.run_id, f"{entry.path} 上次生成超时，改用精简上下文和模块分工。")
@@ -875,6 +1026,16 @@ def generate_files(
             for issue in check_cross_file_contracts(file_map, known_paths=set(entries)):
                 path = issue["path"]
                 if issue["severity"] == "warning":
+                    if issue["code"] == "missing_static_asset":
+                        # 前端层就绪后，仅当存在唯一同名静态资源时提示修正路径，其余不阻断构建。
+                        if layer == LAYERS[2] and cycle == 0:
+                            missing_name = PurePosixPath(issue["issue"].rsplit(" ", 1)[-1]).name
+                            matches = [p for p in entries if PurePosixPath(p).name == missing_name]
+                            if len(matches) == 1:
+                                problems.setdefault(path, []).append(
+                                    f"{issue['issue']}，文件清单中实际路径为 {matches[0]}，请改为正确引用。"
+                                )
+                        continue
                     if layer < LAYERS[2] and any(name == LAYERS[2] for name, _ in layers):
                         continue
                     if layer == LAYERS[3] or (issue["code"] == "missing_dom_id" and not any(
@@ -889,7 +1050,8 @@ def generate_files(
             runtime = plan.acceptance
             if verify_locally and layer == LAYERS[1] and runtime and runtime.surface != "static" and not problems:
                 if failure := backend_smoke(file_map, runtime):
-                    problems[runtime.entry] = [failure]
+                    culprit = _blame_smoke_failure(file_map, runtime.entry, failure)
+                    problems[culprit] = [failure]
             model.store.activity(model.run_id, f"{layer} 第 {cycle + 1} 次自检，涉及 {len(problems)} 个文件",
                                  kind="layer_check", subject=layer, state="needs_review" if problems else "passed")
             if not problems:
@@ -921,7 +1083,7 @@ def generate_files(
                 if entry.path in by_path:
                     generate(entry, by_path[entry.path])
             if file_map != before:
-                notes = [f"{item.path}：{item.issue}" for item in review(2).findings]
+                notes = [_format_review_note(item) for item in review(2).findings]
     except (BuildModelTimeout, ProjectRepairError):
         raise
     except (ModelError, ValueError) as exc:
@@ -1045,7 +1207,7 @@ def generate_files(
                             notes.append("连续两轮没有增加已通过的测试或 HTTP 检查，停止修复。")
                             break
                 if acceptance.status != "failed":
-                    notes = [f"{item.path}：{item.issue}" for item in review(3).findings]
+                    notes = [_format_review_note(item) for item in review(3).findings]
             else:
                 notes.append("本轮运行修复未改变源码，保留最近一次验收结果。")
                 break

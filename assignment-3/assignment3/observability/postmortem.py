@@ -196,8 +196,28 @@ def render_postmortem_json(report: PostMortemReport | WorkflowTraceBundle) -> st
     return report.model_dump_json(indent=2)
 
 
+def _first_pass_stats(bundle: WorkflowTraceBundle) -> list[tuple[str, int, int]]:
+    """统计每个阶段唯一任务的一次性校验通过率（首次尝试即 ok）。"""
+    first_status: dict[tuple[str, str], tuple[str, str]] = {}
+    for call in bundle.model_calls:
+        if call["status"] == "cached":
+            continue
+        key = (call["run_id"], call["task"])
+        if key not in first_status:
+            first_status[key] = (call["task"].partition(":")[0], call["status"])
+    totals: dict[str, list[int]] = {}
+    for stage, status in first_status.values():
+        pair = totals.setdefault(stage, [0, 0])
+        pair[1] += 1
+        if status == "ok":
+            pair[0] += 1
+    return sorted(((stage, passed, count) for stage, (passed, count) in totals.items()),
+                  key=lambda item: (item[1] / item[2], -item[2]))
+
+
 @protected_export
 def render_postmortem_markdown(report: PostMortemReport | WorkflowTraceBundle) -> str:
+    source_bundle = report if isinstance(report, WorkflowTraceBundle) else None
     if isinstance(report, WorkflowTraceBundle):
         report = report.postmortem or build_postmortem(report)
     wait = "未知" if report.human_duration_s is None else f"{report.human_duration_s:.2f} 秒"
@@ -217,6 +237,13 @@ def render_postmortem_markdown(report: PostMortemReport | WorkflowTraceBundle) -
             label = STAGES.get(row["stage"], row["stage"])
             target = " ".join(filter(None, [row.get("role"), row.get("subject")]))
             lines.append(f"- {label} {target} · {row['duration_s']:.2f} 秒 · {row['tokens']} Token")
+    if source_bundle is not None:
+        stats = _first_pass_stats(source_bundle)
+        if stats:
+            lines.extend(["", "## 阶段首通率"])
+            for stage, passed, total in stats:
+                label = STAGES.get(stage, stage)
+                lines.append(f"- {label}：{passed}/{total}（{passed / total:.0%}）")
     lines.extend(["", f"## 返工（{report.rework_count} 次）"])
     for path in report.rework_paths:
         lines.append(

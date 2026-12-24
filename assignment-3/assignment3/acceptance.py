@@ -11,10 +11,11 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 from pathlib import Path, PurePosixPath
 from typing import Literal
 from urllib.error import HTTPError
-from urllib.parse import quote, urlencode
+from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import (
     HTTPCookieProcessor,
     HTTPRedirectHandler,
@@ -141,18 +142,22 @@ def validate_runtime_plan(plan: RuntimeAcceptance, paths: set[str]) -> None:
         inputs = [step.path, step.body, step.form, step.headers, step.fields]
         refs = set(re.findall(r"\{\{([A-Za-z0-9_]+)\}\}", json.dumps(inputs)))
         if unknown := refs - available:
-            raise ValueError(f"{step.label} 引用了尚未捕获的变量 {sorted(unknown)}，只能使用之前步骤保存的值。")
+            hint = "（管理员密码变量须逐字大写为 {{ADMIN_PASSWORD}}）" if "admin_password" in unknown else ""
+            raise ValueError(f"{step.label} 引用了尚未捕获的变量 {sorted(unknown)}{hint}，只能使用之前步骤保存的值。")
         available.update(step.capture)
         if step.capture and not 200 <= step.status < 300:
             raise ValueError(f"{step.label} 的 capture 需要成功的 JSON 响应；跳转不能用 capture 读取 Location。")
         paths_to_check = [*step.fields, *step.capture.values()]
-        if any(
-            not re.fullmatch(r"[\w-]+(?:\.[\w-]+)*", field)
-            for field in paths_to_check
-        ):
+        invalid_paths = [
+            field for field in paths_to_check
+            if not re.fullmatch(r"[\w-]+(?:\.[\w-]+)*", field)
+        ]
+        if invalid_paths:
+            shown = "、".join(repr(item) for item in invalid_paths[:3])
             raise ValueError(
-                f"{step.label} 的 fields/capture 只能使用 JSON 字段点路径（例如 items.0.name），"
-                "网页内容请用 html 断言。"
+                f"{step.label} 的 fields/capture 包含无效路径 {shown}："
+                "只能使用 JSON 字段点路径（例如 items.0.name、status），"
+                "禁止使用 $.、方括号或斜杠；网页内容请用 html 断言。"
             )
         if plan.surface == "web" and isinstance(step.body, str) and re.match(r"^[\w.-]+=", step.body):
             raise ValueError(f"{step.label} 的 HTML 表单需在 form 填写参数对象，body 仅用于 JSON。")
@@ -306,6 +311,8 @@ def browser_smoke(plan, root, port, routes):
 
                 def response_error(response):
                     if response.status >= 400 and response.url.startswith(origin + "/"):
+                        if response.status == 404 and urlsplit(response.url).path == "/favicon.ico":
+                            return
                         requests.append(dict(method=response.request.method, url=response.url, status=response.status))
 
                 page.on("console", lambda msg: console.append(msg.text) if msg.type == "error" else None)
@@ -325,6 +332,8 @@ def browser_smoke(plan, root, port, routes):
                         "input:visible,button:visible,a[href]:visible,select:visible,[role=button]:visible"
                     ).count():
                         raise ValueError("页面含登录表单却没有可见交互入口，请检查父容器的 hidden 属性与 CSS。")
+                    if page.evaluate("() => document.documentElement.scrollWidth > window.innerWidth") is True:
+                        raise ValueError(f"页面存在横向溢出：{url}")
                     if errors or console or requests:
                         raise ValueError((errors or console or requests)[0])
             finally:
@@ -356,13 +365,28 @@ def snapshot(root, files, plan):
                 json.dumps(hashes, sort_keys=True).encode()).hexdigest()}
 
 
-class ColdStartDirectory(tempfile.TemporaryDirectory):
-    """Allow a Windows server to release its SQLite handle after process exit."""
+class ColdStartDirectory:
+    """Windows 下避免 tempfile.mkdtemp 因 ACL PermissionError 陷入 2^31 死循环。"""
 
-    def cleanup(self):
+    def __init__(self, prefix: str = "se-agents-check-", dir: Path | str | None = None):
+        parent = Path(dir or tempfile.gettempdir()).resolve()
+        path = parent / f"{prefix}{uuid.uuid4().hex[:12]}"
+        os.mkdir(path, 0o700)
+        self.name = str(path)
+
+    def __enter__(self) -> str:
+        return self.name
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.cleanup()
+
+    def cleanup(self) -> None:
         for attempt in range(5):
             try:
-                return super().cleanup()
+                shutil.rmtree(self.name)
+                return
+            except FileNotFoundError:
+                return
             except PermissionError as exc:
                 if getattr(exc, "winerror", None) != 32 or attempt == 4:
                     raise
@@ -627,7 +651,11 @@ def check_http(model, plan, port, proc, logs, output, opener, saved, replay):
         kind="check", state="passed", subject="启动",
     )
 
-    written = False
+    def _resource_prefix(raw_path: str) -> str:
+        clean = raw_path.partition("?")[0].rstrip("/")
+        return clean.split("/", 2)[1] if clean.count("/") >= 1 and clean.startswith("/") else clean
+
+    written_prefix = None
     login = None
     routes = []
 
@@ -660,11 +688,12 @@ def check_http(model, plan, port, proc, logs, output, opener, saved, replay):
             ):
                 login = None
             else:
-                written = True
-                # A subsequent write invalidates assertions about the earlier state.
-                if replay is not None:
+                prefix = _resource_prefix(step.path)
+                # 仅当后续写入或删除命中同一资源前缀时，才使先前的重启复查读断言失效。
+                if replay is not None and (written_prefix is None or prefix == written_prefix):
                     replay.clear()
-        elif (written and replay is not None and step.method == "GET" and 200 <= step.status < 300
+                written_prefix = prefix
+        elif (written_prefix is not None and replay is not None and step.method == "GET" and 200 <= step.status < 300
               and (step.fields or step.html)):
             # A final page-shell smoke check must not displace the business data read.
             if step.fields or not replay or not replay[-1][0].fields:

@@ -39,6 +39,31 @@ class ModelInvalidOutput(ModelError):
     pass
 
 
+def _clean_json_text(raw: str) -> str:
+    """去除 BOM、首尾空白及外层 Markdown 代码围栏，兼容不同 OpenAI 兼容网关。"""
+    cleaned = raw.strip().lstrip("\ufeff").strip()
+    if cleaned.startswith("```") and cleaned.endswith("```"):
+        lines = cleaned.splitlines()
+        if len(lines) >= 2 and lines[0].lstrip().startswith("```") and lines[-1].strip() == "```":
+            cleaned = "\n".join(lines[1:-1]).strip()
+    return cleaned
+
+
+def _retry_after_seconds(exc: APIConnectionError | APIStatusError, net_retry: int) -> float:
+    response = getattr(exc, "response", None)
+    headers = getattr(response, "headers", None)
+    if headers:
+        raw_delay = headers.get("retry-after") or headers.get("Retry-After")
+        if raw_delay is not None:
+            try:
+                delay = float(raw_delay)
+                if delay > 0:
+                    return min(delay, 15.0)
+            except (TypeError, ValueError):
+                pass
+    return min(2.0 * (2 ** net_retry), 10.0)
+
+
 def repeated_truncation(diagnostics: list[str | None]) -> bool:
     # A malformed JSON tail on the last retry must not mask two length stops.
     return sum(item in {"模型输出被截断", "模型返回空响应或内容被截断"} for item in diagnostics[-3:]) >= 2
@@ -113,25 +138,54 @@ def validation_detail(exc: ValueError) -> str:
         "dict_type": "应为 JSON 对象",
         "model_type": "应为包含所需字段的 JSON 对象",
     }
-    errors = exc.errors(include_input=False, include_url=False)
-    return "；".join(
-        f"{'.'.join(map(str, error['loc'])) or '整体输出'}："
-        + (str(error.get("ctx", {}).get("error", "校验不通过"))[:800]
-           if error["type"] == "value_error"
-           else descriptions.get(error["type"], "格式或类型不符合要求"))
-        + (
-            f"（允许值：{error['ctx']['expected']}）"
-            if error["type"] == "literal_error" and error.get("ctx", {}).get("expected")
-            else f"（最多 {error['ctx']['max_length']} 字符）"
-            if error["type"] == "string_too_long"
-            else f"（最多 {error['ctx']['max_length']} 条）"
-            if error["type"] == "too_long" and "max_length" in error.get("ctx", {})
-            else f"（至少 {error['ctx']['min_length']} 条）"
-            if error["type"] == "too_short" and "min_length" in error.get("ctx", {})
-            else ""
-        )
-        for error in errors[:3]
-    )
+    # 回显模型实际写出的枚举值，重试提示才能针对性纠正；其余类型只保留字段路径。
+    errors = exc.errors(include_input=True, include_url=False)
+    return "；".join(_one_validation_error(error, descriptions) for error in errors[:3])
+
+
+def _one_validation_error(error: dict, descriptions: dict[str, str]) -> str:
+    path = ".".join(map(str, error["loc"])) or "整体输出"
+    if error["type"] == "value_error":
+        return f"{path}：{str(error.get('ctx', {}).get('error', '校验不通过'))[:800]}"
+    text = descriptions.get(error["type"], "格式或类型不符合要求") + "（"
+    ctx = error.get("ctx", {})
+    if error["type"] == "literal_error" and ctx.get("expected"):
+        text += f"允许值：{ctx['expected']}"
+        actual = error.get("input")
+        if actual is not None:
+            shown = str(actual)
+            text += f"；实际输出：{shown[:60]}{'…' if len(shown) > 60 else ''}"
+    elif error["type"] == "string_too_long":
+        text += f"最多 {ctx['max_length']} 字符"
+    elif error["type"] == "too_long" and "max_length" in ctx:
+        text += f"最多 {ctx['max_length']} 条"
+    elif error["type"] == "too_short" and "min_length" in ctx:
+        text += f"至少 {ctx['min_length']} 条"
+    else:
+        return f"{path}：{text.rstrip('（')}"
+    return f"{path}：{text}）"
+
+
+def provider_error_detail(exc: APIStatusError) -> str:
+    """把服务商的错误码与消息带进诊断，避免只剩一个状态码。"""
+    body = getattr(exc, "body", None)
+    code = message = ""
+    if isinstance(body, dict):
+        error = body.get("error")
+        if isinstance(error, dict):
+            code = str(error.get("code") or error.get("type") or "")
+            message = str(error.get("message") or "")
+        elif isinstance(body.get("message"), str):
+            message = body["message"]
+    text = " ".join(part for part in (code, message) if part).strip() or str(exc)
+    hints = {
+        "arrearage": "账户欠费或额度不足，请到服务商控制台充值后重试",
+        "insufficient_quota": "账户额度已用尽，请充值或更换密钥",
+        "model_not_found": "模型名不可用，请核对 MODEL_NAME 或 DEEPSEEK_MODEL",
+        "invalid_api_key": "密钥无效或已过期，请更新 .env 后重启",
+    }
+    hint = hints.get(code.strip().lower())
+    return redact_secrets(f"{hint}（{text}）" if hint else text)[:300]
 
 
 def _call_subject(phase: str, payload: dict) -> str:
@@ -312,7 +366,10 @@ class ModelRunner:
             output_limit = min(output_limit, 3072, 1024 + 512 * len(payload.get("required_issue_ids", ())))
         if first_attempt >= attempt_limit and phase == "signoff" and last_diagnostic:
             raise ModelInvalidOutput(f"{task_label}已停止重复校验：{last_diagnostic}")
-        for attempt in range(first_attempt, attempt_limit):
+        attempt = first_attempt
+        net_retries = 0
+        max_net_retries = 2
+        while attempt < attempt_limit:
             limit = self.config.max_context_tokens
             request_payload = payload
             if phase in {"plan_repair", "plan_review"}:
@@ -380,7 +437,7 @@ class ModelRunner:
                     if not raw:
                         raise ValueError("模型返回空响应")
                 try:
-                    raw = redact_secrets(raw)
+                    raw = _clean_json_text(redact_secrets(raw))
                     result = schema.model_validate_json(raw)
                 except ValidationError as exc:
                     errors = exc.errors(include_input=False, include_url=False)
@@ -400,13 +457,16 @@ class ModelRunner:
                                 option["approach"] = summary
                             if isinstance(option.get("implementation_path"), str):
                                 option["implementation_path"] = [option["implementation_path"]]
-                            option.pop("assumptions_note", None)
+                            for k in [k for k in option if k.endswith("_note")]:
+                                option.pop(k, None)
                             assumptions = option.get("assumptions")
                             if isinstance(assumptions, list):
                                 for assumption in assumptions:
                                     if isinstance(assumption, dict):
                                         assumption.pop("verification_plan_note", None)
                         result = schema.model_validate(response)
+                    elif phase == "problem_explore" and (normalized := _normalize_problem_observations(raw)) is not None:
+                        result = schema.model_validate(normalized)
                     elif allowed_generated_annotations(phase, errors):
                         result = schema.model_validate_json(raw, extra="ignore")
                     else:
@@ -416,20 +476,25 @@ class ModelRunner:
             except (APIConnectionError, APIStatusError) as exc:
                 status = getattr(exc, "status_code", None)
                 rejected = status is not None and 400 <= status < 500 and status not in {408, 499}
+                is_timeout = isinstance(exc, APITimeoutError) or status == 408
                 label = f"状态码 {status}" if status else (
                     "请求超时" if isinstance(exc, APITimeoutError) else "连接错误"
                 )
+                if isinstance(exc, APIStatusError):
+                    label = f"{label}：{provider_error_detail(exc)}"
                 self.store.end_call(
                     call_id, "rejected" if rejected else "unknown",
                     {"total_tokens": 0} if rejected else usage,
                     time.monotonic() - started, diagnostic=label,
                 )
-                # A long construction request already spent its full network timeout.
-                # Let the user resume from the saved file instead of silently waiting again.
-                if phase.startswith("project_") and (isinstance(exc, APITimeoutError) or status == 408):
+                # 构建阶段请求通常耗时较长，超时立即抛出以保留已保存断点，不静默重复等待；
+                # 429/5xx/非超时连接错误仍走独立的瞬时重试退避。
+                if phase.startswith("project_") and is_timeout:
                     raise BuildModelTimeout(f"{task_label}调用模型超时，已保存此前的构建进度。") from None
-                if attempt + 1 < attempt_limit and (status is None or status in {408, 429} or status >= 500):
-                    time.sleep(0.5 * (attempt + 1))
+                transient = status is None or status in {408, 429} or status >= 500
+                if transient and net_retries < max_net_retries:
+                    time.sleep(_retry_after_seconds(exc, net_retries))
+                    net_retries += 1
                     continue
                 raise ModelError(f"{task_label}调用模型失败（{label}）。") from None
             except ValueError as exc:
@@ -442,8 +507,16 @@ class ModelRunner:
                     diagnostic=detail,
                 )
                 diagnostics.append(detail)
+                if file_stage and truncated and repeated_truncation(diagnostics):
+                    raise ModelOutputTruncated(f"{task_label}的输出被截断。") from None
                 if (repairable_stage or not repair) and attempt + 1 < attempt_limit:
-                    repair = f"\n上次校验问题：{detail}。请按要求重新返回完整的 JSON。"
+                    if truncated:
+                        repair = (
+                            "\n上次输出达到长度上限被截断。"
+                            "请精简注释、空行和重复代码，用紧凑完整实现交付当前 JSON。"
+                        )
+                    else:
+                        repair = f"\n上次校验问题：{detail}。请按要求重新返回完整的 JSON。"
                     if file_stage:
                         repair += ' 将完整文件文本放在 {"content":"..."} 中，勿用说明代替源码。'
                         if "unterminated string literal" in detail:
@@ -452,6 +525,7 @@ class ModelRunner:
                                 " 涉及反斜线时可用 chr(92) 或为 SQL ESCAPE 选择一个普通字符，"
                                 " 并同步对该字符及通配符进行转义。"
                             )
+                    attempt += 1
                     continue
                 if truncated or (file_stage and repeated_truncation(diagnostics)):
                     raise ModelOutputTruncated(f"{task_label}的输出被截断。") from None
@@ -464,6 +538,35 @@ class ModelRunner:
             self.store.check_cancel(self.run_id)
             return result
         raise ModelError(f"{task_label}已达到请求次数上限。")
+
+
+def _normalize_problem_observations(raw: str) -> dict | None:
+    """仅修正 problem_explore 中高频无歧义的字段枚举别名，其余字段仍严格校验。"""
+    cat_aliases = {
+        "goal": "goals", "non_goal": "non_goals", "scenario": "scenarios",
+        "stakeholder": "stakeholders", "pain_point": "pain_points",
+        "assumption": "assumptions", "hypothesis": "assumptions", "ambiguity": "assumptions",
+        "preference": "preferences", "hard_constraint": "hard_constraints",
+        "soft_constraint": "soft_constraints", "success_criterion": "success_criteria",
+    }
+    origin_aliases = {"hit": "hypothesis", "inferred": "inference"}
+    data = json.loads(raw)
+    items = data.get("observations") if isinstance(data, dict) else None
+    if not isinstance(items, list):
+        return None
+    changed = False
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        cat = item.get("category")
+        if cat in cat_aliases:
+            item["category"] = cat_aliases[cat]
+            changed = True
+        origin = item.get("origin")
+        if origin in origin_aliases:
+            item["origin"] = origin_aliases[origin]
+            changed = True
+    return data if changed else None
 
 
 def allowed_generated_annotations(phase: str, errors: list[dict]) -> bool:

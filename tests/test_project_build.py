@@ -807,9 +807,11 @@ def test_file_generation_deadline_is_bounded_by_remaining_task_budget(tmp_path):
     service.store.begin(run)
     _, timeout = service.store.reserve(run, "project_file:tech:1", "tech", "1", "1", 1, config)
     assert timeout == 180
-    _, normal = service.store.reserve(run, "project_plan:tech:2", "tech", "2", "2", 1, config)
+    _, heavy_plan = service.store.reserve(run, "project_plan:tech:2", "tech", "2", "2", 1, config)
+    assert heavy_plan == 180
+    _, normal = service.store.reserve(run, "chat_frame:pm:3", "pm", "3", "3", 1, config)
     assert normal == 120
-    _, remaining = service.store.reserve(run, "project_file:tech:3", "tech", "3", "3", 1,
+    _, remaining = service.store.reserve(run, "project_file:tech:4", "tech", "4", "4", 1,
                                          config.model_copy(update={"max_seconds": 10}))
     assert 0 < remaining <= 10
 
@@ -1044,6 +1046,54 @@ def test_capture_cannot_supply_its_own_assertion():
     })
     with pytest.raises(ValueError, match="尚未捕获"):
         validate_runtime_plan(plan, {"app.py", "tests/test_app.py"})
+
+
+def test_plan_list_files_are_toposorted_and_invalid_field_path_is_reported():
+    plan = Plan.model_validate({
+        "contracts": "demo",
+        "files": [
+            {"path": "app/templates/list.html", "purpose": "模板", "dependencies": ["app/db.py"]},
+            {"path": "app/db.py", "purpose": "数据库", "dependencies": []},
+            {"path": "tests/test_app.py", "purpose": "测试", "dependencies": ["app/db.py"]},
+            {"path": "README.md", "purpose": "说明", "dependencies": []},
+        ],
+    })
+    validate_plan(plan)
+    assert [f.path for f in plan.files] == [
+        "app/db.py", "app/templates/list.html", "tests/test_app.py", "README.md",
+    ]
+
+    ordered = Plan.model_validate({
+        "contracts": "demo",
+        "files": [
+            {"path": "app.py", "purpose": "入口", "dependencies": []},
+            {"path": "tests/test_app.py", "purpose": "测试", "dependencies": ["app.py"]},
+            {"path": "README.md", "purpose": "说明", "dependencies": []},
+        ],
+    })
+    validate_plan(ordered)
+    assert [f.path for f in ordered.files] == ["app.py", "tests/test_app.py", "README.md"]
+
+    bad = RuntimeAcceptance.model_validate({
+        "runtime": "python", "surface": "api", "entry": "app.py", "tests": ["tests/test_app.py"],
+        "checks": [
+            {"label": "列表", "path": "/api/list", "fields": {"$.items[0].name": "A"}},
+            {"label": "健康", "path": "/api/health"},
+        ],
+    })
+    with pytest.raises(ValueError, match=r"\$\.items\[0\]\.name"):
+        validate_runtime_plan(bad, {"app.py", "tests/test_app.py"})
+
+    kw_plan = Plan.model_validate({
+        "contracts": "demo",
+        "files": [
+            {"path": "app/import/loader.py", "purpose": "导入器", "dependencies": []},
+            {"path": "tests/test_app.py", "purpose": "测试", "dependencies": ["app/import/loader.py"]},
+            {"path": "README.md", "purpose": "说明", "dependencies": []},
+        ],
+    })
+    with pytest.raises(ValueError, match="保留关键字"):
+        validate_plan(kw_plan)
 
 
 def test_reverse_layer_dependencies():

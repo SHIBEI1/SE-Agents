@@ -34,7 +34,12 @@ TASKS = {
         "隐性需求、可能错误的假设、资源/范围约束与成功指标，按 observations 的类别填写。"
         "origin=user 的 text 和 quote 必须相同且逐字出自 source_ids 对应来源。"
         "推演用 inference，待核查假设用 hypothesis，不能把推演当用户事实。"
-        "仅在核心目标或范围存在会改变设计的歧义时提供 ambiguity。"
+        "仅在核心目标或范围存在会改变设计的歧义时填写顶层 ambiguity 字段，不要放进 observations。"
+        "observations 的 category 只能从 statement、stakeholders、scenarios、pain_points、goals、"
+        "non_goals、hard_constraints、soft_constraints、preferences、assumptions、success_criteria 中选，"
+        "注意待核查假设的 category 必须填 assumptions（不能填 hypothesis），目标必须填复数 goals（不能填 goal）；"
+        "origin 只能填 user、inference 或 hypothesis，不得拼错或自造；"
+        "每条 observation 只填 text、category、origin、source_ids、quote，不要附加 reason 等其他字段。"
     ),
     "problem_definition": (
         "综合各角色独立观察，输出一条 statement 及关联目标、场景、非目标、偏好、假设、成功标准。"
@@ -89,6 +94,9 @@ TASKS = {
     ),
     "feasibility_gate": (
         "给每个实际 option_id 及 version 逐项检查给出的 constraint_id。"
+        "checks 必须逐个覆盖 constraints 的全部键，每个键只出现一次，不得遗漏、杜撰或重复。"
+        "basis 为 unverified 时 result 只能填 UNKNOWN 或 FAIL，不得填 PASS，也不要填 evidence_ids；"
+        "只有 basis 为 evidence 且 evidence_ids 来自输入中的登记证据时，result 才能填 PASS 或 FAIL。"
         "每条 rationale 用一个短句，仅写关键设计机制、冲突或缺少的验证。"
         "设计机制在文本上即可推出满足时，用 PASS 和 design，写出对应机制。"
         "需要权限、测试、外部资源或时限等事实且资料不全时，用 UNKNOWN 和 unverified。"
@@ -301,7 +309,7 @@ TASKS = {
         "contracts 用精简文本、数组或对象描述模块之间的接口、路径、数据结构和配置约定。"
         'files 必须是 JSON 数组，不是目录树或路径键值对象，不要将数组序列化为字符串。'
         '每项严格使用 {"path":"app.py","purpose":"应用入口","dependencies":[]} 这样的对象。'
-        "files 中每个条目只写 path、purpose、dependencies。"
+        "files 中每个条目只写 path、purpose、dependencies。所有文件路径仅使用 ASCII 字符（字母、数字、短横线、下划线、点），禁止中文文件名；Python 包目录与模块名禁止使用保留关键字（如 import、class、def、return）。"
         "前端脚本必须能核对模板原文，依赖对应模板文件。入口必须包含初始化、静态资源路由和启动逻辑。"
         "Python 入口若与包同名，包内必须列出 __init__.py，避免入口遮蔽包。"
         "按依赖顺序列出文件，dependencies 用字符串数组引用之前已经列出的完整文件路径；无依赖填空数组。"
@@ -312,14 +320,15 @@ TASKS = {
         "若用户明确指定技术栈，沿用该选择。旧报告中的建议选型不代表用户指定。"
         "本机验收的 Python 项目只能使用标准库。Node.js 项目只能用 Node.js 22.18+ 内置模块。"
         "服务读取 PORT、HOST、DB_PATH，测试环境自动初始化干净数据库，并按确认的范围准备演示数据。"
-        "验收环境提供 ADMIN_PASSWORD=local-acceptance-password 和 JWT_SECRET；生产环境须使用独立配置。"
+        "验收环境提供环境变量 ADMIN_PASSWORD（引用模板变量必须逐字大写 {{ADMIN_PASSWORD}}）和 JWT_SECRET；生产环境须使用独立配置。"
         "为此类项目填写 acceptance，固定入口、测试文件和按顺序执行的 HTTP 验收步骤。"
         "acceptance.runtime 填实际服务端语言 python 或 node。"
         "acceptance.entry 填 files 中同名服务端入口相对路径，如 app.py 或 src/server.js。"
         "acceptance.tests 填 files 中的测试相对路径，Python 用 tests/test_*.py，Node.js 用 *.test.js。"
         "列出覆盖核心行为的测试文件。Python 验收通过 unittest 自动发现测试，"
         "测试写入 unittest.TestCase 子类，每个方法名以 test_ 开头。"
-        "acceptance.checks 按优先级保留 2 到 16 条，优先验证核心业务及最终状态。"
+        "acceptance.checks 推荐 6 到 12 条（严格不超过 16 条），优先验证核心业务及最终状态。"
+        "fields 的键和 capture 的值只能使用点路径（例如 items.0.name、status），禁止使用 JSONPath（$.）、方括号（[0]）或斜杠。"
         "顶层只返回 contracts、files 和 acceptance。"
         "网页必须检查 HTML 内容；API 断言实际业务数据和失败路径。用 capture 保存响应字段，"
         "用 {{变量}} 在后续请求中引用，字段支持点路径与数组下标。"
@@ -376,6 +385,7 @@ TASKS = {
     ),
     "project_patch": (
         '只返回局部修改 JSON：{"edits":[{"start_line":10,"end_line":12,"new":"替换这三行的完整源码"}]}。'
+        "edits 至少一项，不能返回空数组；每条 edit 必须实际改变所指行的内容。"
         "按修复意见做最小修改，保留其余功能和接口，不重写整个文件。最多八项修改。"
         "输入原文件的每行以行号加冒号开头，这些前缀不是源码。start_line 和 end_line 均含端点，"
         "都引用输入原文件的行号，不引用先前修改后的行号。各修改范围不能重叠。"
@@ -392,6 +402,11 @@ TASKS = {
         '返回一个 JSON 对象 {"content":"完整文件文本"}，正确转义换行与引号，不加外层 Markdown 围栏。'
         "每次都必须提供当前文件的完整 content，不要另写说明或输出 note 字段。"
         "遵循已确认设计、文件职责、接口约定及提供的其他文件。"
+        "HTML 只能引用文件清单中已经列出的静态资源；清单里没有对应样式或脚本文件时，"
+        "把必要样式内联在当前模板的 style 标签中，不要引用不存在的 /static/ 路径。"
+        "页面模板必须写出真实的标题、表单、列表或按钮等页面元素，不能只交付 __CONTENT__ 之类的占位符。"
+        "跨模块共用的常量（如口令哈希参数、超时、分页大小）只在一个模块定义并由其他模块导入复用，"
+        "不要在多个文件里各写一份不同取值。"
         "严格核对依赖源码的函数签名、参数、表单ID、页面脚本路径与请求头，禁止猜测或引用不存在的方法。"
         "示例数据仅限测试或显式演示模式，不要在正式空库首次启动时自动发布虚构记录。"
         "本机验收使用 README 的无参数启动命令。服务默认从 HOST、PORT、DB_PATH 环境变量"
@@ -421,8 +436,9 @@ TASKS = {
     "project_review": (
         "审查项目源码是否可以按 README 安装、启动和测试，是否覆盖首版功能。"
         "交叉检查依赖、模块、路由、数据结构和测试是否一致。"
-        "仅报告可定位且需要修复的问题，每条包含一个文件路径 path 和具体问题 issue。"
-        "优先报告阻止启动或核心流程的缺陷，最多 5 条。无发现时 findings 返回空列表。"
+        "仅报告可定位且需要修复的问题，每条包含一个文件路径 path、具体问题 issue 和 severity（blocking 或 minor）。"
+        "阻止启动、核心功能失败、安全或数据完整性缺陷标为 blocking；代码风格、命名或非关键改进标为 minor。"
+        "优先报告 blocking 缺陷，最多 5 条。无发现时 findings 返回空列表。"
         "每项必须结合该文件的真实语句说明触发条件和错误结果；先完整追踪控制流，不要把 return 后不会执行的语句当作缺陷。"
         "等价实现可接受，手动拼接日期等能满足格式时，不要求替换成特定 API。"
         "不要把缺少某个库、未执行的跨设备猜测或偏好的状态机形式当作功能缺陷；"

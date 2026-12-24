@@ -7,6 +7,23 @@ from .plan import PlanError
 
 
 def assemble(engine, artifact_root: Path, *, project_name=None, output_dir=None) -> Path:
+    return _assemble(engine, artifact_root, TaskStatus.DONE, project_name, output_dir)
+
+
+def assemble_trial(engine, artifact_root: Path) -> Path:
+    """Collect verified non-human outputs separately from signed deliveries."""
+    if not engine.trial:
+        raise PlanError("请使用试跑状态库")
+    engine.verify_trial_checkpoint()
+    records = engine.records
+    pending = [t["id"] for t in engine.plan["tasks"] if t["type"] != "human"
+               and records[t["id"]].status != TaskStatus.ARTIFACT_VERIFIED]
+    if pending:
+        raise PlanError("仍有任务等待依赖或人工处理：" + "、".join(pending))
+    return _assemble(engine, artifact_root, TaskStatus.ARTIFACT_VERIFIED, "preview", None)
+
+
+def _assemble(engine, artifact_root, required_status, project_name, output_dir):
     records = engine.records
     files = {}
     name = project_name or engine.plan.get("project_name") or (
@@ -18,7 +35,7 @@ def assemble(engine, artifact_root: Path, *, project_name=None, output_dir=None)
     for task in engine.plan["tasks"]:
         task_id = task["id"]
         record = records.get(task_id)
-        if task["type"] == "human" or not record or record.status != TaskStatus.DONE:
+        if task["type"] == "human" or not record or record.status != required_status:
             continue
         attempt = artifact_root / task_id / f"attempt-{record.attempts}"
         evidence = attempt / "evidence.json"

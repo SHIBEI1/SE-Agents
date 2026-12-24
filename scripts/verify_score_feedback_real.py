@@ -33,7 +33,7 @@ def main() -> None:
     key = os.environ.get("DEEPSEEK_API_KEY", "").strip()
     if not key:
         raise SystemExit("请先设置 DEEPSEEK_API_KEY。")
-    model_name = os.environ.get("DEEPSEEK_MODEL", "").strip() or "deepseek-chat"
+    model_name = os.environ.get("DEEPSEEK_MODEL", "").strip() or "deepseek-flash"
     # 本机访问外网需走系统代理；httpx 默认不读环境变量，这里显式配置并延长超时。
     proxy = os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy")
     client = OpenAI(

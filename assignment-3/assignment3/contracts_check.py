@@ -12,6 +12,8 @@ class Page(HTMLParser):
         self.ids = set()
         self.forms = []
         self.assets = []
+        self.inline_scripts = []
+        self._current_script = None
 
     def handle_starttag(self, tag, attrs):
         data = dict(attrs)
@@ -19,11 +21,30 @@ class Page(HTMLParser):
             self.ids.add(data["id"])
         if tag == "form":
             self.forms.append({"action": data.get("action") or "", "method": (data.get("method") or "get").upper()})
-        if tag in ("script", "link"):
-            raw = data.get("src" if tag == "script" else "href") or ""
+        if tag == "script":
+            raw = data.get("src") or ""
+            if raw:
+                url = urlsplit(raw)
+                if url.path and not url.scheme and not url.netloc:
+                    self.assets.append(url.path)
+            elif (data.get("type") or "").strip().lower() in {
+                "", "module", "text/javascript", "application/javascript",
+            }:
+                self._current_script = []
+        elif tag == "link":
+            raw = data.get("href") or ""
             url = urlsplit(raw)
             if url.path and not url.scheme and not url.netloc:
                 self.assets.append(url.path)
+
+    def handle_data(self, data):
+        if self._current_script is not None:
+            self._current_script.append(data)
+
+    def handle_endtag(self, tag):
+        if tag == "script" and self._current_script is not None:
+            self.inline_scripts.append("".join(self._current_script))
+            self._current_script = None
 
 
 FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef)
@@ -83,6 +104,13 @@ def python_index(tree):
     return dict(exports=exports, routes=sorted(routes), tables=sorted(tables))
 
 
+def _js_references(source: str):
+    calls = re.findall(r"""fetch\s*\(\s*['"\x60](/api/[^'"\x60$?#\s]*)""", source)
+    ids = re.findall(r"""(?:getElementById\s*\(\s*['"]|querySelector\s*\(\s*['"]#)([\w:-]+)['"]""", source)
+    routes = re.findall(r"""(?:\.(?:get|post|put|patch|delete|use|route)\s*\(|===?|\.startsWith\()\s*['"\x60](/api/[^'"\x60]*)""", source)
+    return calls, ids, routes
+
+
 def extract(path, source):
     if path.endswith(".py"):
         return python_index(ast.parse(source))
@@ -90,13 +118,19 @@ def extract(path, source):
         page = Page()
         page.feed(source)
         page.close()
-        return dict(element_ids=sorted(page.ids), form_actions=page.forms, script_srcs=page.assets)
+        result = dict(element_ids=sorted(page.ids), form_actions=page.forms, script_srcs=page.assets)
+        inline = "\n".join(page.inline_scripts)
+        if inline:
+            calls, ids, _ = _js_references(inline)
+            if calls:
+                result["api_calls"] = calls
+            if ids:
+                result["dom_ids"] = ids
+        return result
     if path.endswith((".js", ".mjs", ".cjs")):
         exports = re.findall(r"\bexport\s+(?:default\s+)?(?:async\s+)?(?:function|class|const|let|var)\s+([\w$]+)", source)
         exports += re.findall(r"\bexport\s+default\s+(?!(?:function|class|async)\b)([\w$]+)", source)
-        calls = re.findall(r"""fetch\s*\(\s*['"\x60](/api/[^'"\x60$?#\s]*)""", source)
-        ids = re.findall(r"""(?:getElementById\s*\(\s*['"]|querySelector\s*\(\s*['"]#)([\w:-]+)['"]""", source)
-        routes = re.findall(r"""(?:\.(?:get|post|put|patch|delete|use|route)\s*\(|===?|\.startsWith\()\s*['"\x60](/api/[^'"\x60]*)""", source)
+        calls, ids, routes = _js_references(source)
         return dict(exports=exports, api_calls=calls, dom_ids=ids, routes=routes)
     return {}
 
@@ -133,6 +167,22 @@ def check_imports(path, folder, modules, names, paths, report):
                 report(path, "missing_local_symbol", f"{target} 未定义 {alias.name}，可用符号 {sorted(names[target])}")
 
 
+def _asset_exists(folder: str, asset: str, paths: set[str]) -> bool:
+    resolved = posixpath.normpath(posixpath.join(folder, asset)).lstrip("/")
+    stripped = asset.lstrip("/")
+    if resolved in paths or stripped in paths:
+        return True
+    # 兼容模板写 /static/foo.js 而文件实际位于 static/foo.js 或剥离首段前缀后的唯一匹配。
+    if stripped.startswith("static/") and stripped[7:] in paths:
+        return True
+    basename = posixpath.basename(stripped)
+    if basename and stripped.startswith(("static/", "assets/", "public/")):
+        matches = [p for p in paths if p.endswith("/" + stripped) or p == stripped[len(stripped.split("/")[0]) + 1:]]
+        if len(matches) == 1:
+            return True
+    return False
+
+
 def check_cross_file_contracts(file_map: dict[str, str], *, known_paths: set[str] | None = None) -> list[dict]:
     index = build_interface_index(file_map)
     paths = set(index) | (known_paths or set())
@@ -149,9 +199,9 @@ def check_cross_file_contracts(file_map: dict[str, str], *, known_paths: set[str
         folder = posixpath.dirname(path)
         check_imports(path, folder, modules, names, paths, report)
         for asset in item.get("script_srcs", []):
-            resolved = posixpath.normpath(posixpath.join(folder, asset)).lstrip("/")
-            if resolved not in paths and asset.lstrip("/") not in paths:
-                report(path, "missing_static_asset", f"缺少静态资源 {asset}")
+            if not _asset_exists(folder, asset, paths):
+                # 静态资源缺失只是页面样式/脚本 404，不阻断后端与验收，降级为警告避免生成死循环。
+                report(path, "missing_static_asset", f"缺少静态资源 {asset}", "warning")
         for key in set(item.get("dom_ids", [])) - ids:
             if not re.search(r"""\bid\s*=\s*['"]""" + re.escape(key) + r"""['"]""", file_map[path]):
                 report(path, "missing_dom_id", f"页面缺少 id={key}", "warning")

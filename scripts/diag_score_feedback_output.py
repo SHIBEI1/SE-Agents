@@ -29,7 +29,7 @@ N = int(sys.argv[4]) if len(sys.argv) > 4 else 4
 
 def main() -> None:
     key = os.environ.get("DEEPSEEK_API_KEY", "").strip()
-    model_name = os.environ.get("DEEPSEEK_MODEL", "").strip() or "deepseek-chat"
+    model_name = os.environ.get("DEEPSEEK_MODEL", "").strip() or "deepseek-flash"
     proxy = os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy")
     client = OpenAI(api_key=key, base_url="https://api.deepseek.com", max_retries=2, timeout=120.0,
                     http_client=httpx.Client(proxy=proxy, timeout=120.0) if proxy else None)

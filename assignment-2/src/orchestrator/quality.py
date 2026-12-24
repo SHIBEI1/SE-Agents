@@ -68,12 +68,21 @@ def quality_decompose(specification, max_revisions=3, threshold=90, *, previous=
     def revision_node(state):
         prior_plan = {key: value for key, value in state["plan"].items() if key != "specification"}
         plan = request_json(
-            "Revise the plan using these findings and coverage gaps. Return the complete "
-            "plan object. Keep plan_id, spec_id and requirement_ids unchanged. "
-            + json.dumps({"plan": prior_plan, "findings": state["history"][-1]["review"]["findings"]}, ensure_ascii=False)
+            "Revise the task plan. Return the full plan as a single JSON object with top-level "
+            "plan_id, spec_id, requirement_ids and a nonempty tasks array, not a patch or review. "
+            "Keep the identifiers unchanged. Each task needs id, name, type (code/test/doc/human), "
+            "owner, requirements, depends_on, outputs and acceptance. The last four are arrays "
+            "of strings. Preserve all unaffected tasks. Do not repeat the specification or "
+            "derived module_ids, test_requirements and acceptance_ids.\n"
+            + json.dumps({"plan": prior_plan, "findings": state["history"][-1]["review"]["findings"]},
+                         ensure_ascii=False)
         )
-        validate_plan(plan)
+        if isinstance(plan, dict) and "tasks" not in plan and isinstance(plan.get("plan"), dict):
+            plan = plan["plan"]
+        if not isinstance(plan, dict):
+            raise PlanError("修订结果必须是完整的任务计划对象")
         plan["specification"] = specification
+        validate_plan(plan)
         return {"plan": plan}
 
     graph = StateGraph(ReviewState)

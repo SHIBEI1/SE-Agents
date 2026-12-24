@@ -4,7 +4,7 @@
 一路采纳推荐到需求规格与任务计划，验证分支自述的最大遗留（真实模型未贯通第三轮与设计交付）。
 
 运行（在 homework1-dev 目录）：
-    DEEPSEEK_API_KEY=<key> DEEPSEEK_MODEL=deepseek-chat \
+    DEEPSEEK_API_KEY=<key> DEEPSEEK_MODEL=deepseek-flash \
         .venv/Scripts/python.exe -X utf8 scripts/run_full_e2e.py
 
 仅用于真实验证，非生产交互逻辑。
@@ -26,6 +26,7 @@ for folder in (ROOT, ROOT / "assignment-1", ROOT / "assignment-2/src", ROOT / "a
 from dotenv import load_dotenv  # noqa: E402
 
 from integration.models import configured_model  # noqa: E402
+from integration.secret_guard import redact_secrets  # noqa: E402
 from integration.service import Service  # noqa: E402
 
 load_dotenv(ROOT / ".env", encoding="utf-8-sig")
@@ -151,9 +152,108 @@ def auto_answer(request: dict) -> dict:
     raise RuntimeError(f"未知人工请求 {kind}（payload keys={list(payload)}）")
 
 
+def _drive_run(service: Service, run_id: str, started: float, label: str = "贯通") -> tuple[dict, dict[str, int]]:
+    steps = 0
+    seen_kinds: dict[str, int] = {}
+    while steps < 400:
+        steps += 1
+        request = service.request(run_id)
+        row = service.store.run(run_id)
+        elapsed = int(time.time() - started)
+        print(
+            f"[{label} {steps:03d}] t+{elapsed}s status={row['status']} stage={row['stage']} "
+            + (f"request={request['kind']}" if request else "(无待答请求)"),
+            flush=True,
+        )
+        if request is None:
+            break
+        kind = request["kind"]
+        seen_kinds[kind] = seen_kinds.get(kind, 0) + 1
+        try:
+            value = auto_answer(request)
+        except Exception as exc:  # noqa: BLE001
+            print(f"     !! 应答构造失败 {kind}: {exc}", flush=True)
+            break
+        answer = {"request_id": request["id"], "value": value, "reason": REASON}
+        print(f"     -> {kind}: {json.dumps(value, ensure_ascii=False)[:140]}", flush=True)
+        try:
+            service.execute(run_id, answer=answer)
+        except Exception as exc:  # noqa: BLE001
+            print(f"     !! 提交失败 {kind}: {type(exc).__name__}: {str(exc)[:300]}", flush=True)
+            break
+    return service.store.run(run_id), seen_kinds
+
+
+def _print_summary(service: Service, run_id: str, seen_kinds: dict[str, int], started: float, title: str) -> None:
+    row = service.store.run(run_id)
+    board = service.store.board(run_id)
+    calls = service.store.call_log(run_id)
+    print(f"\n===== {title} =====", flush=True)
+    print(f"run_id      = {run_id}", flush=True)
+    print(f"status      = {row['status']}", flush=True)
+    print(f"stage       = {row['stage']}", flush=True)
+    print(f"outcome     = {board.outcome}", flush=True)
+    print(f"stop_reason = {board.stop_reason}", flush=True)
+    if board.project_result:
+        acc = board.project_result.acceptance
+        print(f"交付文件    = {len(board.project_result.files)} 个", flush=True)
+        print(f"审查提示    = {len(board.project_result.review_notes)} 条", flush=True)
+        print(f"本机验收    = {acc.status if acc else 'not_run'} | {acc.summary if acc else ''}", flush=True)
+    else:
+        print(f"设计规格    = {'已生成' if board.engineering and board.engineering.design else '未生成'}", flush=True)
+        print(f"需求规格    = {'已生成' if board.engineering and board.engineering.requirements else '未生成'}", flush=True)
+        print(f"任务计划    = {'已生成' if board.engineering and board.engineering.plan else '未生成'}", flush=True)
+    print(f"模型调用    = {len(calls)} 次", flush=True)
+    print(f"人工请求统计 = {seen_kinds}", flush=True)
+    print(f"用时        = {int(time.time() - started)}s", flush=True)
+    bad = [c for c in calls if c["status"] != "ok"]
+    if bad:
+        print(f"非 ok 调用 {len(bad)} 次：", flush=True)
+        for c in bad[:10]:
+            print(f"  {c['task'].split(':')[0]} {c['status']} {str(c.get('diagnostic'))[:200]}", flush=True)
+
+
+def _export_trace(service: Service, run_id: str, export_dir: Path) -> None:
+    from assignment3.observability.collector import collect_trace
+    from assignment3.observability.postmortem import render_postmortem_markdown
+
+    export_dir.mkdir(parents=True, exist_ok=True)
+    trace = collect_trace(service.store, run_id)
+    json_path = export_dir / f"workflow-trace-{run_id}.json"
+    md_path = export_dir / f"postmortem-{run_id}.md"
+    json_path.write_text(redact_secrets(trace.model_dump_json(indent=2)), encoding="utf-8")
+    md_path.write_text(render_postmortem_markdown(trace), encoding="utf-8")
+    print(f"[复盘] 已导出 {json_path} 与 {md_path}", flush=True)
+
+
+def _run_build_phase(service: Service, source_id: str, args, started: float) -> str | None:
+    source_row = service.store.run(source_id)
+    source_board = service.store.board(source_id)
+    if not service.can_build(source_row, source_board):
+        print(f"[构建] 跳过：当前状态 status={source_row['status']} 尚不可构建。", flush=True)
+        return None
+    target_dir = Path(args.build_dir).resolve() if args.build_dir else (
+        Path(args.data_dir).resolve() / f"built_project_{source_id}"
+    )
+    build_id = service.create_build(
+        source_id, source_row["revision"], str(target_dir), verify_locally=args.verify_locally,
+    )
+    print(f"[构建] 新建 build_id={build_id} -> {target_dir} (verify_locally={args.verify_locally})", flush=True)
+    service.execute(build_id)
+    _, build_seen = _drive_run(service, build_id, started, label="构建")
+    _print_summary(service, build_id, build_seen, started, "真实构建结果")
+    return build_id
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--resume", help="续跑已有 run_id")
+    parser.add_argument("--idea", default=IDEA, help="软件想法文本")
+    parser.add_argument("--data-dir", default=str(DATA_DIR), help="工作区数据目录")
+    parser.add_argument("--with-build", action="store_true", help="完成后继续执行整包项目构建")
+    parser.add_argument("--verify-locally", action="store_true", help="构建时启用本机冷启动验收")
+    parser.add_argument("--build-dir", help="构建项目输出目录")
+    parser.add_argument("--export-dir", help="导出 A3 Trace JSON 与复盘 Markdown 的目录")
     args = parser.parse_args()
 
     if not os.environ.get("DEEPSEEK_API_KEY", "").strip():
@@ -170,74 +270,29 @@ def main() -> None:
         "auto_expand_budget": False,
     })
 
-    service = Service(DATA_DIR)
+    service = Service(Path(args.data_dir))
     if args.resume:
         run_id = args.resume
-        saved = service.config(run_id)
-        config = saved  # 续跑沿用原配置，不再改预算
-        # 续跑时假设核对已完成，跳过 review 分支，直接补证/批准
+        config = service.config(run_id)
         _VISITS["proposal_confirm"] = 2
         print(f"[贯通] 续跑 run_id={run_id} mode={config.mode}", flush=True)
     else:
-        run_id = service.create(IDEA, config)
-        print(f"[贯通] 新建 run_id={run_id} mode={config.mode}", flush=True)
+        run_id = service.create(args.idea, config)
+        print(f"[贯通] 新建 run_id={run_id} mode={config.mode} model={config.model}", flush=True)
 
     started = time.time()
     if not args.resume:
-        row = service.execute(run_id)
-    steps = 0
-    seen_kinds: dict[str, int] = {}
+        service.execute(run_id)
+    _, seen_kinds = _drive_run(service, run_id, started)
+    _print_summary(service, run_id, seen_kinds, started, "真实贯通结果")
 
-    while steps < 400:
-        steps += 1
-        request = service.request(run_id)
-        row = service.store.run(run_id)
-        status, stage = row["status"], row["stage"]
-        elapsed = int(time.time() - started)
-        print(
-            f"[{steps:03d}] t+{elapsed}s status={status} stage={stage} "
-            + (f"request={request['kind']}" if request else "(无待答请求)"),
-            flush=True,
-        )
-
-        if request is None:
-            break
-
-        kind = request["kind"]
-        seen_kinds[kind] = seen_kinds.get(kind, 0) + 1
-        try:
-            value = auto_answer(request)
-        except Exception as exc:  # noqa: BLE001
-            print(f"     !! 应答构造失败 {kind}: {exc}", flush=True)
-            break
-        answer = {"request_id": request["id"], "value": value, "reason": REASON}
-        print(f"     -> {kind}: {json.dumps(value, ensure_ascii=False)[:140]}", flush=True)
-        try:
-            row = service.execute(run_id, answer=answer)
-        except Exception as exc:  # noqa: BLE001
-            print(f"     !! 提交失败 {kind}: {type(exc).__name__}: {str(exc)[:300]}", flush=True)
-            break
-
-    row = service.store.run(run_id)
-    board = service.store.board(run_id)
-    calls = service.store.call_log(run_id)
-    print("\n===== 真实贯通结果 =====", flush=True)
-    print(f"run_id      = {run_id}", flush=True)
-    print(f"status      = {row['status']}", flush=True)
-    print(f"stage       = {row['stage']}", flush=True)
-    print(f"outcome     = {board.outcome}", flush=True)
-    print(f"stop_reason = {board.stop_reason}", flush=True)
-    print(f"设计规格    = {'已生成' if board.engineering and board.engineering.design else '未生成'}", flush=True)
-    print(f"需求规格    = {'已生成' if board.engineering and board.engineering.requirements else '未生成'}", flush=True)
-    print(f"任务计划    = {'已生成' if board.engineering and board.engineering.plan else '未生成'}", flush=True)
-    print(f"模型调用    = {len(calls)} 次", flush=True)
-    print(f"人工请求统计 = {seen_kinds}", flush=True)
-    print(f"用时        = {int(time.time() - started)}s", flush=True)
-    bad = [c for c in calls if c["status"] != "ok"]
-    if bad:
-        print(f"非 ok 调用 {len(bad)} 次：", flush=True)
-        for c in bad[:10]:
-            print(f"  {c['task'].split(':')[0]} {c['status']} {str(c.get('diagnostic'))[:200]}", flush=True)
+    final_trace_id = run_id
+    if args.with_build:
+        build_id = _run_build_phase(service, run_id, args, started)
+        if build_id:
+            final_trace_id = build_id
+    if args.export_dir:
+        _export_trace(service, final_trace_id, Path(args.export_dir))
 
 
 if __name__ == "__main__":

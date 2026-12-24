@@ -574,7 +574,11 @@ class Store:
                 (run_id, task, role, input_hash, prompt_hash, estimate, redact_secrets(model or config.model),
                  time.time(), span_id or self._call_span(db, run_id, subject), redact_secrets(subject or task_name)),
             )
-            request_limit = config.project_file_timeout_seconds if task_name == "project_file" else 120
+            HEAVY_TIMEOUT_TASKS = {
+                "project_file", "project_plan", "project_review", "project_runtime_repair",
+                "task_decompose", "engineering_design", "report_delivery",
+            }
+            request_limit = config.project_file_timeout_seconds if task_name in HEAVY_TIMEOUT_TASKS else 120
             return int(cursor.lastrowid), min(request_limit, remaining)
 
     @staticmethod

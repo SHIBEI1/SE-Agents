@@ -1769,13 +1769,33 @@ class Workshop:
                 report = export_markdown(
                     approved, self.model.config, {"name": build.source_name}, []
                 )
+                engineering_context = None
                 if board.engineering and board.engineering.design and board.engineering.plan:
                     report += "\n" + export_design_spec(
                         board.engineering.design, confirmed=True, deliberation=board.deliberation,
                     ) + "\n" + export_plan(board.engineering)
+                    design = board.engineering.design
+                    engineering_context = {
+                        "modules": [m.model_dump(include={"id", "name", "responsibility", "requirement_ids"})
+                                    for m in design.modules],
+                        "interfaces": [i.model_dump(include={"id", "name", "source_module", "target_module", "contract"})
+                                       for i in design.interfaces],
+                        "entities": [e.model_dump(include={"id", "name", "module_id", "fields"})
+                                     for e in design.entities],
+                        "tasks": [
+                            {
+                                "id": t.id, "title": t.title, "kind": t.kind,
+                                "requirement_ids": t.requirement_ids, "module_ids": t.module_ids,
+                                "deliverables": t.deliverables, "done_criteria": t.done_criteria,
+                                "test_cases": [c.model_dump(include={"id", "given", "when", "then"})
+                                               for c in t.test_cases],
+                            }
+                            for t in board.engineering.plan.tasks
+                        ],
+                    }
                 files, notes, contract, acceptance = generate_files(
                     self.model, board.idea, report, verify_locally=build.verify_locally,
-                    decisions=decisions, decide=decide,
+                    decisions=decisions, decide=decide, engineering_context=engineering_context,
                 )
                 self.store.set_stage(run_id, "project_build")
                 self.store.check_cancel(run_id)
@@ -1793,11 +1813,14 @@ class Workshop:
             raise ModelError(f"构建未能完成。{exc}") from exc
         board.project_result = result
         passed = result.acceptance is not None and result.acceptance.status == "passed"
-        board.outcome = "completed" if passed and not result.review_notes else "partial"
+        blocking_notes = [note for note in result.review_notes if not note.startswith("[建议] ")]
+        board.outcome = "completed" if passed and not blocking_notes else "partial"
         summary = result.acceptance.summary if result.acceptance else "该版本未记录运行验收。"
         board.stop_reason = f"项目已写入。{summary}"
-        if result.review_notes:
+        if blocking_notes:
             board.stop_reason += "源码审查仍有待处理事项。"
+        elif result.review_notes:
+            board.stop_reason += f"另附 {len(result.review_notes)} 条非阻断建议。"
         return self.commit(state, "project_build", board)
 
     def divergence_input(self, board: Blackboard, role: Role) -> dict:

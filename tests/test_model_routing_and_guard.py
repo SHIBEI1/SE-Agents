@@ -62,6 +62,73 @@ def test_partial_config(config, monkeypatch):
     assert resolve_model(config, "CODE").endpoint == config.base_url
 
 
+def test_clean_json_fence_and_transient_retry(config, monkeypatch, tmp_path):
+    attempts = []
+
+    def client(api_key, base_url, **options):
+        def create(model, **kwargs):
+            attempts.append(kwargs["messages"][1]["content"])
+            if len(attempts) == 1:
+                req = NS(method="POST", url=base_url, headers={})
+                resp = NS(status_code=429, headers={"retry-after": "0.01"}, request=req, json=lambda: {})
+                raise models.APIStatusError("rate limited", response=resp, body={"error": {"code": "rate_limit"}})
+            raw = '```json\n' + Frame(audience="学生", goal="目标", constraints="本地").model_dump_json() + '\n```'
+            return NS(usage=None, choices=[NS(finish_reason="stop", message=NS(content=raw))])
+        return NS(close=lambda: None, chat=NS(completions=NS(create=create)))
+
+    monkeypatch.setattr(models, "OpenAI", client)
+    monkeypatch.setattr(models.time, "sleep", lambda _: None)
+    service = Service(tmp_path)
+    run = service.create("围栏与重试", config)
+    service.store.begin(run)
+    runner = models.ModelRunner(service.store, run, config)
+    result = runner.run("project_plan", "tech", {"ok": True}, Frame)
+    assert result.goal == "目标"
+    assert len(attempts) == 2
+    runner.close()
+
+
+def test_first_truncation_adds_compact_instruction(config, monkeypatch, tmp_path):
+    seen_prompts = []
+
+    def client(api_key, base_url, **options):
+        def create(model, **kwargs):
+            seen_prompts.append(kwargs["messages"][1]["content"])
+            if len(seen_prompts) == 1:
+                return NS(usage=None, choices=[NS(finish_reason="length", message=NS(content='{"audience":"学'))])
+            raw = Frame(audience="学生", goal="目标", constraints="本地").model_dump_json()
+            return NS(usage=None, choices=[NS(finish_reason="stop", message=NS(content=raw))])
+        return NS(close=lambda: None, chat=NS(completions=NS(create=create)))
+
+    monkeypatch.setattr(models, "OpenAI", client)
+    service = Service(tmp_path)
+    run = service.create("首次截断紧凑提示", config)
+    service.store.begin(run)
+    runner = models.ModelRunner(service.store, run, config)
+    result = runner.run("project_plan", "tech", {"ok": True}, Frame)
+    assert result.audience == "学生"
+    assert "被截断" in seen_prompts[1] and "精简注释" in seen_prompts[1]
+    runner.close()
+
+
+def test_problem_explore_normalizes_unambiguous_enum_aliases():
+    import json
+
+    raw = json.dumps({
+        "observations": [
+            {"category": "hypothesis", "text": "公开页面字段稳定", "origin": "hit",
+             "source_ids": ["USER-IDEA"], "quote": None},
+            {"category": "goal", "text": "减少白跑", "origin": "inferred",
+             "source_ids": ["USER-IDEA"], "quote": None},
+        ],
+    })
+    normalized = models._normalize_problem_observations(raw)
+    assert normalized["observations"][0]["category"] == "assumptions"
+    assert normalized["observations"][0]["origin"] == "hypothesis"
+    assert normalized["observations"][1]["category"] == "goals"
+    assert normalized["observations"][1]["origin"] == "inference"
+
+
 def test_redaction(config, tmp_path, monkeypatch):
     key = "fake-review-key"
     monkeypatch.setenv("MODEL_REVIEW_API_KEY", key)

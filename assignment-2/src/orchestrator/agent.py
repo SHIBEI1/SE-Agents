@@ -1,5 +1,6 @@
 """Model adapter with explicit JSON contracts."""
 import json
+import time
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -20,6 +21,51 @@ class ModelRequestError(RuntimeError):
         super().__init__(message)
 
 
+def _strip_json_fence(content: str) -> str:
+    cleaned = content.strip().lstrip("\ufeff").strip()
+    if cleaned.startswith("```") and cleaned.endswith("```"):
+        lines = cleaned.splitlines()
+        if len(lines) >= 2 and lines[0].lstrip().startswith("```") and lines[-1].strip() == "```":
+            cleaned = "\n".join(lines[1:-1]).strip()
+    return cleaned
+
+
+def _create_completion(client, route, messages):
+    extra = {} if not route.deepseek else {"extra_body": {"thinking": {"type": "disabled"}}}
+    for attempt in range(3):
+        try:
+            return client.chat.completions.create(
+                model=route.name,
+                messages=messages,
+                response_format={"type": "json_object"},
+                max_tokens=8192,
+                **extra,
+            )
+        except APIStatusError as exc:
+            if exc.status_code in {408, 429} or exc.status_code >= 500:
+                if attempt < 2:
+                    time.sleep(2.0 * (2 ** attempt))
+                    continue
+            raise ModelRequestError(f"模型接口返回 HTTP {exc.status_code}", raw=exc.response.text) from None
+        except APIConnectionError as exc:
+            if attempt < 2:
+                time.sleep(2.0 * (2 ** attempt))
+                continue
+            raise ModelRequestError("模型接口连接失败") from exc
+
+
+def _extract_content(completion) -> str:
+    if not completion.choices:
+        raise ModelRequestError("模型响应结构不符合预期", raw=completion.model_dump_json())
+    choice = completion.choices[0]
+    content = choice.message.content
+    if choice.finish_reason == "length":
+        raise ModelRequestError("模型输出被截断，请重试该步骤", raw=content)
+    if not isinstance(content, str) or not content.strip():
+        raise ModelRequestError("模型返回了空内容，请重试该步骤", raw=completion.model_dump_json())
+    return redact_secrets(content)
+
+
 def request_json(prompt: str, *, capture: bool = False, group="DRAFT"):
     """Call the configured model and return parsed JSON.
 
@@ -36,41 +82,25 @@ def request_json(prompt: str, *, capture: bool = False, group="DRAFT"):
         guard_request(system, prompt, route.name)
     except ValueError as exc:
         raise ModelRequestError(str(exc)) from exc
-    try:
-        with OpenAI(api_key=route.key, base_url=route.endpoint,
-                    timeout=180, max_retries=0) as client:
-            completion = client.chat.completions.create(
-                model=route.name,
-                messages=[
-                    {"role": "system", "content": system},
-                    {"role": "user", "content": prompt},
-                ],
-                response_format={"type": "json_object"},
-                **({} if not route.deepseek else {"extra_body": {"thinking": {"type": "disabled"}}}),
-            )
-    except APIStatusError as exc:
-        raise ModelRequestError(f"模型接口返回 HTTP {exc.status_code}", raw=exc.response.text) from None
-    except APIConnectionError as exc:
-        raise ModelRequestError("模型接口连接失败") from exc
-    if not completion.choices:
-        raise ModelRequestError("模型响应结构不符合预期", raw=completion.model_dump_json())
-    choice = completion.choices[0]
-    content = choice.message.content
-    if choice.finish_reason == "length":
-        raise ModelRequestError("模型输出被截断，请重试该步骤", raw=content)
-    if not isinstance(content, str) or not content.strip():
-        raise ModelRequestError("模型返回了空内容，请重试该步骤", raw=completion.model_dump_json())
-    content = redact_secrets(content)
-    cleaned = content.strip().lstrip("\ufeff").strip()
-    if cleaned.startswith(("```json\n", "```\n")) and cleaned.endswith("\n```"):
-        cleaned = cleaned.split("\n", 1)[1].rsplit("\n", 1)[0]
-    try:
-        parsed = json.loads(cleaned)
-    except json.JSONDecodeError as exc:
-        raise ModelRequestError(f"模型 JSON 格式错误（第 {exc.lineno} 行，第 {exc.colno} 列）", raw=content) from exc
-    if capture:
-        return parsed, content
-    return parsed
+    messages = [{"role": "system", "content": system}, {"role": "user", "content": prompt}]
+    with OpenAI(api_key=route.key, base_url=route.endpoint,
+                timeout=180, max_retries=0) as client:
+        for attempt in range(2):
+            completion = _create_completion(client, route, messages)
+            content = _extract_content(completion)
+            try:
+                parsed = json.loads(_strip_json_fence(content))
+                return (parsed, content) if capture else parsed
+            except json.JSONDecodeError as exc:
+                if attempt == 0:
+                    messages.append({
+                        "role": "user",
+                        "content": f"上次 JSON 解析失败（第 {exc.lineno} 行，第 {exc.colno} 列），请仅重新返回合法 JSON 对象。",
+                    })
+                    continue
+                raise ModelRequestError(
+                    f"模型 JSON 格式错误（第 {exc.lineno} 行，第 {exc.colno} 列）", raw=content
+                ) from exc
 
 
 def decompose(specification: str) -> dict:
