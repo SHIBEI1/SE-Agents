@@ -179,7 +179,7 @@ def scope_reply(task, payload):
         }
     if not scope.get("scope_frozen"):
         return None
-    items = scope["requirements"]
+    items = scope["requirements"] if "requirements" in scope else payload["唯一首版骨架"]
     aliases = scope.get("aliases", {})
 
     def condition(ref, name):
