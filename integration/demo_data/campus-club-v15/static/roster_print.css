@@ -1,0 +1,154 @@
+/* static/roster_print.css
+ * 名单打印样式：仅控制打印输出（活动名称、当前可见名单、打印时间、空名单说明）。
+ * 屏幕端隐藏 #print-area / #print-time，打印时隐藏交互控件并仅显示打印区域。
+ * 不依赖第三方库，不生成 PDF。
+ */
+
+/* ---------- 屏幕态：打印专用区域不可见 ---------- */
+#print-area,
+#print-time {
+  display: none;
+}
+
+/* ---------- 打印态 ---------- */
+@media print {
+  /* 页面基础：白底深墨，去除装饰与背景色块 */
+  html,
+  body {
+    background: #FFFFFF !important;
+    color: #0F172A !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    font-family: system-ui, -apple-system, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif;
+    font-size: 12pt;
+    line-height: 1.5;
+  }
+
+  /* 隐藏所有屏幕交互区域，仅保留打印区域 */
+  .site-header,
+  .app-nav,
+  .toolbar,
+  .filter-bar,
+  .roster-actions,
+  #btn-print,
+  #btn-clear-filter,
+  #btn-refresh,
+  #filter-input,
+  #filter-help,
+  #toast,
+  #loading-state,
+  #error-state,
+  #role-badge,
+  #result-summary,
+  #roster-header-card,
+  #roster-table,
+  #empty-state,
+  nav,
+  footer,
+  button,
+  input,
+  select,
+  textarea,
+  .no-print {
+    display: none !important;
+  }
+
+  /* 打印区域：完整展示 */
+  #print-area {
+    display: block !important;
+    width: 100%;
+    margin: 0;
+    padding: 0;
+  }
+
+  #print-time {
+    display: block !important;
+    font-variant-numeric: tabular-nums;
+    font-size: 10pt;
+    color: #475569;
+    margin: 0 0 12pt 0;
+    padding: 0;
+  }
+
+  /* 打印标题：活动名称 */
+  #print-activity-title {
+    display: block !important;
+    font-size: 16pt;
+    font-weight: 600;
+    line-height: 1.35;
+    margin: 0 0 6pt 0;
+    padding: 0;
+    text-wrap: balance;
+  }
+
+  /* 打印名单表格 */
+  #print-area table {
+    width: 100%;
+    border-collapse: collapse;
+    margin: 8pt 0 0 0;
+    font-size: 10.5pt;
+  }
+
+  #print-area thead {
+    display: table-header-group;
+  }
+
+  #print-area th,
+  #print-area td {
+    border: 1px solid #94A3B8;
+    padding: 4pt 6pt;
+    text-align: left;
+    vertical-align: top;
+    word-break: break-word;
+  }
+
+  #print-area th {
+    background: #F1F5F9 !important;
+    font-weight: 600;
+    color: #0F172A !important;
+  }
+
+  /* 数字与时间列右对齐，等宽数字 */
+  #print-area td.num,
+  #print-area th.num,
+  #print-area .print-time-cell {
+    text-align: right;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+
+  #print-area tbody tr {
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }
+
+  /* 空名单说明：打印时仍然可见 */
+  #print-area .print-empty,
+  .print-empty {
+    display: block !important;
+    border: 1px dashed #94A3B8;
+    padding: 12pt;
+    margin: 8pt 0 0 0;
+    color: #475569;
+    font-size: 10.5pt;
+  }
+
+  /* 打印页脚说明 */
+  #print-area .print-note {
+    margin-top: 10pt;
+    font-size: 9pt;
+    color: #64748B;
+  }
+
+  /* 避免背景色被浏览器裁掉 */
+  * {
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
+  }
+
+  /* 分页控制 */
+  @page {
+    size: A4 portrait;
+    margin: 16mm 14mm;
+  }
+}

@@ -1,0 +1,306 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>活动汇总详情 · 管理后台</title>
+<link rel="stylesheet" href="/static/styles.css">
+<script src="/static/api.js"></script>
+<script src="/static/admin_activities.js"></script>
+</head>
+<body>
+<header class="site-header">
+  <div class="container header-inner">
+    <a class="brand" href="/admin/activities">校园社团活动管理平台</a>
+    <nav class="nav" aria-label="管理端导航">
+      <a href="/admin/activities">活动汇总</a>
+      <a href="/admin/login">管理员登录</a>
+    </nav>
+  </div>
+</header>
+
+<main class="container page-main" id="admin-detail-page" data-activity-id="">
+  <div class="page-head">
+    <div>
+      <h1 class="page-title" id="detail-heading">活动汇总详情</h1>
+      <p class="page-subtitle">管理员只读视图：可查看活动信息与报名人数，不能创建、编辑、发布或修改报名数据。</p>
+    </div>
+    <span class="badge badge-readonly" id="readonly-badge">只读</span>
+  </div>
+
+  <p class="back-row">
+    <a class="link-back" id="back-link" href="/admin/activities">← 返回活动汇总列表</a>
+  </p>
+
+  <div class="state-block" id="loading-state" role="status" aria-live="polite">正在加载活动详情…</div>
+
+  <section class="card error-card" id="error-state" hidden role="alert">
+    <h2 class="card-title" id="error-title">加载失败</h2>
+    <p class="error-message" id="error-message"></p>
+    <ul class="field-errors" id="error-fields"></ul>
+    <p>
+      <a class="btn btn-secondary" href="/admin/activities">返回汇总列表</a>
+    </p>
+  </section>
+
+  <section class="card" id="detail-card" hidden>
+    <h2 class="card-title" id="activity-title">活动信息</h2>
+    <p class="badge" id="activity-status-badge"></p>
+    <dl class="detail-grid">
+      <div class="detail-item">
+        <dt>活动名称</dt>
+        <dd id="activity-title-value">—</dd>
+      </div>
+      <div class="detail-item">
+        <dt>负责人账号</dt>
+        <dd id="activity-owner">—</dd>
+      </div>
+      <div class="detail-item">
+        <dt>开始时间</dt>
+        <dd id="activity-starts-at" class="num">—</dd>
+      </div>
+      <div class="detail-item">
+        <dt>活动地点</dt>
+        <dd id="activity-location">—</dd>
+      </div>
+      <div class="detail-item detail-item-wide">
+        <dt>活动说明</dt>
+        <dd id="activity-description">—</dd>
+      </div>
+      <div class="detail-item">
+        <dt>创建时间</dt>
+        <dd id="activity-created-at" class="num">—</dd>
+      </div>
+      <div class="detail-item">
+        <dt>发布时间</dt>
+        <dd id="activity-published-at" class="num">—</dd>
+      </div>
+    </dl>
+  </section>
+
+  <section class="card" id="registration-card" hidden>
+    <h2 class="card-title">报名人数与报名学生</h2>
+    <p class="count-line">报名人数：<strong id="registration-count" class="num">0</strong> 人</p>
+
+    <div class="state-block" id="student-empty-state" hidden>该活动暂无报名学生。</div>
+
+    <div class="table-wrap" id="student-list-wrap" hidden>
+      <table class="data-table" id="student-list">
+        <thead>
+          <tr>
+            <th scope="col">学生账号</th>
+            <th scope="col">姓名</th>
+            <th scope="col" class="num">报名时间</th>
+          </tr>
+        </thead>
+        <tbody id="student-tbody"></tbody>
+      </table>
+    </div>
+  </section>
+</main>
+
+<div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
+
+<script>
+(function () {
+  'use strict';
+
+  var detailPage = document.getElementById('admin-detail-page');
+  var pathParts = window.location.pathname.replace(/\/+$/, '').split('/');
+  var activityId = pathParts[pathParts.length - 1] || '';
+  detailPage.setAttribute('data-activity-id', activityId);
+
+  var loadingState = document.getElementById('loading-state');
+  var errorState = document.getElementById('error-state');
+  var errorTitle = document.getElementById('error-title');
+  var errorMessage = document.getElementById('error-message');
+  var errorFields = document.getElementById('error-fields');
+  var detailCard = document.getElementById('detail-card');
+  var registrationCard = document.getElementById('registration-card');
+  var studentEmptyState = document.getElementById('student-empty-state');
+  var studentListWrap = document.getElementById('student-list-wrap');
+  var studentTbody = document.getElementById('student-tbody');
+  var toastEl = document.getElementById('toast');
+
+  function showToast(text, kind) {
+    if (!toastEl) { return; }
+    toastEl.textContent = text;
+    toastEl.className = 'toast' + (kind ? ' toast-' + kind : '');
+    toastEl.hidden = false;
+    window.clearTimeout(showToast._t);
+    showToast._t = window.setTimeout(function () {
+      toastEl.hidden = true;
+    }, 3000);
+  }
+
+  function describeError(error) {
+    if (!error) { return '请求失败，请稍后重试。'; }
+    var message = error.message || '请求失败，请稍后重试。';
+    var fields = error.fields;
+    if (fields && typeof fields === 'object') {
+      var details = [];
+      Object.keys(fields).forEach(function (key) {
+        var value = fields[key];
+        if (Array.isArray(value)) {
+          value.forEach(function (item) { details.push(key + '：' + item); });
+        } else if (value) {
+          details.push(key + '：' + value);
+        }
+      });
+      if (details.length > 0) {
+        return message + '\n' + details.join('；');
+      }
+    }
+    return message;
+  }
+
+  function clearFieldErrors() {
+    if (errorFields) { errorFields.innerHTML = ''; }
+  }
+
+  function renderFieldErrors(error) {
+    clearFieldErrors();
+    if (!error || !error.fields || typeof error.fields !== 'object') { return; }
+    Object.keys(error.fields).forEach(function (key) {
+      var value = error.fields[key];
+      var list = Array.isArray(value) ? value : [value];
+      list.forEach(function (item) {
+        if (!item) { return; }
+        var li = document.createElement('li');
+        li.textContent = key + '：' + item;
+        errorFields.appendChild(li);
+      });
+    });
+  }
+
+  function showError(error) {
+    loadingState.hidden = true;
+    detailCard.hidden = true;
+    registrationCard.hidden = true;
+    errorState.hidden = false;
+    var status = error && error.status;
+    var code = error && error.code;
+    if (status === 404 && code === '404 NOT_FOUND') {
+      errorTitle.textContent = '活动不存在';
+    } else if (status === 403) {
+      errorTitle.textContent = '无权访问';
+    } else if (status === 401) {
+      errorTitle.textContent = '需要登录';
+    } else {
+      errorTitle.textContent = '加载失败';
+    }
+    errorMessage.textContent = describeError(error);
+    renderFieldErrors(error);
+  }
+
+  function setText(id, value) {
+    var el = document.getElementById(id);
+    if (el) { el.textContent = value === null || value === undefined || value === '' ? '—' : String(value); }
+  }
+
+  function statusLabel(status) {
+    if (status === 'published') { return '已发布'; }
+    if (status === 'draft') { return '草稿'; }
+    return status || '—';
+  }
+
+  function renderDetail(data) {
+    loadingState.hidden = true;
+    errorState.hidden = true;
+    detailCard.hidden = false;
+    registrationCard.hidden = false;
+
+    var activity = data && data.activity ? data.activity : data;
+    var count = data && typeof data.registration_count === 'number'
+      ? data.registration_count
+      : (activity && typeof activity.registration_count === 'number' ? activity.registration_count : 0);
+    var students = data && Array.isArray(data.students)
+      ? data.students
+      : (data && Array.isArray(data.items) ? data.items : []);
+
+    setText('activity-title-value', activity && activity.title);
+    setText('activity-owner', activity && (activity.owner_username || activity.owner));
+    setText('activity-starts-at', activity && activity.starts_at);
+    setText('activity-location', activity && activity.location);
+    setText('activity-description', activity && activity.description);
+    setText('activity-created-at', activity && activity.created_at);
+    setText('activity-published-at', activity && activity.published_at);
+
+    var statusBadge = document.getElementById('activity-status-badge');
+    if (statusBadge) {
+      var st = activity && activity.status;
+      statusBadge.textContent = statusLabel(st);
+      statusBadge.className = 'badge ' + (st === 'published' ? 'badge-success' : 'badge-warning');
+    }
+
+    var countEl = document.getElementById('registration-count');
+    if (countEl) { countEl.textContent = String(count); }
+
+    studentTbody.innerHTML = '';
+    if (!students || students.length === 0) {
+      studentEmptyState.hidden = false;
+      studentListWrap.hidden = true;
+      return;
+    }
+    studentEmptyState.hidden = true;
+    studentListWrap.hidden = false;
+    students.forEach(function (stu) {
+      var tr = document.createElement('tr');
+
+      var tdUser = document.createElement('td');
+      tdUser.textContent = stu.username || stu.username_snapshot || '—';
+      tr.appendChild(tdUser);
+
+      var tdName = document.createElement('td');
+      tdName.textContent = stu.display_name || stu.display_name_snapshot || '—';
+      tr.appendChild(tdName);
+
+      var tdTime = document.createElement('td');
+      tdTime.className = 'num';
+      tdTime.textContent = stu.registered_at || '—';
+      tr.appendChild(tdTime);
+
+      studentTbody.appendChild(tr);
+    });
+  }
+
+  function fetchDetail() {
+    if (!activityId || !/^\d+$/.test(activityId)) {
+      showError({ status: 404, code: '404 NOT_FOUND', message: '活动标识无效。' });
+      return;
+    }
+    var api = window.Api || window.api;
+    var url = '/api/admin/activities/' + encodeURIComponent(activityId);
+    var request = api && typeof api.request === 'function'
+      ? api.request(url, { method: 'GET' })
+      : fetch(url, { method: 'GET', credentials: 'same-origin', headers: { 'Accept': 'application/json' } })
+          .then(function (res) {
+            return res.json().then(function (body) {
+              if (!res.ok || !body || body.ok !== true) {
+                var err = (body && body.error) || {};
+                throw { status: res.status, code: err.code, message: err.message, fields: err.fields };
+              }
+              return body.data;
+            });
+          });
+
+    request.then(function (data) {
+      renderDetail(data);
+      if (data && data.activity && data.activity.title) {
+        document.title = '活动汇总详情 · ' + data.activity.title;
+      }
+    }).catch(function (error) {
+      if (error && error.status === 401) {
+        showToast('登录已过期，请重新登录。', 'error');
+        showError({ status: 401, code: '401 UNAUTHENTICATED', message: '请先登录管理员账号。' });
+        return;
+      }
+      showError(error || { message: '请求失败，请稍后重试。' });
+    });
+  }
+
+  fetchDetail();
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,229 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>校园社团活动管理平台</title>
+<link rel="stylesheet" href="/static/styles.css">
+<style>
+  :root {
+    --bg-canvas: #F8FAFC;
+    --bg-surface: #FFFFFF;
+    --bg-subtle: #F1F5F9;
+    --text-primary: #0F172A;
+    --text-secondary: #475569;
+    --border-subtle: #E2E8F0;
+    --accent: #2563EB;
+    --accent-hover: #1D4ED8;
+    --state-success: #059669;
+    --state-warning: #D97706;
+    --state-danger: #DC2626;
+    --radius-outer: 10px;
+    --radius-inner: 6px;
+    --container-max: 1120px;
+    --font-sans: system-ui, -apple-system, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif;
+    --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    --motion-fast: 150ms cubic-bezier(0.2, 0, 0, 1);
+    --shadow-card: 0 1px 2px rgba(15, 23, 42, 0.05);
+    --z-toolbar: 10;
+    --z-toast: 80;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; }
+  body {
+    font-family: var(--font-sans);
+    font-size: 0.9375rem;
+    line-height: 1.6;
+    color: var(--text-primary);
+    background: var(--bg-canvas);
+    -webkit-font-smoothing: antialiased;
+  }
+  .container { max-width: var(--container-max); margin: 0 auto; padding: 0 24px; }
+  header.site-header {
+    background: var(--bg-surface);
+    border-bottom: 1px solid var(--border-subtle);
+    position: sticky; top: 0; z-index: var(--z-toolbar);
+  }
+  .header-inner {
+    display: flex; align-items: center; justify-content: space-between;
+    gap: 16px; min-height: 60px; flex-wrap: wrap;
+  }
+  .brand { font-weight: 600; font-size: 1rem; letter-spacing: 0.01em; color: var(--text-primary); }
+  .brand .brand-mark { color: var(--accent); font-family: var(--font-mono); }
+  nav.top-nav { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  a.nav-link, button.nav-link {
+    display: inline-flex; align-items: center; justify-content: center;
+    min-height: 36px; padding: 8px 14px;
+    border-radius: var(--radius-inner);
+    font-size: 0.9375rem; font-weight: 500; text-decoration: none;
+    color: var(--text-primary); background: transparent;
+    border: 1px solid transparent; cursor: pointer;
+    transition: background var(--motion-fast), border-color var(--motion-fast), transform var(--motion-fast);
+  }
+  a.nav-link:hover, button.nav-link:hover { background: var(--bg-subtle); }
+  a.nav-link.primary {
+    background: var(--accent); color: #FFFFFF; border-color: var(--accent);
+  }
+  a.nav-link.primary:hover { background: var(--accent-hover); border-color: var(--accent-hover); }
+  a.nav-link:focus-visible, button.nav-link:focus-visible, a.card-link:focus-visible {
+    outline: 2px solid var(--accent); outline-offset: 2px;
+  }
+  main { padding: 48px 0 64px; }
+  .hero { padding: 16px 0 32px; }
+  .hero-eyebrow {
+    font-family: var(--font-mono); font-size: 0.75rem; letter-spacing: 0.08em;
+    text-transform: uppercase; color: var(--text-secondary); margin: 0 0 12px;
+  }
+  h1.hero-title {
+    font-size: 1.75rem; line-height: 1.25; margin: 0 0 12px;
+    text-wrap: balance; font-weight: 650;
+  }
+  p.hero-desc {
+    max-width: 64ch; margin: 0 0 24px; color: var(--text-secondary);
+    text-wrap: pretty;
+  }
+  .hero-actions { display: flex; gap: 12px; flex-wrap: wrap; }
+  .btn {
+    display: inline-flex; align-items: center; justify-content: center;
+    min-height: 36px; padding: 8px 16px; border-radius: var(--radius-inner);
+    font-size: 0.9375rem; font-weight: 500; text-decoration: none;
+    border: 1px solid var(--border-subtle); background: var(--bg-surface);
+    color: var(--text-primary); cursor: pointer;
+    transition: background var(--motion-fast), border-color var(--motion-fast), transform var(--motion-fast);
+  }
+  .btn:hover { background: var(--bg-subtle); }
+  .btn-primary { background: var(--accent); border-color: var(--accent); color: #FFFFFF; }
+  .btn-primary:hover { background: var(--accent-hover); border-color: var(--accent-hover); }
+  .btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .section-title {
+    font-size: 1.25rem; line-height: 1.35; font-weight: 600;
+    margin: 32px 0 12px; text-wrap: balance;
+  }
+  .role-grid {
+    display: grid; gap: 16px;
+    grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+    margin-top: 16px;
+  }
+  .card {
+    background: var(--bg-surface); border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-outer); padding: 20px; box-shadow: var(--shadow-card);
+  }
+  .card h3 { font-size: 1rem; line-height: 1.4; margin: 0 0 8px; font-weight: 600; }
+  .card p { margin: 0 0 12px; color: var(--text-secondary); max-width: 64ch; text-wrap: pretty; }
+  .card-badge {
+    display: inline-block; font-size: 0.75rem; line-height: 1.4; font-weight: 500;
+    padding: 2px 10px; border-radius: 9999px; background: var(--bg-subtle);
+    color: var(--text-secondary); margin-bottom: 10px;
+  }
+  .card-link { font-size: 0.9375rem; font-weight: 500; color: var(--accent); text-decoration: none; }
+  .card-link:hover { text-decoration: underline; }
+  .flow-list { list-style: none; padding: 0; margin: 16px 0 0; display: grid; gap: 8px; }
+  .flow-list li {
+    display: flex; gap: 12px; align-items: baseline;
+    background: var(--bg-surface); border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-inner); padding: 12px 16px;
+  }
+  .flow-index {
+    font-family: var(--font-mono); font-size: 0.75rem; color: var(--text-secondary);
+    font-variant-numeric: tabular-nums; min-width: 24px;
+  }
+  .flow-text { color: var(--text-primary); }
+  .scope-note {
+    margin-top: 32px; padding: 16px 20px;
+    background: var(--bg-subtle); border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-outer); color: var(--text-secondary);
+    max-width: 64ch;
+  }
+  .scope-note strong { color: var(--text-primary); font-weight: 600; }
+  footer.site-footer {
+    border-top: 1px solid var(--border-subtle); padding: 24px 0 40px;
+    color: var(--text-secondary); font-size: 0.75rem; line-height: 1.4;
+  }
+  @media (max-width: 767px) {
+    .container { padding: 0 16px; }
+    main { padding: 32px 0 48px; }
+    .role-grid { grid-template-columns: 1fr; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after {
+      animation-duration: 0.01ms !important;
+      animation-iteration-count: 1 !important;
+      transition-duration: 0.01ms !important;
+    }
+  }
+</style>
+</head>
+<body>
+<header class="site-header">
+  <div class="container header-inner">
+    <div class="brand"><span class="brand-mark">/</span> 校园社团活动管理平台</div>
+    <nav class="top-nav" aria-label="主导航">
+      <a class="nav-link" href="/login">登录 / 注册</a>
+      <a class="nav-link" href="/activities">学生活动</a>
+      <a class="nav-link" href="/leader/activities">负责人工作台</a>
+      <a class="nav-link primary" href="/admin">管理后台入口</a>
+    </nav>
+  </div>
+</header>
+
+<main>
+  <div class="container">
+    <section class="hero">
+      <p class="hero-eyebrow">Precision Campus Light</p>
+      <h1 class="hero-title">社团活动发布、报名与名单管理的轻量协同平台</h1>
+      <p class="hero-desc">
+        面向学生、社团负责人与学校管理员的最小可用首版：负责人创建并发布活动，学生浏览已发布活动并报名，
+        负责人筛选并打印本人活动的报名名单，管理员只读查看全部活动与报名人数汇总。
+      </p>
+      <div class="hero-actions">
+        <a class="btn btn-primary" href="/login">立即登录 / 注册</a>
+        <a class="btn" href="/admin">进入管理后台</a>
+      </div>
+    </section>
+
+    <h2 class="section-title">按角色查看入口</h2>
+    <div class="role-grid">
+      <article class="card">
+        <span class="card-badge">学生</span>
+        <h3>浏览并报名活动</h3>
+        <p>查看所有已发布活动的名称、时间、地点与说明，一键报名，同一活动不可重复报名。</p>
+        <a class="card-link" href="/activities">前往学生活动列表 →</a>
+      </article>
+      <article class="card">
+        <span class="card-badge">社团负责人</span>
+        <h3>创建、发布与管理活动</h3>
+        <p>创建草稿活动、编辑本人活动并发布；查看并筛选本人活动的报名名单，使用浏览器直接打印。</p>
+        <a class="card-link" href="/leader/activities">前往负责人工作台 →</a>
+      </article>
+      <article class="card">
+        <span class="card-badge">学校管理员</span>
+        <h3>只读查看活动与报名汇总</h3>
+        <p>查看全部已发布与未发布活动及各活动报名人数，进入详情查看报名学生摘要，不提供任何修改入口。</p>
+        <a class="card-link" href="/admin">前往管理后台 →</a>
+      </article>
+    </div>
+
+    <h2 class="section-title">首版核心流程</h2>
+    <ol class="flow-list">
+      <li><span class="flow-index">01</span><span class="flow-text">负责人注册或登录后创建草稿活动，填写名称、时间、地点与说明。</span></li>
+      <li><span class="flow-index">02</span><span class="flow-text">负责人发布活动，活动进入学生可见的已发布列表。</span></li>
+      <li><span class="flow-index">03</span><span class="flow-text">学生登录后浏览已发布活动并提交报名，重复报名会被服务端拒绝。</span></li>
+      <li><span class="flow-index">04</span><span class="flow-text">负责人查看本人活动名单，按账号或姓名筛选，并在支持打印的浏览器中打印当前名单。</span></li>
+      <li><span class="flow-index">05</span><span class="flow-text">管理员只读查看全部活动与报名人数汇总，以及单个活动的报名学生摘要。</span></li>
+    </ol>
+
+    <div class="scope-note">
+      <strong>首版范围说明：</strong>
+      平台仅实现本地账号与会话、活动草稿与发布、学生报名与唯一校验、负责人名单筛选与浏览器打印、管理员只读汇总。
+      校内统一身份认证、在线支付、短信或微信推送、智能推荐、活动审核、账号维护与公告管理不在首版范围内。
+    </div>
+  </div>
+</main>
+
+<footer class="site-footer">
+  <div class="container">
+    校园社团活动管理平台 · 首版本地部署版 · 数据存储于本机 SQLite，服务重启后账号、活动与报名记录保持可读。
+  </div>
+</footer>
+</body>
+</html>

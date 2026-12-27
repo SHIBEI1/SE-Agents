@@ -1,0 +1,57 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>活动报名 · 校园社团活动管理平台</title>
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="/">校园社团活动管理平台</a>
+      <nav class="nav" aria-label="主导航">
+        <a href="/activities" aria-current="page">活动报名</a>
+        <a href="/login">登录 / 注册</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="container page-main">
+    <section class="page-head">
+      <h1>已发布活动</h1>
+      <p class="page-desc">浏览已发布的社团活动并提交报名。同一活动对同一账号仅可报名一次。</p>
+    </section>
+
+    <section class="toolbar" aria-label="筛选工具">
+      <label class="field field-inline" for="filter-input">
+        <span class="field-label">关键词筛选</span>
+        <input id="filter-input" type="search" placeholder="按活动名称、地点或说明筛选" autocomplete="off">
+      </label>
+      <div class="toolbar-actions">
+        <button id="btn-refresh" type="button" class="btn btn-secondary">刷新列表</button>
+      </div>
+    </section>
+
+    <p id="toast" class="toast" role="status" aria-live="polite"></p>
+
+    <section id="loading-state" class="state-box" hidden>正在加载活动列表…</section>
+
+    <section id="empty-state" class="state-box" hidden>
+      <h2>暂无可报名活动</h2>
+      <p>当前没有已发布的活动，请稍后再来查看。</p>
+    </section>
+
+    <section id="activity-list" class="card-grid" aria-label="已发布活动列表"></section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <span>首版范围：账号与会话 · 活动草稿与发布 · 学生报名 · 负责人名单打印 · 管理员只读汇总</span>
+    </div>
+  </footer>
+
+  <script src="/static/api.js"></script>
+  <script src="/static/activities.js"></script>
+</body>
+</html>

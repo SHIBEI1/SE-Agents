@@ -1,0 +1,186 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>管理员登录 · 校园社团活动管理平台</title>
+<link rel="stylesheet" href="/static/styles.css">
+<style>
+  .login-shell { max-width: 480px; margin: 48px auto; }
+  .login-card { background: var(--bg-surface); border: 1px solid var(--border-subtle); border-radius: var(--radius-outer); box-shadow: var(--shadow-card); padding: 24px; }
+  .login-card h1 { font-size: var(--text-section); line-height: 1.35; margin: 0 0 8px; text-wrap: balance; }
+  .login-card p.lead { color: var(--text-secondary); font-size: var(--text-body); margin: 0 0 20px; max-width: 64ch; text-wrap: pretty; }
+  .field-errors { display: none; margin: 0 0 16px; padding: 10px 12px; border: 1px solid var(--state-danger); border-radius: var(--radius-inner); background: #FEF2F2; color: var(--state-danger); font-size: var(--text-micro); }
+  .field-errors.is-visible { display: block; }
+  .field-errors ul { margin: 4px 0 0 16px; padding: 0; }
+  .field-errors li { margin: 2px 0; }
+  .badge { display: inline-block; border-radius: 9999px; padding: 2px 10px; font-size: var(--text-micro); font-weight: 500; background: var(--bg-subtle); color: var(--text-secondary); border: 1px solid var(--border-subtle); }
+</style>
+</head>
+<body>
+<main class="login-shell">
+  <div class="login-card">
+    <span class="badge">管理员入口 · 只读</span>
+    <h1 id="login-heading">管理员登录</h1>
+    <p class="lead">管理员登录后仅可只读查看全部活动与报名汇总，不提供创建、编辑、发布或报名操作。</p>
+
+    <div id="login-errors" class="field-errors" role="alert" aria-live="polite"></div>
+
+    <form id="login-form" novalidate>
+      <div class="form-field">
+        <label for="login-username">用户名（必填）</label>
+        <input id="login-username" name="username" type="text" autocomplete="username"
+               placeholder="请输入管理员用户名（必填）" required>
+      </div>
+      <div class="form-field">
+        <label for="login-password">密码（必填）</label>
+        <input id="login-password" name="password" type="password" autocomplete="current-password"
+               placeholder="请输入密码（至少 6 位）" required minlength="6">
+      </div>
+      <div class="form-actions">
+        <button id="btn-login" type="submit" class="btn btn-primary">登录</button>
+      </div>
+    </form>
+
+    <p class="lead" style="margin-top:20px; margin-bottom:0; font-size: var(--text-micro);">
+      不是管理员？前往 <a href="/login">学生 / 社团负责人登录页</a>。
+    </p>
+  </div>
+</main>
+
+<div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+<script src="/static/api.js"></script>
+<script>
+(function () {
+  'use strict';
+
+  var form = document.getElementById('login-form');
+  var errorsBox = document.getElementById('login-errors');
+  var usernameInput = document.getElementById('login-username');
+  var passwordInput = document.getElementById('login-password');
+  var submitBtn = document.getElementById('btn-login');
+  var toastEl = document.getElementById('toast');
+
+  function showToast(message) {
+    if (!toastEl) return;
+    toastEl.textContent = message;
+    toastEl.classList.add('is-visible');
+    window.setTimeout(function () {
+      toastEl.classList.remove('is-visible');
+    }, 2500);
+  }
+
+  function clearErrors() {
+    if (!errorsBox) return;
+    errorsBox.innerHTML = '';
+    errorsBox.classList.remove('is-visible');
+  }
+
+  function renderErrors(fields, message) {
+    if (!errorsBox) return;
+    errorsBox.innerHTML = '';
+    var hasFields = fields && typeof fields === 'object' && Object.keys(fields).length > 0;
+    if (!hasFields && !message) {
+      errorsBox.classList.remove('is-visible');
+      return;
+    }
+    if (hasFields) {
+      var list = document.createElement('ul');
+      Object.keys(fields).forEach(function (key) {
+        var li = document.createElement('li');
+        li.textContent = key + '：' + fields[key];
+        list.appendChild(li);
+      });
+      errorsBox.appendChild(list);
+    } else {
+      errorsBox.textContent = message;
+    }
+    errorsBox.classList.add('is-visible');
+  }
+
+  function describeError(err) {
+    if (!err) return { message: '登录失败，请稍后重试。', fields: null };
+    var body = err.body || {};
+    var apiError = body.error || {};
+    var fields = apiError.fields || null;
+    var message = apiError.message || err.message || '登录失败，请稍后重试。';
+    return { message: message, fields: fields };
+  }
+
+  if (!form) return;
+
+  form.addEventListener('submit', function (event) {
+    event.preventDefault();
+    clearErrors();
+
+    var username = (usernameInput && usernameInput.value || '').trim();
+    var password = passwordInput && passwordInput.value || '';
+
+    var clientFields = {};
+    if (!username) clientFields.username = '请输入用户名';
+    if (!password) clientFields.password = '请输入密码';
+    if (password && password.length < 6) clientFields.password = '密码至少 6 位';
+    if (Object.keys(clientFields).length > 0) {
+      renderErrors(clientFields, '');
+      return;
+    }
+
+    if (submitBtn) {
+      submitBtn.disabled = true;
+      submitBtn.textContent = '登录中…';
+    }
+
+    var payload = { username: username, password: password };
+
+    fetch('/api/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
+      credentials: 'same-origin',
+      body: JSON.stringify(payload)
+    }).then(function (response) {
+      return response.json().catch(function () { return {}; }).then(function (body) {
+        return { status: response.status, body: body };
+      });
+    }).then(function (result) {
+      var body = result.body || {};
+      if (result.status === 200 && body.ok) {
+        var data = body.data || {};
+        if (data.role && data.role !== 'admin') {
+          renderErrors(null, '当前账号不是管理员，请使用管理员账号登录。');
+          return;
+        }
+        window.location.href = '/admin/activities';
+        return;
+      }
+      var apiError = body.error || {};
+      renderErrors(apiError.fields || null, apiError.message || '登录失败，请检查用户名与密码。');
+    }).catch(function (err) {
+      var info = describeError(err);
+      renderErrors(info.fields, info.message);
+    }).then(function () {
+      if (submitBtn) {
+        submitBtn.disabled = false;
+        submitBtn.textContent = '登录';
+      }
+    });
+  });
+
+  // 已登录管理员直接进入汇总页
+  fetch('/api/me', {
+    method: 'GET',
+    headers: { 'Accept': 'application/json' },
+    credentials: 'same-origin'
+  }).then(function (response) {
+    return response.json().catch(function () { return {}; }).then(function (body) {
+      if (response.status === 200 && body && body.ok && body.data && body.data.role === 'admin') {
+        window.location.href = '/admin/activities';
+      }
+    });
+  }).catch(function () {
+    /* 未登录或校验失败均保持登录表单 */
+  });
+})();
+</script>
+</body>
+</html>

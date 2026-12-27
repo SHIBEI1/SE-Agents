@@ -1,0 +1,283 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>管理员活动与报名汇总 · 校园社团活动管理平台</title>
+  <link rel="stylesheet" href="/static/styles.css">
+  <style>
+    .admin-header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 24px;
+    }
+    .admin-header h1 {
+      margin: 0;
+      font-size: var(--text-hero);
+      line-height: 1.25;
+      text-wrap: balance;
+    }
+    .toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+    }
+    #readonly-badge {
+      display: inline-flex;
+      align-items: center;
+      min-height: 26px;
+      padding: 2px 12px;
+      border-radius: 9999px;
+      font-size: var(--text-micro);
+      font-weight: 500;
+      color: #1d4ed8;
+      background: #eff6ff;
+      border: 1px solid #bfdbfe;
+      white-space: nowrap;
+    }
+    .table-card {
+      background: var(--bg-surface);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-outer);
+      box-shadow: var(--shadow-card);
+      padding: 20px;
+    }
+    .table-wrap {
+      width: 100%;
+      overflow-x: auto;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: var(--text-body);
+      font-variant-numeric: tabular-nums;
+    }
+    thead th {
+      background: var(--bg-subtle);
+      color: var(--text-secondary);
+      font-size: var(--text-micro);
+      font-weight: 500;
+      text-align: left;
+      padding: 10px 12px;
+      border-bottom: 1px solid var(--border-subtle);
+      white-space: nowrap;
+    }
+    tbody td {
+      padding: 12px;
+      border-bottom: 1px solid var(--border-subtle);
+      color: var(--text-primary);
+      vertical-align: top;
+    }
+    tbody tr:last-child td {
+      border-bottom: none;
+    }
+    .num {
+      text-align: right;
+      font-variant-numeric: tabular-nums;
+    }
+    .time-cell {
+      white-space: nowrap;
+      font-variant-numeric: tabular-nums;
+      color: var(--text-secondary);
+    }
+    .status-pill {
+      display: inline-flex;
+      align-items: center;
+      min-height: 22px;
+      padding: 2px 10px;
+      border-radius: 9999px;
+      font-size: var(--text-micro);
+      font-weight: 500;
+      white-space: nowrap;
+    }
+    .status-draft {
+      color: #92400e;
+      background: #fef3c7;
+      border: 1px solid #fde68a;
+    }
+    .status-published {
+      color: #065f46;
+      background: #d1fae5;
+      border: 1px solid #a7f3d0;
+    }
+    .mono {
+      font-family: var(--font-mono);
+      font-size: var(--text-micro);
+      color: var(--text-secondary);
+    }
+    .detail-link {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-height: 32px;
+      padding: 4px 12px;
+      border-radius: var(--radius-inner);
+      border: 1px solid var(--border-subtle);
+      background: var(--bg-surface);
+      color: var(--accent);
+      font-size: var(--text-body);
+      text-decoration: none;
+      white-space: nowrap;
+      transition: background-color var(--motion-fast), color var(--motion-fast);
+    }
+    .detail-link:hover {
+      background: var(--bg-subtle);
+      color: var(--accent-hover);
+    }
+    .detail-link:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
+    }
+    .state-block {
+      padding: 32px 16px;
+      text-align: center;
+      color: var(--text-secondary);
+      background: var(--bg-subtle);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-inner);
+      font-size: var(--text-body);
+      line-height: 1.6;
+    }
+    .state-block strong {
+      display: block;
+      margin-bottom: 4px;
+      color: var(--text-primary);
+      font-size: var(--text-card);
+      font-weight: 500;
+    }
+    .state-error {
+      color: var(--state-danger);
+      background: #fef2f2;
+      border-color: #fecaca;
+    }
+    .state-error strong {
+      color: var(--state-danger);
+    }
+    .field-list {
+      list-style: none;
+      margin: 8px 0 0;
+      padding: 0;
+      text-align: left;
+      display: inline-block;
+      font-size: var(--text-micro);
+    }
+    .field-list li {
+      margin: 2px 0;
+    }
+    .field-list .field-name {
+      font-family: var(--font-mono);
+      margin-right: 4px;
+    }
+    #toast {
+      position: fixed;
+      right: 24px;
+      bottom: 24px;
+      z-index: var(--z-toast);
+      max-width: 360px;
+      padding: 12px 16px;
+      border-radius: var(--radius-inner);
+      border: 1px solid var(--border-subtle);
+      background: var(--bg-surface);
+      box-shadow: var(--shadow-card);
+      font-size: var(--text-body);
+      color: var(--text-primary);
+      display: none;
+    }
+    #toast.show {
+      display: block;
+    }
+    #toast.toast-error {
+      border-color: #fecaca;
+      background: #fef2f2;
+      color: var(--state-danger);
+    }
+    #toast.toast-success {
+      border-color: #a7f3d0;
+      background: #ecfdf5;
+      color: #065f46;
+    }
+    @media (max-width: 767px) {
+      .admin-header {
+        flex-direction: column;
+        align-items: flex-start;
+      }
+      .table-card {
+        padding: 12px;
+      }
+      table {
+        min-width: 720px;
+      }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      * {
+        animation-duration: 0.01ms !important;
+        animation-iteration-count: 1 !important;
+        transition-duration: 0.01ms !important;
+        scroll-behavior: auto !important;
+      }
+    }
+  </style>
+</head>
+<body>
+  <main class="container">
+    <header class="admin-header">
+      <div>
+        <h1>活动与报名汇总</h1>
+        <p style="margin: 8px 0 0; color: var(--text-secondary); max-width: 64ch;">
+          管理员只读视图，展示全部已发布与未发布活动及各活动报名人数。
+        </p>
+      </div>
+      <div class="toolbar">
+        <span id="readonly-badge" role="status" aria-label="只读模式">只读模式 · 不可修改</span>
+        <button id="btn-refresh" type="button" class="btn btn-secondary">刷新</button>
+        <a id="logout-link" class="btn btn-secondary" href="/login">切换账号</a>
+      </div>
+    </header>
+
+    <section class="table-card" aria-labelledby="summary-heading">
+      <h2 id="summary-heading" style="margin: 0 0 16px; font-size: var(--text-section); font-weight: 500;">全部活动</h2>
+
+      <div id="loading-state" class="state-block" role="status" aria-live="polite" hidden>
+        正在加载活动汇总，请稍候…
+      </div>
+
+      <div id="error-state" class="state-block state-error" role="alert" hidden>
+        <strong id="error-title">加载失败</strong>
+        <span id="error-message"></span>
+        <ul id="error-fields" class="field-list" hidden></ul>
+      </div>
+
+      <div id="empty-state" class="state-block" hidden>
+        <strong>暂无活动</strong>
+        <span>当前没有任何社团活动记录。负责人创建活动后，这里会显示报名人数汇总。</span>
+      </div>
+
+      <div id="summary-table-wrap" class="table-wrap" hidden>
+        <table id="summary-table" aria-describedby="summary-heading">
+          <thead>
+            <tr>
+              <th scope="col">ID</th>
+              <th scope="col">活动名称</th>
+              <th scope="col">负责人账号</th>
+              <th scope="col">状态</th>
+              <th scope="col">开始时间</th>
+              <th scope="col" class="num">报名人数</th>
+              <th scope="col">操作</th>
+            </tr>
+          </thead>
+          <tbody id="summary-tbody"></tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+
+  <div id="toast" role="status" aria-live="polite"></div>
+
+  <script src="/static/api.js"></script>
+  <script src="/static/admin_activities.js"></script>
+</body>
+</html>

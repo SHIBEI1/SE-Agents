@@ -1,0 +1,85 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>登录 / 注册 · 校园社团活动管理平台</title>
+<link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+<header class="site-header">
+  <div class="container header-inner">
+    <a class="brand" href="/">校园社团活动管理平台</a>
+    <nav class="site-nav" aria-label="主导航">
+      <a href="/">首页</a>
+      <a href="/admin/login">管理员入口</a>
+    </nav>
+  </div>
+</header>
+
+<main class="container page-main">
+  <h1 class="page-title">登录或注册</h1>
+  <p class="page-hint">使用本地账号登录。注册后角色不可更改，请谨慎选择。</p>
+
+  <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+
+  <div class="auth-grid">
+    <section class="card" aria-labelledby="login-heading">
+      <h2 id="login-heading" class="card-title">已有账号登录</h2>
+      <form id="login-form" novalidate>
+        <div class="form-row">
+          <label for="login-username">用户名 <span class="req">*</span></label>
+          <input id="login-username" name="username" type="text" autocomplete="username"
+                 placeholder="必填，3-32 位字符" required>
+        </div>
+        <div class="form-row">
+          <label for="login-password">密码 <span class="req">*</span></label>
+          <input id="login-password" name="password" type="password" autocomplete="current-password"
+                 placeholder="必填，密码至少 6 位" required>
+        </div>
+        <div id="login-errors" class="field-errors" role="alert" hidden></div>
+        <div class="form-actions">
+          <button type="submit" id="btn-login" class="btn btn-primary">登录</button>
+        </div>
+      </form>
+    </section>
+
+    <section class="card" aria-labelledby="register-heading">
+      <h2 id="register-heading" class="card-title">注册新账号</h2>
+      <form id="register-form" novalidate>
+        <div class="form-row">
+          <label for="reg-username">用户名 <span class="req">*</span></label>
+          <input id="reg-username" name="username" type="text" autocomplete="username"
+                 placeholder="必填，3-32 位字符，不可重复" required>
+        </div>
+        <div class="form-row">
+          <label for="reg-password">密码 <span class="req">*</span></label>
+          <input id="reg-password" name="password" type="password" autocomplete="new-password"
+                 placeholder="必填，密码至少 6 位" required>
+        </div>
+        <div class="form-row">
+          <label for="reg-display-name">显示姓名 <span class="req">*</span></label>
+          <input id="reg-display-name" name="display_name" type="text" autocomplete="name"
+                 placeholder="必填，用于名单展示，最长 64 位" required>
+        </div>
+        <div class="form-row">
+          <label for="reg-role">角色 <span class="req">*</span></label>
+          <select id="reg-role" name="role" required>
+            <option value="student">学生</option>
+            <option value="club_leader">社团负责人</option>
+            <option value="admin">学校管理员</option>
+          </select>
+          <p class="field-hint">角色注册后不可更改。</p>
+        </div>
+        <div id="register-errors" class="field-errors" role="alert" hidden></div>
+        <div class="form-actions">
+          <button type="submit" id="btn-register" class="btn btn-primary">注册</button>
+        </div>
+      </form>
+    </section>
+  </div>
+</main>
+
+<script src="/static/login.js" defer></script>
+</body>
+</html>

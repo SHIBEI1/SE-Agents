@@ -21,7 +21,7 @@ def test_demo_links_and_historical_fallback_are_read_only(tmp_path):
     store = Store(tmp_path / "demo.sqlite")
     load_demo_sessions(store)
     before = store.list_runs()
-    assert len(before) == 2
+    assert len(before) == 3
     linked = False
     for row in before:
         trace = collect_trace(store, row["id"])

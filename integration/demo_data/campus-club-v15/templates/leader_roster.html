@@ -1,0 +1,83 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>报名名单 · 社团活动管理平台</title>
+<link rel="stylesheet" href="/static/styles.css">
+<link rel="stylesheet" href="/static/roster_print.css">
+</head>
+<body>
+<header class="site-header">
+  <div class="container header-inner">
+    <a class="brand" href="/leader/activities">社团活动管理平台</a>
+    <span class="badge badge-role" id="role-badge">社团负责人</span>
+  </div>
+</header>
+
+<main class="container">
+  <nav class="breadcrumb" aria-label="面包屑">
+    <a href="/leader/activities">我的活动</a>
+    <span aria-hidden="true">/</span>
+    <span>报名名单</span>
+  </nav>
+
+  <section class="card" id="roster-header-card">
+    <h1 class="page-title" id="activity-title" text-wrap="balance">报名名单</h1>
+    <p class="hint" id="activity-meta">加载中…</p>
+    <div class="toolbar" role="toolbar" aria-label="名单筛选与打印">
+      <div class="field-inline">
+        <label class="sr-only" for="filter-input">按账号或姓名筛选</label>
+        <input id="filter-input" name="filter-input" type="search" autocomplete="off"
+               placeholder="按学生账号或姓名筛选（输入即筛选）"
+               aria-describedby="filter-help">
+        <small class="hint" id="filter-help">可输入账号或姓名关键词，留空显示全部名单</small>
+      </div>
+      <button type="button" id="btn-clear-filter" class="btn btn-secondary">清空筛选</button>
+      <button type="button" id="btn-print" class="btn btn-primary" hidden>打印名单</button>
+    </div>
+  </section>
+
+  <section class="card" aria-live="polite">
+    <div id="loading-state" class="state-block" hidden>正在加载报名名单…</div>
+    <div id="error-state" class="state-block state-error" hidden>
+      <p id="error-message" class="state-title">加载失败</p>
+      <ul id="error-fields" class="field-errors" hidden></ul>
+    </div>
+
+    <div id="print-area">
+      <div class="print-header">
+        <p class="print-activity" id="print-activity-title"></p>
+        <p class="print-meta" id="print-time"></p>
+      </div>
+
+      <div class="table-wrap">
+        <table class="data-table" id="roster-table">
+          <thead>
+            <tr>
+              <th scope="col">学号 / 账号</th>
+              <th scope="col">姓名</th>
+              <th scope="col" class="num">报名时间</th>
+            </tr>
+          </thead>
+          <tbody id="roster-tbody"></tbody>
+        </table>
+      </div>
+
+      <div id="empty-state" class="state-block" hidden>
+        <p class="state-title" id="empty-title">暂无报名记录</p>
+        <p class="state-desc" id="empty-desc">当前活动还没有学生报名，或筛选条件没有匹配记录。</p>
+      </div>
+    </div>
+
+    <p class="hint" id="result-summary" hidden></p>
+  </section>
+</main>
+
+<div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+
+<script src="/static/api.js"></script>
+<script src="/static/roster.js"></script>
+<script src="/static/roster_print.js"></script>
+</body>
+</html>
