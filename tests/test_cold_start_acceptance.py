@@ -274,3 +274,294 @@ class Example(unittest.TestCase):
                             cwd=tmp_path, capture_output=True, timeout=10)
     assert result.returncode == 1
     assert b"SQLite objects created in a thread" in result.stdout and b"test_db.py" in result.stdout
+
+
+def test_browser_smoke_ignores_expected_unauthenticated_session_401(tmp_path, monkeypatch):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    from assignment3.acceptance import browser_smoke
+
+    driver = MagicMock()
+    driver.chromium.executable_path = str(tmp_path / "missing")
+    browser = driver.chromium.launch.return_value
+    page = browser.new_page.return_value
+    page.locator.return_value.count.return_value = 0
+    page.evaluate.return_value = False
+    callbacks = {}
+    page.on.side_effect = callbacks.__setitem__
+
+    def goto(url):
+        callbacks["response"](SimpleNamespace(
+            status=401, url="http://127.0.0.1:8000/api/admin/session",
+            request=SimpleNamespace(method="GET"),
+        ))
+        return SimpleNamespace(ok=True, status=200)
+
+    page.goto.side_effect = goto
+    monkeypatch.setitem(sys.modules, "playwright.sync_api", SimpleNamespace(sync_playwright=lambda: nullcontext(driver)))
+    result = browser_smoke(SimpleNamespace(surface="web"), tmp_path, 8000, ["/admin"])
+    assert result["status"] == "passed"
+
+
+def test_cold_start_ignore_lock_error_preserves_passed_result(tmp_path, monkeypatch):
+    app = """
+import os
+from http.server import BaseHTTPRequestHandler, HTTPServer
+class Handler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        self.wfile.write(b'{"ok": true}')
+HTTPServer((os.environ["HOST"], int(os.environ["PORT"])), Handler).serve_forever()
+"""
+    files = {
+        "app.py": app,
+        "test_app.py": "import unittest\nclass Case(unittest.TestCase):\n def test_one(self): self.assertTrue(1)\n",
+    }
+    plan = RuntimeAcceptance(
+        runtime="python", surface="api", entry="app.py", tests=["test_app.py"],
+        checks=[
+            {"label": "健康检查", "path": "/api/health", "fields": {"ok": True}},
+            {"label": "二次检查", "path": "/api/health"},
+        ],
+    )
+    created_dirs = []
+    real_rmtree = shutil.rmtree
+
+    def locked_rmtree(path, *args, **kwargs):
+        created_dirs.append(path)
+        err = PermissionError("locked")
+        err.winerror = 32
+        raise err
+
+    monkeypatch.setattr(shutil, "rmtree", locked_rmtree)
+    monkeypatch.setattr("assignment3.acceptance.time.sleep", lambda _: None)
+    service = Service(tmp_path)
+    config = RunConfig()
+    try:
+        outcome = verify_project(ModelRunner(service.store, service.create("锁目录测试", config), config), files, plan, True)
+        assert outcome.status == "passed", outcome.output
+    finally:
+        for path in set(created_dirs):
+            real_rmtree(path, ignore_errors=True)
+
+
+def test_http_check_failure_includes_expected_actual_and_body_snippet(tmp_path):
+    app = """
+import os
+from http.server import BaseHTTPRequestHandler, HTTPServer
+class Handler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path == "/api/mismatch":
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"status": "closed"}')
+            return
+        self.send_response(401)
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        self.wfile.write(b'{"error": "UNAUTHORIZED_DETAIL"}')
+HTTPServer((os.environ["HOST"], int(os.environ["PORT"])), Handler).serve_forever()
+"""
+    files = {
+        "app.py": app,
+        "test_app.py": "import unittest\nclass Case(unittest.TestCase):\n def test_one(self): self.assertTrue(1)\n",
+    }
+    service = Service(tmp_path)
+    config = RunConfig()
+    runner = ModelRunner(service.store, service.create("详化诊断", config), config)
+
+    mismatch_plan = RuntimeAcceptance(
+        runtime="python", surface="api", entry="app.py", tests=["test_app.py"],
+        checks=[
+            {"label": "状态字段", "path": "/api/mismatch", "fields": {"status": "open"}},
+            {"label": "占位", "path": "/api/mismatch"},
+        ],
+    )
+    mismatch_result = verify_project(runner, files, mismatch_plan, True)
+    assert mismatch_result.status == "failed"
+    assert "期望 'open'，实际 'closed'" in mismatch_result.summary
+
+    status_plan = RuntimeAcceptance(
+        runtime="python", surface="api", entry="app.py", tests=["test_app.py"],
+        checks=[
+            {"label": "需鉴权", "path": "/api/secret", "status": 200, "fields": {"ok": True}},
+            {"label": "占位", "path": "/api/mismatch"},
+        ],
+    )
+    status_result = verify_project(runner, files, status_plan, True)
+    assert status_result.status == "failed"
+    assert "UNAUTHORIZED_DETAIL" in status_result.summary
+
+
+def test_cold_start_directory_prefers_env_and_rejects_workspace_subdir(tmp_path, monkeypatch):
+    from assignment3.acceptance import cold_start_directory
+
+    workspace = tmp_path / "workspace"
+    inside = workspace / "inside_tmp"
+    outside = tmp_path / "custom_outside_tmp"
+    inside.mkdir(parents=True)
+    outside.mkdir(parents=True)
+    monkeypatch.chdir(workspace)
+    monkeypatch.setattr(tempfile, "tempdir", None)
+    monkeypatch.setenv("SE_AGENTS_COLD_START_DIR", str(inside))
+    monkeypatch.setenv("TEMP", str(outside))
+    monkeypatch.setenv("TMP", str(outside))
+    with cold_start_directory() as created:
+        path = Path(created).resolve()
+        assert path.parent == outside.resolve()
+        assert not path.is_relative_to(workspace.resolve())
+
+    preferred = tmp_path / "preferred_outside"
+    preferred.mkdir()
+    monkeypatch.setenv("SE_AGENTS_COLD_START_DIR", str(preferred))
+    with cold_start_directory() as created:
+        assert Path(created).resolve().parent == preferred.resolve()
+
+
+def test_verify_project_surfaces_swallowed_500_exception_from_tests(tmp_path):
+    routes_mod = """
+def _invoke(handler, a, b, c, d, q):
+    return handler(a, b, c, d, q)
+
+def dispatch():
+    handler = lambda a, b, c, d: (200, "ok")
+    return _invoke(handler, 1, 2, 3, 4, "")
+"""
+    app = """
+import json, os
+from http.server import BaseHTTPRequestHandler, HTTPServer
+import routes_mod
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *args): pass
+    def do_GET(self):
+        try:
+            code, body = routes_mod.dispatch()
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(json.dumps({"ok": True, "data": body}).encode())
+        except Exception:
+            self.send_response(500)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(json.dumps({"ok": False, "error": "INTERNAL_ERROR"}).encode())
+
+if __name__ == "__main__":
+    HTTPServer((os.environ["HOST"], int(os.environ["PORT"])), Handler).serve_forever()
+"""
+    test_app = """
+import threading, unittest, urllib.error, urllib.request
+from http.server import HTTPServer
+import app as app_mod
+
+class Case(unittest.TestCase):
+    def test_swallowed_500(self):
+        server = HTTPServer(("127.0.0.1", 0), app_mod.Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                urllib.request.urlopen(f"http://127.0.0.1:{server.server_address[1]}/api/test", timeout=3)
+            self.assertEqual(ctx.exception.code, 200)
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=3)
+"""
+    files = {"routes_mod.py": routes_mod, "app.py": app, "test_app.py": test_app}
+    service = Service(tmp_path)
+    config = RunConfig()
+    runner = ModelRunner(service.store, service.create("捕获吞掉500", config), config)
+    plan = RuntimeAcceptance(
+        runtime="python", surface="api", entry="app.py", tests=["test_app.py"],
+        checks=[
+            {"label": "主接口", "path": "/api/test", "status": 200, "fields": {"ok": True}},
+            {"label": "占位", "path": "/api/test", "status": 200},
+        ],
+    )
+    result = verify_project(runner, files, plan, True)
+    assert result.status == "failed"
+    assert "TypeError" in result.output
+    assert "routes_mod.py" in result.output
+
+
+def test_browser_smoke_checks_form_422_field_error_rendering(tmp_path, monkeypatch):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    from assignment3.acceptance import browser_smoke
+
+    def run_case(page_text: str):
+        driver = MagicMock()
+        driver.chromium.executable_path = str(tmp_path / "missing")
+        browser = driver.chromium.launch.return_value
+        page = browser.new_page.return_value
+        callbacks = {}
+        page.on.side_effect = callbacks.__setitem__
+
+        form = MagicMock()
+        form.is_visible.return_value = True
+        pwd_loc = MagicMock()
+        pwd_loc.count.return_value = 1
+        submit_loc = MagicMock()
+        submit_loc.count.return_value = 1
+        text_loc = MagicMock()
+        text_loc.count.return_value = 1
+
+        def form_locator(selector):
+            if "password" in selector:
+                return pwd_loc
+            if "submit" in selector:
+                return submit_loc
+            return text_loc
+
+        form.locator.side_effect = form_locator
+
+        forms_loc = MagicMock()
+        forms_loc.count.return_value = 1
+        forms_loc.nth.return_value = form
+
+        def page_locator(selector):
+            if selector == "form":
+                return forms_loc
+            loc = MagicMock()
+            loc.count.return_value = 0
+            return loc
+
+        page.locator.side_effect = page_locator
+
+        def click_submit():
+            resp = SimpleNamespace(
+                status=422,
+                url="http://127.0.0.1:8000/api/register",
+                request=SimpleNamespace(method="POST"),
+                json=lambda: {
+                    "ok": False,
+                    "error": {
+                        "code": "422 VALIDATION_ERROR",
+                        "message": "注册字段校验失败",
+                        "fields": {"password": "密码长度不能少于 6 位"},
+                    },
+                },
+            )
+            callbacks["response"](resp)
+
+        submit_loc.first.click.side_effect = click_submit
+        page.goto.return_value = SimpleNamespace(ok=True, status=200)
+        page.evaluate.side_effect = lambda script: False if "scrollWidth" in script else page_text
+        monkeypatch.setitem(sys.modules, "playwright.sync_api", SimpleNamespace(sync_playwright=lambda: nullcontext(driver)))
+        return browser_smoke(SimpleNamespace(surface="web"), tmp_path, 8000, ["/login"])
+
+    bad = run_case("注册字段校验失败")
+    assert bad["status"] == "failed"
+    assert "error.fields" in bad["reason"]
+
+    good = run_case("注册字段校验失败：密码长度不能少于 6 位")
+    assert good["status"] == "passed"

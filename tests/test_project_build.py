@@ -1247,3 +1247,895 @@ def test_repair_continues_only_while_making_progress(tmp_path, monkeypatch, impr
     result = generate_files(ModelRunner(service.store, run, cfg), "demo", "demo", verify_locally=True)[-1]
     assert checks == (list(range(6)) if improves else [0, 0, 0])
     assert result.status == ("passed" if improves else "failed")
+
+
+def test_backend_smoke_catches_route_handler_http_crash():
+    from assignment3.project import backend_smoke
+
+    files = {
+        "routes.py": "def dispatch(path):\n    return True\n",
+        "app.py": (
+            "import os\n"
+            "from http.server import BaseHTTPRequestHandler, HTTPServer\n"
+            "import routes\n"
+            "class Handler(BaseHTTPRequestHandler):\n"
+            "    def do_GET(self):\n"
+            "        status, headers, body = routes.dispatch(self.path)\n"
+            "        self.send_response(status)\n"
+            "        self.end_headers()\n"
+            "        self.wfile.write(body)\n"
+            "if __name__ == '__main__':\n"
+            "    HTTPServer((os.environ['HOST'], int(os.environ['PORT'])), Handler).serve_forever()\n"
+        ),
+    }
+    plan = RuntimeAcceptance(
+        runtime="python", surface="api", entry="app.py", tests=["tests/test_app.py"],
+        checks=[
+            {"label": "健康检查", "path": "/api/health?q=中文", "fields": {"ok": True}},
+            {"label": "列表", "path": "/api/items"},
+        ],
+    )
+    failure = backend_smoke(files, plan)
+    assert "TypeError" in failure and "cannot unpack" in failure
+
+
+def test_review_passes_acceptance_skips_minor_and_includes_reverse_callers(tmp_path, monkeypatch):
+    service = Service(tmp_path)
+    cfg = RunConfig()
+    run = service.create("审查与反向依赖", cfg)
+    service.store.begin(run)
+    review_payloads = []
+    patch_payloads = []
+
+    def reply(phase, role, payload):
+        if phase == "project_plan":
+            return {
+                "contracts": "统一返回三元组",
+                "files": [
+                    {"path": "routes.py", "purpose": "路由", "dependencies": []},
+                    {"path": "app.py", "purpose": "入口", "dependencies": ["routes.py"]},
+                    {"path": "tests/test_app.py", "purpose": "测试", "dependencies": ["app.py"]},
+                    {"path": "README.md", "purpose": "说明", "dependencies": ["app.py"]},
+                ],
+                "acceptance": {
+                    "runtime": "python", "surface": "api", "entry": "app.py",
+                    "tests": ["tests/test_app.py"],
+                    "checks": [
+                        {"label": "健康", "path": "/api/health", "fields": {"ok": True}},
+                        {"label": "退出", "method": "POST", "path": "/api/logout", "fields": {"ok": True}},
+                    ],
+                },
+            }
+        if phase == "project_file":
+            path = payload["当前文件"]["path"]
+            if payload["修复意见"]:
+                patch_payloads.append(payload)
+            if path == "README.md":
+                return {"content": "# Demo\n\n<!-- project-startup -->\n"}
+            if path == "routes.py":
+                return {"content": (
+                    "def handle():\n    return (200, [], b'{\"ok\":true,\"fixed\":true}')\n"
+                    if payload["修复意见"]
+                    else "def handle():\n    return (200, [], b'{\"ok\":true}')\n"
+                )}
+            if path == "app.py":
+                return {"content": "from routes import handle\nstatus, headers, body = handle()\n"}
+            return {"content": "import unittest\nclass T(unittest.TestCase):\n def test_ok(self): pass\n"}
+        if phase == "project_review":
+            review_payloads.append(payload)
+            if payload["审查轮次"] == 1:
+                return {"findings": [
+                    {"path": "routes.py", "issue": "逻辑缺口", "severity": "blocking"},
+                    {"path": "app.py", "issue": "建议补充注释", "severity": "minor"},
+                ]}
+            return {"findings": []}
+        return {"findings": []}
+
+    monkeypatch.setattr(models, "mock_reply", reply)
+    _, notes, _, _ = generate_files(ModelRunner(service.store, run, cfg), "demo", "demo", verify_locally=False)
+    assert review_payloads[0]["独立验收约定"]["entry"] == "app.py"
+    # minor 缺陷不应触发 app.py 重写，仅修复 blocking 的 routes.py，且带入下游调用方 app.py
+    assert len(patch_payloads) == 1
+    assert patch_payloads[0]["当前文件"]["path"] == "routes.py"
+    assert "app.py" in patch_payloads[0]["项目内相关源码"]
+    assert notes == []
+
+
+def test_progress_recovers_after_setup_crash_without_false_stall(tmp_path, monkeypatch):
+    from integration.schemas import ProjectAcceptance
+
+    service = Service(tmp_path)
+    cfg = RunConfig()
+    run = service.create("修复恢复不误判停滞", cfg)
+    service.store.begin(run)
+    files = {"index.html": "<html><body>demo</body></html>", "app.test.js": "// tests", "README.md": "# demo"}
+    outcomes = iter([
+        ProjectAcceptance(status="failed", summary="setup crash", test_metrics={"passed": 0, "failed": 2, "skipped": 0}),
+        ProjectAcceptance(status="failed", summary="partial", test_metrics={"passed": 23, "failed": 5, "skipped": 0}),
+        ProjectAcceptance(status="failed", summary="almost", test_metrics={"passed": 27, "failed": 1, "skipped": 0}),
+        ProjectAcceptance(status="passed", summary="all good", test_metrics={"passed": 28, "failed": 0, "skipped": 0}),
+    ])
+    calls = 0
+
+    def fake_verify(*args):
+        nonlocal calls
+        calls += 1
+        return next(outcomes)
+
+    def reply(phase, role, payload):
+        if phase == "project_plan":
+            return {"contracts": "demo", "files": [
+                {"path": p, "purpose": p, "dependencies": []} for p in files]}
+        if phase == "project_file":
+            return {"content": f"# round {calls}" if payload["修复意见"] else files[payload["当前文件"]["path"]]}
+        if phase == "project_runtime_repair":
+            return {"findings": [{"path": "README.md", "issue": "继续修复"}]}
+        return {"findings": []}
+
+    monkeypatch.setattr("assignment3.project.verify_project", fake_verify)
+    monkeypatch.setattr(models, "mock_reply", reply)
+    result = generate_files(ModelRunner(service.store, run, cfg), "demo", "demo", verify_locally=True)[-1]
+    assert calls == 4 and result.status == "passed"
+
+
+def test_patch_connection_error_does_not_fallback_to_full_rewrite(tmp_path, monkeypatch):
+    service = Service(tmp_path)
+    cfg = RunConfig(mode="api", base_url="https://example.invalid", model="demo")
+    monkeypatch.setenv("MODEL_BASE_URL", "https://example.invalid")
+    monkeypatch.setenv("MODEL_API_KEY", "test-key")
+    monkeypatch.setenv("MODEL_NAME", "demo")
+    build_run_id = service.create("补丁网络错误不回退整文件", cfg)
+    service.store.begin(build_run_id)
+    seen_phases = []
+
+    class FakeRunner:
+        store = service.store
+        config = cfg
+
+        def __init__(self):
+            self.run_id = build_run_id
+
+        def run(self, phase, role, payload, schema, validate=None):
+            seen_phases.append((phase, payload.get("当前文件", {}).get("path")))
+            if phase == "project_plan":
+                ans = {"contracts": "demo", "files": [
+                    {"path": "app.py", "purpose": "入口", "dependencies": []},
+                    {"path": "tests/test_app.py", "purpose": "测试", "dependencies": ["app.py"]},
+                    {"path": "README.md", "purpose": "说明", "dependencies": []},
+                ]}
+            elif phase == "project_file":
+                ans = {"content": "pass\n"}
+            elif phase == "project_review":
+                ans = {"findings": [{"path": "app.py", "issue": "修复缺陷"}]}
+            elif phase == "project_patch":
+                raise models.ModelError("连接错误")
+            else:
+                ans = {"findings": []}
+            result = schema.model_validate(ans)
+            if validate:
+                validate(result)
+            return result
+
+    with pytest.raises(models.ModelError, match="连接错误"):
+        generate_files(FakeRunner(), "demo", "demo", verify_locally=False)
+    assert ("project_patch", "app.py") in seen_phases
+    assert seen_phases.count(("project_file", "app.py")) == 1
+
+
+def test_design_spec_pages_contract_and_export():
+    from assignment3.project import file_context
+
+    from integration.planning import DesignSpecification, PageSpec, validate_spec
+    from integration.reporting import export_design_spec
+
+    base = {
+        "title": "校园自习查询",
+        "overview": "公开列表与后台导入。",
+        "requirements": [{
+            "id": "R01", "priority": "Must", "description": "查询开放空间",
+            "acceptance": "Given 已导入空间 When 访问首页 Then 列表返回空间名称与状态",
+        }],
+        "modules": [{"id": "M01", "name": "查询模块", "responsibility": "渲染列表与接口", "requirement_ids": ["R01"]}],
+    }
+    plain = DesignSpecification.model_validate(base)
+    assert "pages" not in plain.model_dump()
+
+    with_pages = DesignSpecification.model_validate({
+        **base,
+        "pages": [{
+            "id": "P01", "name": "公开列表页", "route": "/", "module_id": "M01",
+            "render_mode": "spa_fetch", "api_endpoints": ["GET /api/spaces"],
+            "components": ["搜索框", "楼栋筛选", "空间卡片"], "states": ["空态", "加载中", "报错"],
+        }],
+    })
+    validate_spec(with_pages)
+    md = export_design_spec(with_pages, confirmed=True)
+    assert "## 前端页面与交互契约" in md and "公开列表页" in md and "GET /api/spaces" in md
+
+    big_report = (
+        "## 详细需求与验收标准\nR01\n## 接口与集成契约\nGET /\n"
+        "## 安全、并发与故障处理\n鉴权\n## 前端页面与交互契约\nP01 公开列表页\n"
+        "## 附录\n" + "x" * 21000
+    )
+    assert "P01 公开列表页" in file_context(big_report)
+
+    bad_route = DesignSpecification.model_validate({
+        **base,
+        "pages": [PageSpec(id="P02", name="后台", route="admin", module_id="M01").model_dump()],
+    })
+    with pytest.raises(ValueError, match="必须以 / 开头"):
+        validate_spec(bad_route)
+
+
+def test_review_slims_tests_and_splits_semantically():
+    from assignment3.project import Review, _review_source_subset, review_sources
+
+    from integration.context_budget import ContextBudgetExceeded
+
+    files = {
+        "db.py": "def query(): pass",
+        "routes/public.py": "PUBLIC_ROUTES = {'/api/items': 'list'}",
+        "templates/index.html": "<html><body><main id='list'></main></body></html>",
+        "static/app.js": "fetch('/api/items')",
+        "static/styles.css": "body { color: #333; }\n" * 200,
+        "tests/test_public.py": "import unittest\n" * 200,
+    }
+    subset = _review_source_subset(files, None, exclude_tests=True)
+    assert "tests/test_public.py" not in subset
+    assert "static/styles.css" not in subset
+    assert {"db.py", "routes/public.py", "templates/index.html", "static/app.js"} == set(subset)
+
+    batches = []
+
+    def run(task, role, payload, schema, validate):
+        if len(payload["源码"]) > 2:
+            raise ContextBudgetExceeded("超限")
+        batches.append((sorted(payload["源码"]), set(payload["项目接口索引"])))
+        return schema(findings=[])
+
+    review_sources(SimpleNamespace(run=run), {"源码": subset, "已确认报告": "简短"}, Review, None)
+    assert len(batches) == 2
+    assert batches[0][0] == ["db.py", "routes/public.py"]
+    assert batches[1][0] == ["static/app.js", "templates/index.html"]
+    assert "routes/public.py" in batches[1][1]
+
+
+def test_stdlib_html_rejects_jinja_and_single_test_smoke_repairs(tmp_path, monkeypatch):
+    from integration.schemas import ProjectAcceptance
+
+    service = Service(tmp_path)
+    cfg = RunConfig()
+    run_id = service.create("标准库模板与单测自检", cfg)
+    service.store.begin(run_id)
+    html_attempts = 0
+    test_attempts = 0
+    events_before_verify = []
+
+    def reply(phase, role, payload):
+        nonlocal html_attempts, test_attempts
+        if phase == "project_plan":
+            return {
+                "contracts": "标准库服务与静态 HTML",
+                "files": [
+                    {"path": "app.py", "purpose": "入口", "dependencies": []},
+                    {"path": "templates/index.html", "purpose": "首页", "dependencies": ["app.py"]},
+                    {"path": "tests/test_app.py", "purpose": "单测", "dependencies": ["app.py"]},
+                    {"path": "README.md", "purpose": "说明", "dependencies": ["app.py"]},
+                ],
+                "acceptance": {
+                    "runtime": "python", "surface": "web", "entry": "app.py",
+                    "tests": ["tests/test_app.py"],
+                    "checks": [
+                        {"label": "首页", "path": "/", "html": "自习空间"},
+                        {"label": "健康", "path": "/api/health", "fields": {"ok": True}},
+                    ],
+                },
+            }
+        if phase == "project_file":
+            path = payload["当前文件"]["path"]
+            if path == "app.py":
+                return {"content": "def add(a, b):\n    return a + b\n"}
+            if path == "templates/index.html":
+                html_attempts += 1
+                if html_attempts == 1:
+                    return {"content": "<html><body>{% if items %}<p>hi</p>{% endif %}</body></html>"}
+                return {"content": "<html><body><main><h1>自习空间</h1></main></body></html>"}
+            if path == "tests/test_app.py":
+                test_attempts += 1
+                return {"content": (
+                    "import unittest\nimport app\n"
+                    "class T(unittest.TestCase):\n"
+                    "    def test_add(self): self.assertEqual(app.add_wrong(1, 2), 3)\n"
+                )}
+            return {"content": "# Demo\n\n<!-- project-startup -->\n"}
+        if phase == "project_patch":
+            return {"edits": [{
+                "start_line": 4, "end_line": 4,
+                "new": "    def test_add(self): self.assertEqual(app.add(1, 2), 3)",
+            }]}
+        return {"findings": []}
+
+    def fake_verify(model, files, plan, enabled):
+        events_before_verify.extend(
+            e["kind"] for e in service.store.activities(run_id) if e["kind"] == "test_smoke"
+        )
+        assert "app.add(1, 2), 3" in files["tests/test_app.py"]
+        return ProjectAcceptance(status="passed", summary="ok", test_metrics={"passed": 1, "failed": 0, "skipped": 0})
+
+    monkeypatch.setattr(models, "mock_reply", reply)
+    monkeypatch.setattr("assignment3.project.verify_project", fake_verify)
+    files, _, _, outcome = generate_files(ModelRunner(service.store, run_id, cfg), "demo", "demo", verify_locally=True)
+    assert html_attempts == 2
+    assert "{%" not in files["templates/index.html"]
+    assert "test_smoke" in events_before_verify
+    assert outcome.status == "passed"
+
+
+def test_backend_smoke_catches_unregistered_404_and_review_allows_null_choice():
+    from assignment3.project import Review, _blame_smoke_failure, backend_smoke
+
+    files = {
+        "routes/__init__.py": "def dispatch(path): return 404, [], b'not found'\n",
+        "app.py": (
+            "import os\n"
+            "from http.server import BaseHTTPRequestHandler, HTTPServer\n"
+            "from routes import dispatch\n"
+            "class Handler(BaseHTTPRequestHandler):\n"
+            "    def do_GET(self):\n"
+            "        status, headers, body = dispatch(self.path)\n"
+            "        self.send_response(status)\n"
+            "        self.end_headers()\n"
+            "        self.wfile.write(body)\n"
+            "if __name__ == '__main__':\n"
+            "    HTTPServer((os.environ['HOST'], int(os.environ['PORT'])), Handler).serve_forever()\n"
+        ),
+    }
+    plan = RuntimeAcceptance(
+        runtime="python", surface="api", entry="app.py", tests=["tests/test_app.py"],
+        checks=[
+            {"label": "列表", "path": "/api/buildings?q=教学", "status": 200, "fields": {"items": []}},
+            {"label": "未授权", "path": "/api/admin/flags", "status": 401},
+        ],
+    )
+    failure = backend_smoke(files, plan)
+    assert "路由未注册" in failure and "404" in failure
+    assert _blame_smoke_failure(files, "app.py", failure) == "routes/__init__.py"
+
+    review = Review.model_validate({"findings": [], "choice": None})
+    assert review.findings == []
+    with pytest.raises(ValueError):
+        Review.model_validate({"findings": [], "choice": {"question": "不允许"}})
+
+    shadowed = Plan.model_validate({
+        "contracts": "demo",
+        "files": [
+            {"path": "app/config.py", "purpose": "配置", "dependencies": []},
+            {"path": "app.py", "purpose": "入口", "dependencies": ["app/config.py"]},
+            {"path": "tests/test_app.py", "purpose": "测试", "dependencies": ["app.py"]},
+            {"path": "README.md", "purpose": "说明", "dependencies": []},
+        ],
+    })
+    with pytest.raises(ValueError, match="缺少 app/__init__.py"):
+        validate_plan(shadowed)
+
+    # 顶层 except Exception 吞掉异常转 500 时，烟测仍应通过 settrace 定位到真实故障模块。
+    swallowed_files = {
+        "api_mod.py": "def handle():\n    return 1 / 0\n",
+        "server.py": (
+            "import os\n"
+            "from http.server import BaseHTTPRequestHandler, HTTPServer\n"
+            "import api_mod\n"
+            "class Handler(BaseHTTPRequestHandler):\n"
+            "    def do_GET(self):\n"
+            "        try:\n"
+            "            api_mod.handle()\n"
+            "        except Exception:\n"
+            "            self.send_response(500)\n"
+            "            self.end_headers()\n"
+            "            self.wfile.write(b'{\"error\":\"INTERNAL_ERROR\"}')\n"
+            "if __name__ == '__main__':\n"
+            "    HTTPServer((os.environ['HOST'], int(os.environ['PORT'])), Handler).serve_forever()\n"
+        ),
+    }
+    swallowed_plan = RuntimeAcceptance(
+        runtime="python", surface="api", entry="server.py", tests=["tests/test_app.py"],
+        checks=[
+            {"label": "健康", "path": "/api/health", "status": 200, "fields": {"ok": True}},
+            {"label": "占位", "path": "/api/ping"},
+        ],
+    )
+    swallowed_err = backend_smoke(swallowed_files, swallowed_plan)
+    assert "ZeroDivisionError" in swallowed_err and "api_mod.py" in swallowed_err
+    assert _blame_smoke_failure(swallowed_files, "server.py", swallowed_err) == "api_mod.py"
+
+
+def test_backend_smoke_distinguishes_405_and_blames_wildcard_subroute():
+    from assignment3.project import _blame_smoke_failure, _route_conflict_modules, backend_smoke
+
+    files = {
+        "app_pkg/__init__.py": "",
+        "app_pkg/activities.py": (
+            "def handle(method, path):\n"
+            "    if path.startswith('/api/activities/'):\n"
+            "        if method == 'PUT':\n"
+            "            return 200, [('Content-Type', 'application/json')], b'{}'\n"
+            "        return 405, [('Content-Type', 'application/json')], b'{\"code\":\"405 METHOD_NOT_ALLOWED\"}'\n"
+            "    return None\n"
+        ),
+        "app_pkg/registrations.py": (
+            "def handle(method, path):\n"
+            "    if path == '/api/activities/published' and method == 'GET':\n"
+            "        return 401, [('Content-Type', 'application/json')], b'{\"ok\":false}'\n"
+            "    return None\n"
+        ),
+        "app_pkg/routes.py": (
+            "from app_pkg import activities, registrations\n"
+            "def handle(method, path):\n"
+            "    for mod in (activities, registrations):\n"
+            "        res = mod.handle(method, path)\n"
+            "        if res is not None:\n"
+            "            return res\n"
+            "    return 404, [('Content-Type', 'application/json')], b'{}'\n"
+        ),
+        "app.py": (
+            "import os\n"
+            "from http.server import BaseHTTPRequestHandler, HTTPServer\n"
+            "from app_pkg import routes\n"
+            "class Handler(BaseHTTPRequestHandler):\n"
+            "    def do_GET(self):\n"
+            "        status, headers, body = routes.handle('GET', self.path)\n"
+            "        self.send_response(status)\n"
+            "        for k, v in headers:\n"
+            "            self.send_header(k, v)\n"
+            "        self.end_headers()\n"
+            "        self.wfile.write(body)\n"
+            "if __name__ == '__main__':\n"
+            "    HTTPServer((os.environ['HOST'], int(os.environ['PORT'])), Handler).serve_forever()\n"
+        ),
+    }
+    plan = RuntimeAcceptance(
+        runtime="python", surface="api", entry="app.py", tests=["tests/test_app.py"],
+        checks=[
+            {"label": "未登录访问已发布活动", "path": "/api/activities/published", "status": 401, "fields": {"ok": False}},
+            {"label": "占位", "path": "/api/activities/published", "status": 401},
+        ],
+    )
+    failure = backend_smoke(files, plan)
+    assert "HTTP 405" in failure
+    assert "抢先拦截" in failure
+    assert "路由未注册" not in failure
+    assert _blame_smoke_failure(files, "app.py", failure) == "app_pkg/activities.py"
+    related = _route_conflict_modules(files, failure, require_405=False)
+    assert "app_pkg/registrations.py" in related
+    assert _blame_smoke_failure(
+        {"app.py": "", "app_pkg/routes.py": "def handle(): pass"},
+        "app.py",
+        "烟测请求 GET /api/missing 期望 HTTP 200，实际返回 HTTP 404（路由未注册或查询串匹配失败）",
+    ) == "app_pkg/routes.py"
+
+
+def test_select_repair_files_pulls_auth_and_route_modules_on_401():
+    from assignment3.project import select_repair_files
+
+    files = {
+        "server.py": "import routes",
+        "app_pkg/routes.py": "def _session_state(): pass",
+        "app_pkg/http_utils.py": "def get_cookie(): pass",
+        "app_pkg/modules/admin_auth.py": "def extract_session_token(): pass",
+        "tests/support.py": "def create_building(): pass",
+        **{f"static/filler_{i}.css": "body{}\n" * 2000 for i in range(6)},
+    }
+    plan = SimpleNamespace(entry="server.py", tests=["tests/test_admin_auth.py"])
+    log = 'File "<tmp>/tests/support.py", line 271\nAssertionError: 401 != 201 : UNAUTHORIZED'
+    selected = select_repair_files(files, log, plan)
+    assert {
+        "app_pkg/routes.py",
+        "app_pkg/http_utils.py",
+        "app_pkg/modules/admin_auth.py",
+        "server.py",
+        "tests/support.py",
+    } <= set(selected)
+    assert "static/filler_0.css" not in selected
+
+
+def test_select_repair_files_pulls_db_module_on_concurrent_lock_failure():
+    from assignment3.project import select_repair_files
+
+    files = {
+        "app.py": "import db",
+        "db.py": "class transaction: pass",
+        "services/registrations.py": "import db",
+        "tests/test_registrations.py": "def test_concurrent_duplicate(): pass",
+        **{f"static/filler_{i}.css": "body{}\n" * 2000 for i in range(6)},
+    }
+    plan = SimpleNamespace(entry="app.py", tests=["tests/test_registrations.py"])
+    log = (
+        'FAIL: test_concurrent_duplicate_submissions_create_single_row\n'
+        'File "<tmp>/tests/test_registrations.py", line 229\n'
+        '    self.assertEqual(conflict_count, 3)\n'
+        'AssertionError: 0 != 3'
+    )
+    selected = select_repair_files(files, log, plan)
+    assert "db.py" in selected
+    assert "tests/test_registrations.py" in selected
+    assert "static/filler_0.css" not in selected
+
+
+def test_backend_smoke_attaches_exit_trace_and_blames_db_on_transaction_error():
+    from assignment3.project import _blame_smoke_failure, backend_smoke
+
+    files = {
+        "app/__init__.py": "",
+        "app/db.py": (
+            "import sqlite3\n"
+            "def init_db(path):\n"
+            "    conn = sqlite3.connect(path, isolation_level=None)\n"
+            "    conn.execute('BEGIN IMMEDIATE')\n"
+            "    conn.executescript('CREATE TABLE IF NOT EXISTS t(id INTEGER)')\n"
+            "    conn.execute('COMMIT')\n"
+        ),
+        "server.py": (
+            "import os, sys\n"
+            "from app import db\n"
+            "if __name__ == '__main__':\n"
+            "    try:\n"
+            "        db.init_db(os.environ['DB_PATH'])\n"
+            "    except Exception as exc:\n"
+            "        print('数据库初始化失败：' + str(exc), flush=True)\n"
+            "        sys.exit(1)\n"
+        ),
+    }
+    plan = RuntimeAcceptance(
+        runtime="python", surface="api", entry="server.py", tests=["tests/test_app.py"],
+        checks=[{"label": "a", "path": "/api/a"}, {"label": "b", "path": "/api/b"}],
+    )
+    failure = backend_smoke(files, plan)
+    assert "cannot commit" in failure
+    assert "app/db.py" in failure
+    assert _blame_smoke_failure(files, "server.py", failure) == "app/db.py"
+    assert _blame_smoke_failure(
+        files,
+        "server.py",
+        "ERROR 数据库初始化失败：cannot rollback - no transaction is active",
+    ) == "app/db.py"
+
+
+def test_validate_plan_aggregates_multiple_errors():
+    from assignment3.project import Plan, PlannedFile, validate_plan
+
+    plan = Plan(
+        contracts={"note": "test"},
+        files=[
+            PlannedFile(path="app.py", purpose="入口", dependencies=[]),
+            PlannedFile(path="app/db.py", purpose="数据库", dependencies=[]),
+            PlannedFile(path="tests/test_app.py", purpose="测试", dependencies=["app.py"]),
+        ],
+        acceptance=RuntimeAcceptance(
+            runtime="python",
+            surface="web",
+            entry="app.py",
+            tests=["tests/test_app.py"],
+            checks=[
+                {"label": "首页", "path": "/", "status": 200, "html": "login"},
+                {"label": "跳转", "path": "/activities", "status": 302, "capture": {"loc": "location"}},
+                {"label": "列表", "path": "/api/items", "status": 200, "fields": {"ok": True}},
+            ],
+        ),
+    )
+    with pytest.raises(ValueError) as exc_info:
+        validate_plan(plan)
+    message = str(exc_info.value)
+    assert "缺少 README.md" in message
+    assert "缺少 app/__init__.py" in message
+    assert "capture 需要成功的 JSON 响应" in message
+
+
+def test_validate_plan_rejects_web_login_session_id_capture():
+    from assignment3.project import Plan, PlannedFile, validate_plan
+
+    plan = Plan(
+        contracts={"note": "test"},
+        files=[
+            PlannedFile(path="app.py", purpose="入口", dependencies=[]),
+            PlannedFile(path="tests/test_app.py", purpose="测试", dependencies=["app.py"]),
+            PlannedFile(path="README.md", purpose="说明", dependencies=[]),
+        ],
+        acceptance=RuntimeAcceptance(
+            runtime="python",
+            surface="web",
+            entry="app.py",
+            tests=["tests/test_app.py"],
+            checks=[
+                {"label": "首页", "path": "/", "status": 200, "html": "login"},
+                {
+                    "label": "负责人登录",
+                    "method": "POST",
+                    "path": "/api/login",
+                    "status": 200,
+                    "body": {"username": "u", "password": "p"},
+                    "fields": {"data.session_id": "abc"},
+                    "capture": {"sid": "data.session_id"},
+                },
+            ],
+        ),
+    )
+    with pytest.raises(ValueError) as exc_info:
+        validate_plan(plan)
+    assert "capture session_id" in str(exc_info.value)
+
+
+def test_vislexicon_design_system_backward_compat_export_and_write(tmp_path):
+    from assignment3.project import DESIGN_SYSTEM, _file_engineering_context
+    from integration.design_system import (
+        compact_visual_context,
+        default_vislexicon_system,
+        render_design_md,
+    )
+    from integration.planning import (
+        DesignInterface,
+        DesignModule,
+        DesignSpecification,
+        PageSpec,
+        SpecRequirement,
+    )
+    from integration.reporting import export_design_spec
+
+    # 1. 不含 visual_system / layout_region / dom_contract 时保持旧版序列化结构不变
+    legacy_spec = DesignSpecification(
+        title="校园社团平台",
+        overview="多角色社团活动管理",
+        requirements=[
+            SpecRequirement(id="R01", description="学生查看活动", priority="Must", acceptance="可见已发布活动")
+        ],
+        modules=[
+            DesignModule(id="MOD01", name="活动", responsibility="发布与浏览", requirement_ids=["R01"])
+        ],
+        interfaces=[
+            DesignInterface(id="IF01", name="列表", source_module="MOD01", target_module="MOD01", contract="GET /api/activities")
+        ],
+        pages=[
+            PageSpec(id="PG01", name="首页", route="/", module_id="MOD01", api_endpoints=["GET /api/activities"])
+        ],
+    )
+    legacy_dump = legacy_spec.model_dump()
+    assert "visual_system" not in legacy_dump
+    assert "layout_region" not in legacy_dump["pages"][0]
+    assert "dom_contract" not in legacy_dump["pages"][0]
+
+    # 2. default_vislexicon_system 与 render_design_md 输出 9 节与 :root 及页面契约
+    vs = default_vislexicon_system("校园社团平台")
+    enriched_page = PageSpec(
+        id="PG01",
+        name="首页",
+        route="/",
+        module_id="MOD01",
+        api_endpoints=["GET /api/activities"],
+        layout_region="顶部导航 + 筛选栏 + 卡片网格",
+        dom_contract=["#activity-list", "#filter-form"],
+    )
+    md = render_design_md("校园社团平台", vs, [enriched_page])
+    for section_no in range(1, 10):
+        assert f"## {section_no}. " in md
+    assert ":root {" in md
+    assert "@media (prefers-reduced-motion: reduce)" in md
+    assert ":focus-visible" in md
+    assert "#activity-list" in md
+
+    # 3. export_design_spec 正确导出 visual_system 及布局/DOM 契约
+    enriched_spec = legacy_spec.model_copy(update={"pages": [enriched_page], "visual_system": vs})
+    exported = export_design_spec(enriched_spec, confirmed=True)
+    assert "## 视觉与交互设计规范（VisLexicon）" in exported
+    assert "DOM 契约" in exported
+    assert "#activity-list" in exported
+
+    # 4. _file_engineering_context 仅向前端/页面文件注入视觉规范，不污染纯后端 db.py
+    eng_ctx = {
+        "modules": [{"id": "MOD01", "name": "活动", "responsibility": "r", "requirement_ids": ["R01"]}],
+        "interfaces": [],
+        "entities": [],
+        "pages": [enriched_page.model_dump()],
+        "tasks": [],
+        "visual_system": compact_visual_context(vs),
+    }
+    assert "视觉设计规范（VisLexicon）" in _file_engineering_context("static/style.css", eng_ctx)
+    assert "视觉设计规范（VisLexicon）" in _file_engineering_context("static/app.js", eng_ctx)
+    assert "视觉设计规范（VisLexicon）" in _file_engineering_context("app_pkg/pages.py", eng_ctx)
+    assert "视觉设计规范（VisLexicon）" not in _file_engineering_context("app_pkg/db.py", eng_ctx)
+    assert "视觉设计规范（VisLexicon）" not in _file_engineering_context("tests/test_pages.py", eng_ctx)
+
+    # 5. write_project 仅在显式传入 design_md 时写入 docs/DESIGN.md
+    build_no_md = ProjectBuild(
+        source_run_id="source",
+        source_revision=0,
+        source_name="校园社团平台",
+        source_report_partial=False,
+        directory=str(tmp_path / "no_md"),
+        report_hash="a" * 64,
+    )
+    res_no_md = write_project(build_no_md, "run1", {"app.py": "# ok\n"}, [], "# report")
+    assert DESIGN_SYSTEM not in res_no_md.files
+    assert not (tmp_path / "no_md" / DESIGN_SYSTEM).exists()
+
+    build_with_md = ProjectBuild(
+        source_run_id="source",
+        source_revision=0,
+        source_name="校园社团平台",
+        source_report_partial=False,
+        directory=str(tmp_path / "with_md"),
+        report_hash="a" * 64,
+    )
+    res_with_md = write_project(build_with_md, "run2", {"app.py": "# ok\n"}, [], "# report", design_md=md)
+    assert DESIGN_SYSTEM in res_with_md.files
+    assert (tmp_path / "with_md" / DESIGN_SYSTEM).read_text(encoding="utf-8") == md
+
+
+def test_review_sources_filters_out_of_batch_and_unprovided_findings():
+    from assignment3.project import Finding, Review, review_sources
+    from integration.context_budget import ContextBudgetExceeded
+
+    class FakeModel:
+        def run(self, phase, role, payload, schema, validate):
+            sources = payload["源码"]
+            if len(sources) >= 2:
+                raise ContextBudgetExceeded("too large")
+            if "a.py" in sources:
+                return Review(findings=[
+                    Finding(path="a.py", issue="真实缺陷：除零风险", severity="blocking"),
+                    Finding(path="b.py", issue="跨批文件存在问题", severity="blocking"),
+                    Finding(path="a.py", issue="本批未提供该文件正文，无法核对", severity="blocking"),
+                ])
+            return Review(findings=[
+                Finding(path="b.py", issue="其他批次未提供源码，无法核对", severity="minor"),
+            ])
+
+    payload = {
+        "源码": {"a.py": "x = 1\n", "b.py": "y = 2\n"},
+        "已确认报告": "# report\n",
+        "完整文件清单": ["a.py", "b.py"],
+        "项目接口索引": {},
+    }
+    res = review_sources(FakeModel(), payload, Review, lambda r: None)
+    assert [(f.path, f.issue) for f in res.findings] == [("a.py", "真实缺陷：除零风险")]
+
+
+def test_select_repair_files_pulls_validation_security_pages_on_401_and_timeout():
+    from assignment3.project import select_repair_files
+
+    big_pad = "# pad\n" * 11_000  # > 60KB 触发启发式裁剪分支
+    file_map = {
+        "app.py": "# entry\n",
+        "static/big.css": big_pad,
+        "services/validation.py": "def require_session(s): pass\n",
+        "services/security.py": "def extract_session(h): pass\n",
+        "routes/pages.py": "def handle_page(): pass\n",
+        "misc/notes.py": "# unrelated\n",
+    }
+    runtime = RuntimeAcceptance(
+        runtime="python",
+        surface="web",
+        entry="app.py",
+        tests=["tests/t.py"],
+        checks=[
+            {"label": "首页", "path": "/", "status": 200, "html": "ok"},
+            {"label": "接口", "path": "/api/items", "status": 200, "fields": {"ok": True}},
+        ],
+    )
+
+    selected_401 = select_repair_files(file_map, "AssertionError: 401 != 200 401 UNAUTHENTICATED", runtime)
+    assert "services/validation.py" in selected_401
+    assert "services/security.py" in selected_401
+    assert "routes/pages.py" in selected_401
+    assert "misc/notes.py" not in selected_401
+
+    selected_timeout = select_repair_files(file_map, "TimeoutError: timed out reading /activities", runtime)
+    assert "routes/pages.py" in selected_timeout
+    assert "misc/notes.py" not in selected_timeout
+
+    file_map["app/routes/__init__.py"] = "def handle_request(): pass\n"
+    selected_generic = select_repair_files(file_map, "AssertionError: 1 != 0", runtime)
+    assert "app/routes/__init__.py" in selected_generic
+
+
+def test_validate_plan_enforces_cookiejar_role_switch_and_admin_password_template():
+    from assignment3.project import Plan, PlannedFile, validate_plan
+
+    base_files = [
+        PlannedFile(path="app.py", purpose="入口", dependencies=[]),
+        PlannedFile(path="tests/test_app.py", purpose="测试", dependencies=["app.py"]),
+        PlannedFile(path="README.md", purpose="说明", dependencies=[]),
+    ]
+
+    bad_plan = Plan(
+        contracts={"note": "test"},
+        files=base_files,
+        acceptance=RuntimeAcceptance(
+            runtime="python",
+            surface="web",
+            entry="app.py",
+            tests=["tests/test_app.py"],
+            checks=[
+                {"label": "首页", "path": "/", "status": 200, "html": "ok"},
+                {"label": "负责人登录", "method": "POST", "path": "/api/login", "status": 200, "body": {"username": "leader_a", "password": "p1"}, "fields": {"ok": True}},
+                {"label": "学生注册", "method": "POST", "path": "/api/register", "status": 201, "body": {"username": "stu_a", "password": "p2"}, "fields": {"ok": True}},
+                {"label": "学生报名", "method": "POST", "path": "/api/activities/1/registrations", "status": 201, "fields": {"ok": True}},
+                {"label": "管理员登录", "method": "POST", "path": "/api/login", "status": 200, "body": {"username": "admin", "password": "AdminPass123"}, "fields": {"ok": True}},
+            ],
+        ),
+    )
+    with pytest.raises(ValueError) as exc_info:
+        validate_plan(bad_plan)
+    msg = str(exc_info.value)
+    assert "共用单个 CookieJar" in msg
+    assert "{{ADMIN_PASSWORD}}" in msg
+
+    good_plan = Plan(
+        contracts={"note": "test"},
+        files=base_files,
+        acceptance=RuntimeAcceptance(
+            runtime="python",
+            surface="web",
+            entry="app.py",
+            tests=["tests/test_app.py"],
+            checks=[
+                {"label": "首页", "path": "/", "status": 200, "html": "ok"},
+                {"label": "负责人登录", "method": "POST", "path": "/api/login", "status": 200, "body": {"username": "leader_a", "password": "p1"}, "fields": {"ok": True}},
+                {"label": "学生注册", "method": "POST", "path": "/api/register", "status": 201, "body": {"username": "stu_a", "password": "p2"}, "fields": {"ok": True}},
+                {"label": "学生登录", "method": "POST", "path": "/api/login", "status": 200, "body": {"username": "stu_a", "password": "p2"}, "fields": {"ok": True}},
+                {"label": "学生报名", "method": "POST", "path": "/api/activities/1/registrations", "status": 201, "fields": {"ok": True}},
+                {"label": "管理员登录", "method": "POST", "path": "/api/login", "status": 200, "body": {"username": "admin", "password": "{{ADMIN_PASSWORD}}"}, "fields": {"ok": True}},
+            ],
+        ),
+    )
+    validate_plan(good_plan)
+
+
+def test_missing_admin_password_bootstrap_detects_seed_only_admin():
+    from assignment3.project import _missing_admin_password_bootstrap
+
+    runtime_with_admin = RuntimeAcceptance(
+        runtime="python",
+        surface="web",
+        entry="app.py",
+        tests=["tests/test_app.py"],
+        checks=[
+            {"label": "首页", "path": "/", "status": 200, "html": "ok"},
+            {"label": "管理员登录", "method": "POST", "path": "/api/login", "status": 200, "body": {"username": "admin", "password": "{{ADMIN_PASSWORD}}"}, "fields": {"ok": True}},
+        ],
+    )
+    runtime_no_admin = RuntimeAcceptance(
+        runtime="python",
+        surface="web",
+        entry="app.py",
+        tests=["tests/test_app.py"],
+        checks=[
+            {"label": "首页", "path": "/", "status": 200, "html": "ok"},
+            {"label": "接口", "path": "/api/items", "status": 200, "fields": {"ok": True}},
+        ],
+    )
+    seed_only = {
+        "app.py": "# no admin seed here\n",
+        "db.py": "def init_db(): pass\n",
+        "scripts/seed_demo.py": "ADMIN_PASSWORD = 'x'\n",
+        "tests/test_app.py": "os.environ['ADMIN_PASSWORD'] = 'x'\n",
+    }
+    assert _missing_admin_password_bootstrap(seed_only, runtime_with_admin) is True
+    assert _missing_admin_password_bootstrap(seed_only, runtime_no_admin) is False
+
+    bootstrapped = {**seed_only, "app.py": "import os\npwd = os.environ.get('ADMIN_PASSWORD')\n"}
+    assert _missing_admin_password_bootstrap(bootstrapped, runtime_with_admin) is False
+
+
+def test_attach_same_round_dep_notice_only_triggers_for_updated_deps():
+    from assignment3.project import PlannedFile, _attach_same_round_dep_notice
+
+    entry = PlannedFile(path="routes/api.py", purpose="api", dependencies=["services/auth.py", "db.py"])
+    problems = ["请修改 token 键名"]
+
+    assert _attach_same_round_dep_notice(entry, problems, set()) == problems
+    assert _attach_same_round_dep_notice(entry, problems, {"other.py"}) == problems
+
+    with_notice = _attach_same_round_dep_notice(entry, problems, {"services/auth.py"})
+    assert len(with_notice) == 2
+    assert "同轮已更新上游依赖" in with_notice[0]
+    assert "services/auth.py" in with_notice[0]
+    assert with_notice[1] == "请修改 token 键名"

@@ -563,12 +563,18 @@ def _delivery(service, run, board, config):
     if board.project_build:
         build = board.project_build
         result = board.project_result
-        source_run = store.run(build.source_run_id)
-        source_board = store.board(build.source_run_id, build.source_revision)
-        source_config = service.config(build.source_run_id)
+        try:
+            source_run = store.run(build.source_run_id)
+            source_board = store.board(build.source_run_id, build.source_revision)
+            source_config = service.config(build.source_run_id)
+        except ValueError:
+            source_run = source_board = source_config = None
         report_available = bool(
-            source_board.technical_report or source_board.proposal
-            or source_board.options or source_board.outcome
+            source_board
+            and (
+                source_board.technical_report or source_board.proposal
+                or source_board.options or source_board.outcome
+            )
         )
         archive, archived = _project_archive(build, result) if result else (None, 0)
         acceptance = result.acceptance if result else None
@@ -602,8 +608,9 @@ def _delivery(service, run, board, config):
             "application/zip", key=f"delivery-zip-{run_id}", disabled=archive is None,
             icon=":material/folder_zip:", width="stretch", on_click="ignore",
         )
+        source_title = source_run["name"] if source_run else build.source_name
         second.download_button(
-            "下载技术报告", report_data, f"{_safe_filename(source_run['name'])}－技术报告.md",
+            "下载技术报告", report_data, f"{_safe_filename(source_title)}－技术报告.md",
             "text/markdown", key=f"delivery-report-{run_id}", disabled=not report_available,
             icon=":material/download:", width="stretch", on_click="ignore",
         )
