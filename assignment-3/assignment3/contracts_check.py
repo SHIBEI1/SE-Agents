@@ -87,42 +87,38 @@ def _dict_route_values(node: ast.Dict) -> list[ast.AST]:
     return values
 
 
-def python_index(tree):
-    exports = []
-    for node in tree.body:
-        if isinstance(node, FUNCTIONS):
-            args = node.args
-            params = [a.arg for a in args.posonlyargs + args.args]
-            if args.vararg:
-                params.append("*" + args.vararg.arg)
-            params.extend(a.arg for a in args.kwonlyargs)
-            if args.kwarg:
-                params.append("**" + args.kwarg.arg)
-            signature = f"{node.name}({', '.join(params)})"
-            if node.returns is not None:
-                try:
-                    ret = " ".join(ast.unparse(node.returns).split())
-                    if len(ret) > 60:
-                        ret = ret[:57] + "..."
-                    if ret:
-                        signature = f"{signature} -> {ret}"
-                except (ValueError, TypeError, RecursionError):
-                    pass
-            exports.append(signature)
-        elif isinstance(node, ast.ClassDef):
-            exports.append(node.name)
-            exports.extend(f"{node.name}.{m.name}" for m in node.body
-                           if isinstance(m, FUNCTIONS) and not m.name.startswith("_"))
-    exports.extend(sorted(name for name in symbols(tree) if name.isidentifier() and name.isupper() and name not in exports))
+def _format_func_signature(node) -> str:
+    args = node.args
+    params = [a.arg for a in args.posonlyargs + args.args]
+    if args.vararg:
+        params.append("*" + args.vararg.arg)
+    params.extend(a.arg for a in args.kwonlyargs)
+    if args.kwarg:
+        params.append("**" + args.kwarg.arg)
+    signature = f"{node.name}({', '.join(params)})"
+    if node.returns is not None:
+        try:
+            ret = " ".join(ast.unparse(node.returns).split())
+            if len(ret) > 60:
+                ret = ret[:57] + "..."
+            if ret:
+                signature = f"{signature} -> {ret}"
+        except (ValueError, TypeError, RecursionError):
+            pass
+    return signature
+
+
+def _extract_routes_and_tables(tree) -> tuple[list[str], list[str]]:
     routes, tables = set(), set()
+    route_calls = {
+        "startswith", "compile", "route", "get", "post", "put", "patch", "delete", "path", "match", "fullmatch"
+    }
     for node in ast.walk(tree):
         if isinstance(node, ast.Constant) and isinstance(node.value, str):
             tables.update(re.findall(r'(?i)\bCREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?["\x60\[]?(\w+)', node.value))
         if isinstance(node, ast.Compare):
             values = [node.left, *node.comparators]
-        elif isinstance(node, ast.Call) and getattr(node.func, "attr", getattr(node.func, "id", "")) in {
-            "startswith", "compile", "route", "get", "post", "put", "patch", "delete", "path", "match", "fullmatch"
-        }:
+        elif isinstance(node, ast.Call) and getattr(node.func, "attr", getattr(node.func, "id", "")) in route_calls:
             values = node.args[:1]
         elif isinstance(node, ast.Dict):
             values = _dict_route_values(node)
@@ -133,7 +129,21 @@ def python_index(tree):
                 route = value.value.removeprefix("^").removesuffix("$")
                 if route.startswith("/"):
                     routes.add(route)
-    return dict(exports=exports, routes=sorted(routes), tables=sorted(tables))
+    return sorted(routes), sorted(tables)
+
+
+def python_index(tree):
+    exports = []
+    for node in tree.body:
+        if isinstance(node, FUNCTIONS):
+            exports.append(_format_func_signature(node))
+        elif isinstance(node, ast.ClassDef):
+            exports.append(node.name)
+            exports.extend(f"{node.name}.{m.name}" for m in node.body
+                           if isinstance(m, FUNCTIONS) and not m.name.startswith("_"))
+    exports.extend(sorted(name for name in symbols(tree) if name.isidentifier() and name.isupper() and name not in exports))
+    routes, tables = _extract_routes_and_tables(tree)
+    return dict(exports=exports, routes=routes, tables=tables)
 
 
 def _js_references(source: str):
@@ -285,6 +295,39 @@ def _is_bare_env_dict(node: ast.AST) -> bool:
     )
 
 
+def _collect_bare_env_vars(nodes: list[ast.AST]) -> set[str]:
+    bare_env_vars: set[str] = set()
+    for node in nodes:
+        if isinstance(node, ast.Assign) and _is_bare_env_dict(node.value):
+            for target in node.targets:
+                if isinstance(target, ast.Name):
+                    bare_env_vars.add(target.id)
+    for node in nodes:
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "update"
+            and isinstance(node.func.value, ast.Name)
+        ):
+            bare_env_vars.discard(node.func.value.id)
+    return bare_env_vars
+
+
+def _has_bare_env_popen(nodes: list[ast.AST], bare_env_vars: set[str], checked_calls: set[int]) -> bool:
+    for node in nodes:
+        if not isinstance(node, ast.Call) or id(node) in checked_calls:
+            continue
+        if not _is_popen_call(node):
+            continue
+        checked_calls.add(id(node))
+        for kw in node.keywords:
+            if kw.arg != "env":
+                continue
+            if _is_bare_env_dict(kw.value) or (isinstance(kw.value, ast.Name) and kw.value.id in bare_env_vars):
+                return True
+    return False
+
+
 def check_test_popen_minimal_env(path: str, tree: ast.AST, report) -> None:
     """拦截测试中未继承 os.environ 的 subprocess.Popen(..., env={...})，避免 Windows 报 WinError 10106。"""
     base = posixpath.basename(path)
@@ -298,41 +341,16 @@ def check_test_popen_minimal_env(path: str, tree: ast.AST, report) -> None:
             nodes = [n for n in ast.walk(scope) if id(n) not in checked_calls]
         else:
             nodes = list(ast.walk(scope))
-        bare_env_vars: set[str] = set()
-        for node in nodes:
-            if isinstance(node, ast.Assign) and _is_bare_env_dict(node.value):
-                for target in node.targets:
-                    if isinstance(target, ast.Name):
-                        bare_env_vars.add(target.id)
-        for node in nodes:
-            if (
-                isinstance(node, ast.Call)
-                and isinstance(node.func, ast.Attribute)
-                and node.func.attr == "update"
-                and isinstance(node.func.value, ast.Name)
-            ):
-                bare_env_vars.discard(node.func.value.id)
-        for node in nodes:
-            if not isinstance(node, ast.Call) or id(node) in checked_calls:
-                continue
-            if not _is_popen_call(node):
-                continue
-            checked_calls.add(id(node))
-            for kw in node.keywords:
-                if kw.arg != "env":
-                    continue
-                is_bad = _is_bare_env_dict(kw.value) or (
-                    isinstance(kw.value, ast.Name) and kw.value.id in bare_env_vars
-                )
-                if is_bad:
-                    report(
-                        path,
-                        "popen_minimal_env",
-                        "测试中 subprocess.Popen(..., env=...) 未继承 os.environ.copy()（或 {**os.environ, ...}），"
-                        "Windows 下丢失 SYSTEMROOT 会直接报 WinError 10106；请改为 env = os.environ.copy() 再覆盖 HOST/PORT/DB_PATH。",
-                        "error",
-                    )
-                    return
+        bare_env_vars = _collect_bare_env_vars(nodes)
+        if _has_bare_env_popen(nodes, bare_env_vars, checked_calls):
+            report(
+                path,
+                "popen_minimal_env",
+                "测试中 subprocess.Popen(..., env=...) 未继承 os.environ.copy()（或 {**os.environ, ...}），"
+                "Windows 下丢失 SYSTEMROOT 会直接报 WinError 10106；请改为 env = os.environ.copy() 再覆盖 HOST/PORT/DB_PATH。",
+                "error",
+            )
+            return
 
 
 _JS_TEST_DIRS = {"test", "tests", "__tests__"}
@@ -498,8 +516,7 @@ def _extract_static_buttons(file_map: dict[str, str]) -> list[tuple[str, str]]:
     return found
 
 
-def check_unbound_page_buttons(file_map: dict[str, str], report) -> None:
-    """反向检查 HTML / 页面模块中显式 type='button' 且带 id 的按钮是否在前端 JS 中绑定了 click 事件。"""
+def _collect_frontend_js_sources(file_map: dict[str, str]) -> dict[str, str]:
     js_sources: dict[str, str] = {}
     for path, src in file_map.items():
         if _is_frontend_js(path):
@@ -525,12 +542,57 @@ def check_unbound_page_buttons(file_map: dict[str, str], report) -> None:
                 continue
             if page.inline_scripts:
                 js_sources[path] = _strip_js_comments("\n".join(page.inline_scripts))
+    return js_sources
+
+
+def _find_unbound_button_target(
+    btn_id: str,
+    referencing: list[str],
+    js_sources: dict[str, str],
+) -> tuple[str, str] | None:
+    escaped_id = re.escape(btn_id)
+    direct_pat = re.compile(
+        rf"""(?:byId|getElementById|querySelector|\$)\s*\(\s*['"]#?{escaped_id}['"]\s*\)\s*\.\s*(?:addEventListener\s*\(\s*['"]click['"]|onclick\s*=)"""
+    )
+    delegate_pat = re.compile(
+        rf"""(?:\.id\s*===?\s*['"]{escaped_id}['"]|(?:closest|matches)\s*\(\s*['"]#{escaped_id}['"]\s*\))"""
+    )
+    assign_pat = re.compile(
+        rf"""([A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*)\s*=\s*(?:(?:global\.)?document\.)?(?:byId|getElementById|querySelector|\$)\s*\(\s*['"]#?{escaped_id}['"]\s*\)"""
+    )
+    unbound_target: tuple[str, str] | None = None
+    for js_path in referencing:
+        src = js_sources[js_path]
+        if direct_pat.search(src) or delegate_pat.search(src):
+            return None
+        matches = assign_pat.findall(src)
+        if not matches:
+            # 例如通过数组/表驱动集中引用或传参绑定，不轻易误报。
+            return None
+        for var_expr in matches:
+            ev = re.escape(var_expr)
+            click_pat = re.compile(
+                rf"""{ev}\s*\.\s*(?:addEventListener\s*\(\s*['"]click['"]|onclick\s*=)"""
+            )
+            helper_pat = re.compile(
+                rf"""\b\w*(?:click|bind|listen|wire|attach|handle|on)\w*\s*\([^)]*\b{ev}\b""",
+                re.IGNORECASE,
+            )
+            if click_pat.search(src) or helper_pat.search(src):
+                return None
+            if unbound_target is None:
+                unbound_target = (js_path, var_expr)
+    return unbound_target
+
+
+def check_unbound_page_buttons(file_map: dict[str, str], report) -> None:
+    """反向检查 HTML / 页面模块中显式 type='button' 且带 id 的按钮是否在前端 JS 中绑定了 click 事件。"""
+    js_sources = _collect_frontend_js_sources(file_map)
     if not js_sources:
         return
 
     for page_path, btn_id in _extract_static_buttons(file_map):
-        escaped_id = re.escape(btn_id)
-        ref_pat = re.compile(rf"""['"#]{escaped_id}['"]""")
+        ref_pat = re.compile(rf"""['"#]{re.escape(btn_id)}['"]""")
         referencing = [js_path for js_path, src in js_sources.items() if ref_pat.search(src)]
         if not referencing:
             report(
@@ -542,44 +604,8 @@ def check_unbound_page_buttons(file_map: dict[str, str], report) -> None:
             )
             continue
 
-        bound = False
-        unbound_target: tuple[str, str] | None = None
-        direct_pat = re.compile(
-            rf"""(?:byId|getElementById|querySelector|\$)\s*\(\s*['"]#?{escaped_id}['"]\s*\)\s*\.\s*(?:addEventListener\s*\(\s*['"]click['"]|onclick\s*=)"""
-        )
-        delegate_pat = re.compile(
-            rf"""(?:\.id\s*===?\s*['"]{escaped_id}['"]|(?:closest|matches)\s*\(\s*['"]#{escaped_id}['"]\s*\))"""
-        )
-        assign_pat = re.compile(
-            rf"""([A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*)\s*=\s*(?:(?:global\.)?document\.)?(?:byId|getElementById|querySelector|\$)\s*\(\s*['"]#?{escaped_id}['"]\s*\)"""
-        )
-        for js_path in referencing:
-            src = js_sources[js_path]
-            if direct_pat.search(src) or delegate_pat.search(src):
-                bound = True
-                break
-            matches = assign_pat.findall(src)
-            if not matches:
-                # 例如通过数组/表驱动集中引用或传参绑定，不轻易误报。
-                bound = True
-                break
-            for var_expr in matches:
-                ev = re.escape(var_expr)
-                click_pat = re.compile(
-                    rf"""{ev}\s*\.\s*(?:addEventListener\s*\(\s*['"]click['"]|onclick\s*=)"""
-                )
-                helper_pat = re.compile(
-                    rf"""\b\w*(?:click|bind|listen|wire|attach|handle|on)\w*\s*\([^)]*\b{ev}\b""",
-                    re.IGNORECASE,
-                )
-                if click_pat.search(src) or helper_pat.search(src):
-                    bound = True
-                    break
-                if unbound_target is None:
-                    unbound_target = (js_path, var_expr)
-            if bound:
-                break
-        if not bound and unbound_target is not None:
+        unbound_target = _find_unbound_button_target(btn_id, referencing, js_sources)
+        if unbound_target is not None:
             js_path, var_expr = unbound_target
             report(
                 js_path,

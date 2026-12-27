@@ -1866,6 +1866,7 @@ def test_validate_plan_rejects_web_login_session_id_capture():
 
 def test_vislexicon_design_system_backward_compat_export_and_write(tmp_path):
     from assignment3.project import DESIGN_SYSTEM, _file_engineering_context
+
     from integration.design_system import (
         compact_visual_context,
         default_vislexicon_system,
@@ -1971,6 +1972,7 @@ def test_vislexicon_design_system_backward_compat_export_and_write(tmp_path):
 
 def test_review_sources_filters_out_of_batch_and_unprovided_findings():
     from assignment3.project import Finding, Review, review_sources
+
     from integration.context_budget import ContextBudgetExceeded
 
     class FakeModel:

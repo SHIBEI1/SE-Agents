@@ -108,6 +108,38 @@ def _append_decisions(sections, spec, deliberation):
             ])
 
 
+def _append_pages_and_visual_system(sections: list[str], spec: DesignSpecification) -> None:
+    if spec.pages:
+        mode_labels = {"spa_fetch": "静态页 + JS Fetch", "ssr_simple": "服务端简单占位渲染", "static": "纯静态页面"}
+        has_layout = any(p.layout_region or p.dom_contract for p in spec.pages)
+        headers = ["编号", "页面", "路由", "渲染方式", "所属模块", "调用接口", "核心控件", "界面状态"]
+        if has_layout:
+            headers.extend(["布局区域", "DOM 契约"])
+        rows = []
+        for p in spec.pages:
+            row = [
+                p.id, p.name, p.route, mode_labels.get(p.render_mode, p.render_mode),
+                p.module_id, "、".join(p.api_endpoints) or "无",
+                "、".join(p.components) or "—", "、".join(p.states) or "—",
+            ]
+            if has_layout:
+                row.extend([p.layout_region or "—", "、".join(p.dom_contract) or "—"])
+            rows.append(tuple(row))
+        sections.extend(["## 前端页面与交互契约", _table(headers, rows)])
+    if spec.visual_system is not None:
+        vs = spec.visual_system
+        vs_lines = [f"- **风格定位**：{vs.style_name or 'VisLexicon'}"]
+        if vs.north_star:
+            vs_lines.append(f"- **审美北极星**：{vs.north_star}")
+        if vs.color_tokens:
+            vs_lines.append("- **语义色彩令牌**：" + "；".join(f"`{k}`={v}" for k, v in vs.color_tokens.items()))
+        if vs.anti_patterns:
+            vs_lines.append("- **反模式禁令**：" + "；".join(vs.anti_patterns[:6]))
+        if vs.verification_checklist:
+            vs_lines.append("- **自检清单**：" + "；".join(vs.verification_checklist[:6]))
+        sections.extend(["## 视觉与交互设计规范（VisLexicon）", "\n".join(vs_lines)])
+
+
 @protected_export
 def export_design_spec(
     spec: DesignSpecification, *, confirmed: bool, deliberation: Deliberation | None = None,
@@ -142,35 +174,7 @@ def export_design_spec(
             (f.id, f.requirement_id, "、".join(f.module_ids), "、".join(f.interface_ids),
              "、".join(f.entity_ids), " → ".join(f.steps)) for f in spec.flows
         ])])
-    if spec.pages:
-        mode_labels = {"spa_fetch": "静态页 + JS Fetch", "ssr_simple": "服务端简单占位渲染", "static": "纯静态页面"}
-        has_layout = any(p.layout_region or p.dom_contract for p in spec.pages)
-        headers = ["编号", "页面", "路由", "渲染方式", "所属模块", "调用接口", "核心控件", "界面状态"]
-        if has_layout:
-            headers.extend(["布局区域", "DOM 契约"])
-        rows = []
-        for p in spec.pages:
-            row = [
-                p.id, p.name, p.route, mode_labels.get(p.render_mode, p.render_mode),
-                p.module_id, "、".join(p.api_endpoints) or "无",
-                "、".join(p.components) or "—", "、".join(p.states) or "—",
-            ]
-            if has_layout:
-                row.extend([p.layout_region or "—", "、".join(p.dom_contract) or "—"])
-            rows.append(tuple(row))
-        sections.extend(["## 前端页面与交互契约", _table(headers, rows)])
-    if spec.visual_system is not None:
-        vs = spec.visual_system
-        vs_lines = [f"- **风格定位**：{vs.style_name or 'VisLexicon'}"]
-        if vs.north_star:
-            vs_lines.append(f"- **审美北极星**：{vs.north_star}")
-        if vs.color_tokens:
-            vs_lines.append("- **语义色彩令牌**：" + "；".join(f"`{k}`={v}" for k, v in vs.color_tokens.items()))
-        if vs.anti_patterns:
-            vs_lines.append("- **反模式禁令**：" + "；".join(vs.anti_patterns[:6]))
-        if vs.verification_checklist:
-            vs_lines.append("- **自检清单**：" + "；".join(vs.verification_checklist[:6]))
-        sections.extend(["## 视觉与交互设计规范（VisLexicon）", "\n".join(vs_lines)])
+    _append_pages_and_visual_system(sections, spec)
     for title, items in (("约束", spec.constraints), ("待验证假设", spec.assumptions)):
         if items:
             sections.extend([f"## {title}", "\n".join(f"- {item}" for item in items)])
