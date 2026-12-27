@@ -12,22 +12,21 @@ from assignment3.observability import (
 
 from integration.demo_sessions import load_demo_sessions
 from integration.planning import Engineering, TaskProgress
-from integration.schemas import Blackboard, Decision, Objection, Option, RunConfig
+from integration.schemas import Blackboard, Decision, Objection, Option, ProjectBuild, RunConfig
 from integration.secret_guard import MASK
 from integration.storage import Store
 
 
 def test_demo_links_and_historical_fallback_are_read_only(tmp_path):
-    store = Store(tmp_path / "history.sqlite")
+    store = Store(tmp_path / "demo.sqlite")
     load_demo_sessions(store)
     before = store.list_runs()
-    assert before
-    linked = orphan = False
+    assert len(before) == 2
+    linked = False
     for row in before:
         trace = collect_trace(store, row["id"])
         assert trace.schema_version == "1.0" and trace.postmortem.total_calls
         assert trace.postmortem == build_postmortem(trace)
-        assert any(c["started_at"] is None and c["span_id"] for c in trace.model_calls)
         assert sum(len(s.calls) for s in trace.spans) == len(trace.model_calls)
         assert trace.postmortem.total_calls == sum(
             len(store.call_log(run["id"])) for run in trace.run_meta["runs"]
@@ -35,12 +34,39 @@ def test_demo_links_and_historical_fallback_are_read_only(tmp_path):
         if len(trace.run_meta["runs"]) == 2:
             linked = True
             assert {s.group for s in trace.spans} == {"A1", "A2", "Build"}
-        elif trace.run_meta.get("source_run_id"):
-            orphan = True
         assert WorkflowTraceBundle.model_validate_json(trace.model_dump_json()) == trace
-    assert linked and orphan
+    assert linked
     assert before == store.list_runs()
-    with store.connect() as db:
+
+    # 独立最小 fixture：覆盖历史无 span_id/started_at 记录回退与孤儿构建任务（source_run_id 不存在）
+    legacy_store = Store(tmp_path / "history.sqlite")
+    cfg = RunConfig(workflow_mode="legacy")
+    orphan_board = Blackboard(
+        idea="孤儿历史构建",
+        project_build=ProjectBuild(
+            source_run_id="missing_source",
+            source_revision=0,
+            source_name="历史项目",
+            source_report_partial=False,
+            directory="legacy-dir",
+            report_hash="0" * 64,
+        ),
+    )
+    orphan_id = legacy_store.create(orphan_board, cfg)
+    with legacy_store.connect(write=True) as db:
+        db.execute(
+            "INSERT INTO calls (run_id, task, role, input_hash, prompt_hash, reserved, tokens, status, elapsed) "
+            "VALUES (?, 'project_plan:tech:abc:def', 'tech', 'abc', 'def', 100, 50, 'ok', 1.2)",
+            (orphan_id,),
+        )
+    before_legacy = legacy_store.list_runs()
+    orphan_trace = collect_trace(legacy_store, orphan_id)
+    assert orphan_trace.schema_version == "1.0" and orphan_trace.postmortem.total_calls == 1
+    assert orphan_trace.run_meta.get("source_run_id") == "missing_source"
+    assert any(c["started_at"] is None and c["span_id"] for c in orphan_trace.model_calls)
+    assert WorkflowTraceBundle.model_validate_json(orphan_trace.model_dump_json()) == orphan_trace
+    assert before_legacy == legacy_store.list_runs()
+    with legacy_store.connect() as db:
         assert not db.execute("SELECT 1 FROM calls WHERE span_id IS NOT NULL").fetchone()
 
 

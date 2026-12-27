@@ -1,0 +1,37 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>活动列表 · 校园社团活动管理平台</title>
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <header id="app-nav" class="app-nav" aria-label="主导航"></header>
+
+  <main class="container">
+    <section class="page-head">
+      <h1>已发布活动</h1>
+      <p class="hint">浏览已发布的社团活动并报名参加。报名按当前学生账号记录，同一活动不可重复报名。</p>
+    </section>
+
+    <div id="student-message" class="alert alert-info" role="status" aria-live="polite">正在加载活动列表…</div>
+
+    <section class="section" aria-labelledby="activity-list-heading">
+      <h2 id="activity-list-heading">活动列表</h2>
+      <div id="activity-list" class="card-grid"></div>
+    </section>
+
+    <section class="section" aria-labelledby="my-registrations-heading">
+      <h2 id="my-registrations-heading">我的报名</h2>
+      <div id="my-registrations" class="card">
+        <p class="hint">加载中…</p>
+      </div>
+    </section>
+  </main>
+
+  <script src="/static/api.js"></script>
+  <script src="/static/nav.js"></script>
+  <script src="/static/student.js"></script>
+</body>
+</html>

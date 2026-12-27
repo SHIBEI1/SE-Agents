@@ -1,3 +1,4 @@
 # The workbench verifies the original delivery hashes before previewing these files.
 marketplace/** -text -whitespace
 restaurant-kiosk/** -text -whitespace
+campus-club-v14/** -text -whitespace

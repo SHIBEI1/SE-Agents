@@ -1,0 +1,84 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>负责人活动管理 · 校园社团活动平台</title>
+<link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+<header class="app-header">
+  <nav id="app-nav" class="app-nav" aria-label="主导航"></nav>
+</header>
+
+<main class="container page">
+  <section class="page-head">
+    <div>
+      <h1 class="hero-title">负责人活动管理</h1>
+      <p class="muted">创建草稿、编辑本人活动并发布，发布后学生才可报名。</p>
+    </div>
+  </section>
+
+  <p id="leader-message" class="alert" role="status" aria-live="polite" hidden></p>
+
+  <section class="section" aria-labelledby="my-activities-heading">
+    <h2 id="my-activities-heading" class="section-title">我的活动</h2>
+    <div id="leader-activity-list" class="card-list">
+      <p class="empty">正在加载我的活动…</p>
+    </div>
+  </section>
+
+  <section class="section" aria-labelledby="activity-form-heading">
+    <h2 id="activity-form-heading" class="section-title">活动编辑表单</h2>
+    <form id="activity-form" class="card form" novalidate>
+      <input type="hidden" id="activity-id" name="activity_id" value="">
+
+      <div class="field">
+        <label for="activity-title">活动名称 <span class="req">*</span></label>
+        <input id="activity-title" name="title" type="text" maxlength="120" required
+               placeholder="必填，2-120 字，如：社团开放日"
+               autocomplete="off">
+        <p class="hint">必填，至少 2 个字符，最长 120 个字符。</p>
+      </div>
+
+      <div class="field">
+        <label for="activity-starts-at">开始时间 <span class="req">*</span></label>
+        <input id="activity-starts-at" name="starts_at" type="datetime-local"
+               required placeholder="格式 YYYY-MM-DDTHH:MM（必填）">
+        <p class="hint">必填，格式 YYYY-MM-DDTHH:MM，例如 2026-05-01T09:00。</p>
+      </div>
+
+      <div class="field">
+        <label for="activity-location">活动地点 <span class="req">*</span></label>
+        <input id="activity-location" name="location" type="text" maxlength="120" required
+               placeholder="必填，如：图书馆广场"
+               autocomplete="off">
+        <p class="hint">必填，最长 120 个字符。</p>
+      </div>
+
+      <div class="field">
+        <label for="activity-description">活动说明 <span class="req">*</span></label>
+        <textarea id="activity-description" name="description" rows="4" maxlength="1000" required
+                  placeholder="必填，活动内容与参与说明（最长 1000 字）"></textarea>
+        <p class="hint">必填，最长 1000 个字符。</p>
+      </div>
+
+      <div id="activity-error" class="alert alert-danger" role="alert" aria-live="assertive" hidden></div>
+
+      <div class="form-actions">
+        <button id="activity-save" type="submit" class="btn btn-primary">保存草稿</button>
+        <button id="activity-reset" type="button" class="btn btn-ghost" data-action="reset-form">清空表单</button>
+      </div>
+    </form>
+  </section>
+</main>
+
+<footer class="app-footer">
+  <p class="muted micro">校园社团活动管理平台 · 首版</p>
+</footer>
+
+<script src="/static/api.js"></script>
+<script src="/static/nav.js"></script>
+<script src="/static/leader.js"></script>
+</body>
+</html>

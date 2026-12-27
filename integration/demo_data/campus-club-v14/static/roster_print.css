@@ -1,0 +1,181 @@
+/* 名单打印样式：配合 static/styles.css 使用
+ * 职责：打印时隐藏操作区与导航，输出活动名称、当前可见名单记录与打印时间。
+ * 空名单时 #roster-empty 仍可见，打印时间 #print-time 常驻输出。
+ * 依赖 templates/roster.html 中的 DOM：
+ *   #app-nav #roster-title #roster-meta #roster-filter-form #roster-filter
+ *   #roster-clear #roster-print #roster-back #roster-message #roster-table
+ *   #roster-list #roster-empty #print-activity-name #print-time .print-only
+ */
+
+/* 屏幕状态下，仅用于打印页眉/页脚的节点默认不显示 */
+.print-only {
+  display: none;
+}
+
+/* 打印时 #print-time 需要强制显示，覆盖屏幕隐藏规则 */
+#print-time {
+  display: none;
+}
+
+@media print {
+  /* 页边距与基础排版 */
+  @page {
+    margin: 16mm 14mm;
+  }
+
+  html,
+  body {
+    background: var(--bg-surface, #ffffff) !important;
+    color: var(--text-primary, #0f172a) !important;
+    font-family: var(--font-sans, system-ui, -apple-system, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif);
+    font-size: 12pt;
+    line-height: 1.5;
+  }
+
+  /* 隐藏所有交互与导航区域 */
+  #app-nav,
+  nav,
+  .site-nav,
+  #roster-filter-form,
+  #roster-clear,
+  #roster-print,
+  #roster-back,
+  #roster-message,
+  button,
+  input,
+  select,
+  textarea,
+  .no-print {
+    display: none !important;
+  }
+
+  /* 打印页眉：活动名称 + 打印时间 */
+  .print-only,
+  #print-time {
+    display: block !important;
+  }
+
+  .print-header {
+    display: block !important;
+    margin-bottom: 12pt;
+    padding-bottom: 8pt;
+    border-bottom: 1pt solid var(--border-subtle, #e2e8f0);
+  }
+
+  #print-activity-name {
+    display: block;
+    font-size: 16pt;
+    font-weight: 600;
+    line-height: 1.3;
+    margin: 0 0 4pt 0;
+    color: var(--text-primary, #0f172a);
+    text-wrap: balance;
+  }
+
+  #print-time {
+    display: block !important;
+    font-size: 10pt;
+    color: var(--text-secondary, #475569);
+    font-variant-numeric: tabular-nums;
+    margin: 0;
+  }
+
+  /* 活动摘要区在打印时保持简洁 */
+  #roster-title {
+    display: block;
+    font-size: 14pt;
+    margin: 0 0 6pt 0;
+  }
+
+  #roster-meta {
+    display: block;
+    font-size: 10pt;
+    color: var(--text-secondary, #475569);
+    margin: 0 0 10pt 0;
+  }
+
+  /* 名单表格：打印时使用发丝边框，禁止跨页裁切表头 */
+  #roster-table,
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 11pt;
+  }
+
+  #roster-table thead,
+  table thead {
+    display: table-header-group;
+  }
+
+  #roster-table th,
+  #roster-table td,
+  table th,
+  table td {
+    border: 0.5pt solid var(--border-subtle, #e2e8f0);
+    padding: 4pt 6pt;
+    text-align: left;
+    vertical-align: top;
+    color: var(--text-primary, #0f172a);
+  }
+
+  #roster-table th,
+  table th {
+    background: var(--bg-subtle, #f1f5f9) !important;
+    font-weight: 500;
+    font-size: 10pt;
+    color: var(--text-secondary, #475569);
+  }
+
+  /* 时间列等数值列使用等宽数字 */
+  #roster-list td.time-col,
+  #roster-table td:nth-child(3),
+  #roster-table th:nth-child(3) {
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* 防止单行内容被分页截断 */
+  #roster-list tr,
+  #roster-table tr {
+    page-break-inside: avoid;
+    break-inside: avoid;
+  }
+
+  /* 空名单说明在打印时可见，且保持可读对比度 */
+  #roster-empty {
+    display: block !important;
+    margin-top: 10pt;
+    padding: 12pt;
+    border: 0.5pt dashed var(--border-subtle, #e2e8f0);
+    border-radius: 6pt;
+    font-size: 11pt;
+    color: var(--text-secondary, #475569);
+    text-align: center;
+  }
+
+  /* 加载态与错误态不进入打印输出 */
+  [data-state='loading'],
+  [hidden] {
+    display: none !important;
+  }
+
+  /* 打印时取消所有阴影与动效，避免多余墨迹 */
+  * {
+    box-shadow: none !important;
+    text-shadow: none !important;
+    animation: none !important;
+    transition: none !important;
+  }
+
+  a[href]::after {
+    content: '';
+  }
+}
+
+/* 无障碍：用户偏好减弱动态时禁用过渡 */
+@media (prefers-reduced-motion: reduce) {
+  .print-only,
+  #print-time {
+    animation: none !important;
+    transition-duration: 0.01ms !important;
+  }
+}

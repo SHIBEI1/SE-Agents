@@ -1,0 +1,55 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>活动汇总详情 · 校园社团活动管理平台</title>
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <header class="app-header">
+    <nav id="app-nav" class="app-nav" aria-label="主导航">
+      <a id="nav-home" href="/">首页</a>
+      <a id="nav-student-activities" href="/activities">活动列表</a>
+      <a id="nav-leader-activities" href="/leader/activities">我的活动</a>
+      <a id="nav-admin-activities" href="/admin/activities">汇总</a>
+      <a id="nav-login" href="/login">登录 / 注册</a>
+      <button id="nav-logout" type="button" class="btn btn-secondary" hidden>退出登录</button>
+    </nav>
+  </header>
+
+  <main class="container">
+    <section class="card">
+      <div class="section-head">
+        <h1 id="admin-detail-heading" class="text-hero">活动汇总详情</h1>
+        <p class="badge badge-readonly">管理员只读视图</p>
+      </div>
+      <p class="hint">本页面仅可查看，不支持编辑、发布、报名或删除操作。</p>
+      <p>
+        <a id="admin-back" class="btn btn-secondary" href="/admin/activities">返回汇总列表</a>
+      </p>
+    </section>
+
+    <div id="admin-message" class="alert" role="status" aria-live="polite" hidden></div>
+
+    <section class="card" aria-labelledby="admin-detail-info-heading">
+      <h2 id="admin-detail-info-heading" class="text-section">活动信息</h2>
+      <div id="admin-detail" class="detail-grid">
+        <p class="empty">加载中…</p>
+      </div>
+    </section>
+
+    <section class="card" aria-labelledby="admin-registrations-heading">
+      <h2 id="admin-registrations-heading" class="text-section">报名学生摘要</h2>
+      <p id="admin-registration-total" class="meta"></p>
+      <div id="admin-registrations" class="table-wrap">
+        <p class="empty">加载中…</p>
+      </div>
+    </section>
+  </main>
+
+  <script src="/static/api.js"></script>
+  <script src="/static/nav.js"></script>
+  <script src="/static/admin.js"></script>
+</body>
+</html>

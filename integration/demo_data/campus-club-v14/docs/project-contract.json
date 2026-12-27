@@ -1,0 +1,568 @@
+{
+  "contracts": {
+    "runtime": {
+      "backend": "Python 3.11 标准库（http.server、sqlite3、unittest）",
+      "entry": "app.py",
+      "port": 8000,
+      "env": [
+        "HOST",
+        "PORT",
+        "DB_PATH",
+        "SESSION_TTL_HOURS"
+      ],
+      "static": "/static/ 下由 app.py 映射到 static/ 目录",
+      "session": "HttpOnly; SameSite=Lax; session_id Cookie；服务端 sessions 表校验，过期返回 401"
+    },
+    "api": {
+      "prefix": "/api",
+      "envelope": "成功 {\"ok\":true,\"data\":...}；失败 {\"ok\":false,\"error\":{\"code\":\"...\",\"message\":\"...\",\"fields\":{...}}}",
+      "auth": [
+        {
+          "method": "POST",
+          "path": "/api/register",
+          "role": "guest",
+          "body": [
+            "username",
+            "password",
+            "role",
+            "display_name"
+          ],
+          "ok": "201 data={user_id,username,role,display_name}"
+        },
+        {
+          "method": "POST",
+          "path": "/api/login",
+          "role": "guest",
+          "body": [
+            "username",
+            "password"
+          ],
+          "ok": "200 data={user_id,username,role,display_name} + Set-Cookie session_id"
+        },
+        {
+          "method": "POST",
+          "path": "/api/logout",
+          "role": "auth",
+          "ok": "200 清除会话与 Cookie"
+        },
+        {
+          "method": "GET",
+          "path": "/api/me",
+          "role": "auth",
+          "ok": "200 data={user_id,username,role,display_name}"
+        }
+      ],
+      "activities": [
+        {
+          "method": "POST",
+          "path": "/api/activities",
+          "role": "club_leader",
+          "body": [
+            "title",
+            "starts_at",
+            "location",
+            "description"
+          ],
+          "ok": "201 data=activity status=draft"
+        },
+        {
+          "method": "GET",
+          "path": "/api/activities/mine",
+          "role": "club_leader",
+          "ok": "200 data=[activity]"
+        },
+        {
+          "method": "PUT",
+          "path": "/api/activities/{id}",
+          "role": "club_leader owner",
+          "body": [
+            "title",
+            "starts_at",
+            "location",
+            "description"
+          ],
+          "ok": "200 data=activity",
+          "errors": "403/404/422"
+        },
+        {
+          "method": "POST",
+          "path": "/api/activities/{id}/publish",
+          "role": "club_leader owner",
+          "ok": "200 data=activity status=published",
+          "errors": "403/404"
+        },
+        {
+          "method": "GET",
+          "path": "/api/activities/published",
+          "role": "student/any auth",
+          "ok": "200 data=[{id,title,starts_at,location,description}]"
+        }
+      ],
+      "registrations": [
+        {
+          "method": "POST",
+          "path": "/api/activities/{id}/registrations",
+          "role": "student",
+          "ok": "201 data={activity_id,student_id,status:'registered',registered_at}",
+          "errors": "401/403/404/409/422/503"
+        },
+        {
+          "method": "GET",
+          "path": "/api/me/registrations",
+          "role": "student",
+          "ok": "200 data=[{activity_id,title,status,registered_at}]"
+        }
+      ],
+      "roster": [
+        {
+          "method": "GET",
+          "path": "/api/activities/{id}/registrations?q=",
+          "role": "club_leader owner",
+          "ok": "200 data={activity:{id,title},total,items:[{student_id,username,display_name,registered_at}]}",
+          "errors": "401/403/404"
+        },
+        {
+          "method": "GET",
+          "path": "/activities/{id}/roster/print?q=",
+          "role": "club_leader owner",
+          "ok": "200 HTML 打印页",
+          "errors": "302 -> /login 未登录；403 无权；404"
+        }
+      ],
+      "admin": [
+        {
+          "method": "GET",
+          "path": "/api/admin/activities",
+          "role": "admin",
+          "ok": "200 data=[{id,title,owner_username,status,starts_at,registration_count}]"
+        },
+        {
+          "method": "GET",
+          "path": "/api/admin/activities/{id}",
+          "role": "admin",
+          "ok": "200 data={activity,registration_count,registrations:[{student_id,username,display_name,registered_at}]}",
+          "errors": "401/403/404"
+        }
+      ],
+      "errors": {
+        "401": "UNAUTHENTICATED",
+        "403": "FORBIDDEN",
+        "404": "NOT_FOUND",
+        "409": "CONFLICT（用户名已存在/已报名）",
+        "422": "VALIDATION_ERROR + fields",
+        "400": "BAD_REQUEST",
+        "503": "写锁重试耗尽"
+      }
+    },
+    "pages": [
+      {
+        "route": "GET /",
+        "render": "静态 HTML 骨架 + 原生 JS fetch('/api/...')",
+        "dom": [
+          "#app-nav",
+          "#link-login",
+          "#link-activities",
+          "#link-leader",
+          "#link-admin",
+          "#link-logout"
+        ],
+        "api": [
+          "GET /api/me"
+        ],
+        "note": "首页显示三类角色入口与后台入口链接；未登录显示注册/登录入口"
+      },
+      {
+        "route": "GET /login",
+        "render": "静态 HTML + static/login.js",
+        "dom": [
+          "#login-form",
+          "#register-form",
+          "#login-username",
+          "#login-password",
+          "#login-error",
+          "#register-username",
+          "#register-password",
+          "#register-display-name",
+          "#register-role",
+          "#register-error"
+        ],
+        "api": [
+          "POST /api/login",
+          "POST /api/register",
+          "GET /api/me"
+        ]
+      },
+      {
+        "route": "GET /activities",
+        "render": "静态 HTML + static/student.js",
+        "dom": [
+          "#activity-list",
+          "#student-message",
+          "#my-registrations"
+        ],
+        "api": [
+          "GET /api/activities/published",
+          "POST /api/activities/{id}/registrations",
+          "GET /api/me/registrations"
+        ]
+      },
+      {
+        "route": "GET /leader/activities",
+        "render": "静态 HTML + static/leader.js",
+        "dom": [
+          "#leader-activity-list",
+          "#activity-form",
+          "#activity-id",
+          "#activity-title",
+          "#activity-starts-at",
+          "#activity-location",
+          "#activity-description",
+          "#activity-error",
+          "#leader-message"
+        ],
+        "api": [
+          "GET /api/activities/mine",
+          "POST /api/activities",
+          "PUT /api/activities/{id}",
+          "POST /api/activities/{id}/publish"
+        ]
+      },
+      {
+        "route": "GET /leader/activities/{id}",
+        "render": "静态 HTML + static/leader.js",
+        "dom": [
+          "#leader-activity-list",
+          "#activity-form",
+          "#activity-id",
+          "#activity-title",
+          "#activity-starts-at",
+          "#activity-location",
+          "#activity-description",
+          "#activity-error",
+          "#leader-message"
+        ],
+        "note": "直达编辑页；管理员/学生访问由服务端 403 或重定向，页面不渲染表单"
+      },
+      {
+        "route": "GET /leader/activities/{id}/roster",
+        "render": "静态 HTML + static/roster.js + static/roster_print.css",
+        "dom": [
+          "#roster-title",
+          "#roster-filter",
+          "#roster-clear",
+          "#roster-print",
+          "#roster-list",
+          "#roster-empty",
+          "#roster-message",
+          "#print-time"
+        ],
+        "api": [
+          "GET /api/activities/{id}/registrations?q="
+        ]
+      },
+      {
+        "route": "GET /activities/{id}/roster/print",
+        "render": "服务端输出只读 HTML 打印页（含活动名称、当前名单、打印时间）",
+        "api": []
+      },
+      {
+        "route": "GET /admin/activities",
+        "render": "静态 HTML + static/admin.js",
+        "dom": [
+          "#admin-summary-list",
+          "#admin-message",
+          "#admin-empty"
+        ],
+        "api": [
+          "GET /api/admin/activities"
+        ]
+      },
+      {
+        "route": "GET /admin/activities/{id}",
+        "render": "静态 HTML + static/admin.js",
+        "dom": [
+          "#admin-detail",
+          "#admin-registrations",
+          "#admin-message"
+        ],
+        "api": [
+          "GET /api/admin/activities/{id}"
+        ]
+      },
+      {
+        "route": "GET /admin",
+        "render": "302 跳转 /admin/activities（未登录则页面内呈现登录入口或跳转 /login）"
+      }
+    ],
+    "dom_mapping": {
+      "#activity-list": "渲染 activities[].title/starts_at/location/description 并以 data-id 绑定报名按钮",
+      "#my-registrations": "渲染 data[].title/status",
+      "#leader-activity-list": "渲染 data[].id/title/status；草稿/已发布用 Badge",
+      "#activity-form": "提交 JSON 字段 title/starts_at/location/description；422 时把 error.fields 逐条渲染到 #activity-error",
+      "#roster-list": "渲染 items[].username/display_name/registered_at；空时显示 #roster-empty",
+      "#roster-filter": "input 事件调用 GET /api/activities/{id}/registrations?q=，清空按钮恢复全部；打印时按当前筛选结果渲染 #print-time 为 YYYY-MM-DD HH:mm",
+      "#admin-summary-list": "渲染 activities[].title/owner_username/status/starts_at/registration_count，只读无操作按钮",
+      "#admin-registrations": "渲染 registrations[].username/display_name/registered_at"
+    },
+    "frontend_conventions": [
+      "静态 HTML 骨架 + 原生 JS，不使用 Jinja2 模板控制语法",
+      "所有页面导航由 static/nav.js 根据 GET /api/me 的角色渲染，仅展示角色允许入口",
+      "未登录访问受保护页面由服务端 302 跳转 /login；JSON 接口由服务端返回 401",
+      "管理员访问 /leader/* 页面由服务端 403 或重定向，不渲染可编辑内容或名单数据",
+      "所有 type=button 按钮绑定真实 click 逻辑或 data-action",
+      "错误统一渲染，422 必须展示 error.fields 字段明细",
+      "CSS 变量遵循 VisLexicon：--accent #2563EB、--bg-canvas #F8FAFC、--border-subtle #E2E8F0 等；含 :focus-visible 与 prefers-reduced-motion 回退"
+    ]
+  },
+  "acceptance": {
+    "runtime": "python",
+    "surface": "web",
+    "entry": "app.py",
+    "tests": [
+      "tests/test_validation.py",
+      "tests/test_registration.py",
+      "tests/test_acceptance_e2e.py",
+      "tests/test_http_pages.py"
+    ],
+    "checks": [
+      {
+        "label": "首页可访问并含三类角色与后台入口",
+        "method": "GET",
+        "path": "/",
+        "status": 200,
+        "body": null,
+        "headers": {},
+        "fields": {},
+        "capture": {},
+        "html": "admin"
+      },
+      {
+        "label": "学生页未登录访问受保护页面跳转登录",
+        "method": "GET",
+        "path": "/leader/activities",
+        "status": 302,
+        "body": null,
+        "headers": {},
+        "fields": {},
+        "capture": {},
+        "html": null
+      },
+      {
+        "label": "注册社团负责人账号",
+        "method": "POST",
+        "path": "/api/register",
+        "status": 201,
+        "body": {
+          "username": "leader_a",
+          "password": "LeaderPass123",
+          "role": "club_leader",
+          "display_name": "领导甲"
+        },
+        "headers": {},
+        "fields": {
+          "ok": true,
+          "data.role": "club_leader",
+          "data.username": "leader_a"
+        },
+        "capture": {},
+        "html": null
+      },
+      {
+        "label": "负责人登录写入会话 Cookie",
+        "method": "POST",
+        "path": "/api/login",
+        "status": 200,
+        "body": {
+          "username": "leader_a",
+          "password": "LeaderPass123"
+        },
+        "headers": {},
+        "fields": {
+          "ok": true,
+          "data.role": "club_leader",
+          "data.username": "leader_a"
+        },
+        "capture": {},
+        "html": null
+      },
+      {
+        "label": "负责人创建草稿活动",
+        "method": "POST",
+        "path": "/api/activities",
+        "status": 201,
+        "body": {
+          "title": "社团开放日",
+          "starts_at": "2026-05-01T09:00:00",
+          "location": "图书馆广场",
+          "description": "春季社团招新"
+        },
+        "headers": {},
+        "fields": {
+          "ok": true,
+          "data.status": "draft",
+          "data.title": "社团开放日"
+        },
+        "capture": {
+          "activity_id": "data.id"
+        },
+        "html": null
+      },
+      {
+        "label": "负责人编辑本人活动",
+        "method": "PUT",
+        "path": "/api/activities/{{activity_id}}",
+        "status": 200,
+        "body": {
+          "title": "社团开放日",
+          "starts_at": "2026-05-01T10:00:00",
+          "location": "图书馆广场",
+          "description": "春季社团招新（更新）"
+        },
+        "headers": {},
+        "fields": {
+          "ok": true,
+          "data.location": "图书馆广场"
+        },
+        "capture": {},
+        "html": null
+      },
+      {
+        "label": "负责人发布活动",
+        "method": "POST",
+        "path": "/api/activities/{{activity_id}}/publish",
+        "status": 200,
+        "body": null,
+        "headers": {},
+        "fields": {
+          "ok": true,
+          "data.status": "published"
+        },
+        "capture": {},
+        "html": null
+      },
+      {
+        "label": "学生注册并登录",
+        "method": "POST",
+        "path": "/api/register",
+        "status": 201,
+        "body": {
+          "username": "student_a",
+          "password": "StudentPass123",
+          "role": "student",
+          "display_name": "学生甲"
+        },
+        "headers": {},
+        "fields": {
+          "ok": true,
+          "data.role": "student"
+        },
+        "capture": {},
+        "html": null
+      },
+      {
+        "label": "学生登录后报名已发布活动",
+        "method": "POST",
+        "path": "/api/activities/{{activity_id}}/registrations",
+        "status": 201,
+        "body": null,
+        "headers": {},
+        "fields": {
+          "ok": true,
+          "data.status": "registered",
+          "data.activity_id": "{{activity_id}}"
+        },
+        "capture": {},
+        "html": null
+      },
+      {
+        "label": "学生重复报名被 409 拒绝且不新增",
+        "method": "POST",
+        "path": "/api/activities/{{activity_id}}/registrations",
+        "status": 409,
+        "body": null,
+        "headers": {},
+        "fields": {
+          "ok": false
+        },
+        "capture": {},
+        "html": null
+      },
+      {
+        "label": "负责人查看本人活动名单并筛选",
+        "method": "GET",
+        "path": "/api/activities/{{activity_id}}/registrations?q=student_a",
+        "status": 200,
+        "body": null,
+        "headers": {},
+        "fields": {
+          "ok": true,
+          "data.total": 1,
+          "data.items.0.username": "student_a"
+        },
+        "capture": {},
+        "html": null
+      },
+      {
+        "label": "负责人名单打印页包含活动名称与当前名单",
+        "method": "GET",
+        "path": "/activities/{{activity_id}}/roster/print?q=student_a",
+        "status": 200,
+        "body": null,
+        "headers": {},
+        "fields": {},
+        "capture": {},
+        "html": "社团开放日"
+      },
+      {
+        "label": "管理员登录并只读查看汇总",
+        "method": "POST",
+        "path": "/api/login",
+        "status": 200,
+        "body": {
+          "username": "admin",
+          "password": "AdminPass123"
+        },
+        "headers": {},
+        "fields": {
+          "ok": true,
+          "data.role": "admin"
+        },
+        "capture": {},
+        "html": null
+      },
+      {
+        "label": "管理员查看全部活动与报名人数",
+        "method": "GET",
+        "path": "/api/admin/activities",
+        "status": 200,
+        "body": null,
+        "headers": {},
+        "fields": {
+          "ok": true
+        },
+        "capture": {},
+        "html": null
+      },
+      {
+        "label": "管理员调用创建活动写接口被统一 403 拒绝",
+        "method": "POST",
+        "path": "/api/activities",
+        "status": 403,
+        "body": {
+          "title": "越权活动",
+          "starts_at": "2026-06-01T09:00:00",
+          "location": "操场",
+          "description": "不应创建"
+        },
+        "headers": {},
+        "fields": {
+          "ok": false
+        },
+        "capture": {},
+        "html": null
+      }
+    ]
+  },
+  "startup_command": "python3 ./app.py",
+  "user_decisions": []
+}

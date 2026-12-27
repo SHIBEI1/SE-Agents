@@ -1,0 +1,87 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>校园社团活动管理平台</title>
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="/">校园社团活动管理平台</a>
+      <nav id="app-nav" class="app-nav" aria-label="主导航">
+        <a id="link-login" class="nav-link" href="/login">注册 / 登录</a>
+        <a id="link-activities" class="nav-link" href="/activities" hidden>活动报名</a>
+        <a id="link-leader" class="nav-link" href="/leader/activities" hidden>活动管理</a>
+        <a id="link-admin" class="nav-link" href="/admin/activities" hidden>活动汇总</a>
+        <span id="nav-user" class="nav-user" hidden></span>
+        <button id="link-logout" class="btn btn-secondary" type="button" hidden>退出登录</button>
+      </nav>
+    </div>
+  </header>
+
+  <main class="container main-content">
+    <section class="hero">
+      <h1 class="page-title">校园社团活动管理平台</h1>
+      <p class="page-lead">面向学生、社团负责人与学校管理员的首版协同平台：活动创建与发布、学生报名、负责人名单筛选与浏览器打印、管理员只读汇总。</p>
+      <div id="hero-actions" class="hero-actions">
+        <a class="btn btn-primary" href="/login">注册 / 登录</a>
+        <a class="btn btn-secondary" href="/activities">浏览活动</a>
+      </div>
+    </section>
+
+    <section id="role-section" class="section">
+      <h2 class="section-title">按角色进入</h2>
+      <p id="role-hint" class="page-hint">请先登录，系统会依据账号角色展示可用入口。</p>
+      <div class="card-grid">
+        <article class="card">
+          <h3 class="card-title">学生</h3>
+          <p class="card-text">浏览已发布活动并提交报名，查看我的报名记录。</p>
+          <div class="card-actions">
+            <a class="btn btn-secondary" href="/activities">进入活动报名</a>
+          </div>
+        </article>
+        <article class="card">
+          <h3 class="card-title">社团负责人</h3>
+          <p class="card-text">创建草稿、编辑并发布本人活动，查看与筛选报名名单并打印。</p>
+          <div class="card-actions">
+            <a class="btn btn-secondary" href="/leader/activities">进入活动管理</a>
+          </div>
+        </article>
+        <article class="card">
+          <h3 class="card-title">学校管理员</h3>
+          <p class="card-text">只读查看全部活动与报名人数汇总，不提供任何修改入口。</p>
+          <div class="card-actions">
+            <a class="btn btn-secondary" href="/admin/activities">进入活动汇总</a>
+          </div>
+        </article>
+      </div>
+    </section>
+
+    <section id="backend-section" class="section">
+      <h2 class="section-title">后台入口</h2>
+      <p class="page-hint">后台为只读汇总入口，仅管理员可访问；其他角色访问由服务端拒绝。</p>
+      <div class="card">
+        <p class="card-text">管理员活动与报名汇总：查看全部活动及每个活动的报名人数。</p>
+        <div class="card-actions">
+          <a class="btn btn-secondary" href="/admin/activities">打开活动汇总</a>
+        </div>
+      </div>
+    </section>
+
+    <section id="status-section" class="section">
+      <div id="index-message" class="alert alert-error" role="alert" hidden></div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container">
+      <p class="footer-text">首版范围：本地账号登录、活动草稿与发布、学生报名、负责人名单筛选与浏览器打印、管理员只读汇总。</p>
+    </div>
+  </footer>
+
+  <script src="/static/api.js"></script>
+  <script src="/static/nav.js"></script>
+</body>
+</html>

@@ -36,7 +36,7 @@ testpaths = ["tests", "assignment-2/tests"]
 [tool.ruff]
 target-version = "py311"
 line-length = 100
-extend-exclude = [".bootstrap", ".cache", ".python", "data"]
+extend-exclude = [".bootstrap", ".cache", ".python", "data", "integration/demo_data/campus-club-v14"]
 
 [tool.ruff.lint]
 select = ["E4", "E7", "E9", "F", "I", "C901"]

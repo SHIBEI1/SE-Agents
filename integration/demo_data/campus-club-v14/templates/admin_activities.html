@@ -1,0 +1,67 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>管理员 · 活动与报名汇总</title>
+<link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+<header class="site-header">
+  <div class="container header-inner">
+    <a class="brand" href="/">校园社团活动平台</a>
+    <nav id="app-nav" class="app-nav" aria-label="主导航"></nav>
+  </div>
+</header>
+
+<main class="container page">
+  <section class="page-head">
+    <h1>活动与报名汇总</h1>
+    <span class="badge badge-readonly">只读视图</span>
+    <p class="page-hint">本页仅展示全部活动及报名人数，不提供创建、编辑、发布或报名操作。</p>
+  </section>
+
+  <section class="card" aria-labelledby="admin-summary-heading">
+    <div class="card-head">
+      <h2 id="admin-summary-heading">全部活动</h2>
+    </div>
+
+    <p id="admin-message" class="message" role="status" aria-live="polite" hidden></p>
+
+    <div id="admin-empty" class="empty-state" hidden>
+      <p>暂无活动数据。</p>
+    </div>
+
+    <div class="table-wrap">
+      <table class="data-table" aria-describedby="admin-summary-heading">
+        <thead>
+          <tr>
+            <th scope="col">活动名称</th>
+            <th scope="col">负责人账号</th>
+            <th scope="col">状态</th>
+            <th scope="col">开始时间</th>
+            <th scope="col" class="num">报名人数</th>
+            <th scope="col">详情</th>
+          </tr>
+        </thead>
+        <tbody id="admin-summary-list">
+          <tr>
+            <td colspan="6" class="table-placeholder">加载中…</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+</main>
+
+<footer class="site-footer">
+  <div class="container">
+    <p class="micro">校园社团活动管理平台 · 管理员只读视图 · 不提供审核、账号维护与公告入口</p>
+  </div>
+</footer>
+
+<script src="/static/api.js"></script>
+<script src="/static/nav.js"></script>
+<script src="/static/admin.js"></script>
+</body>
+</html>

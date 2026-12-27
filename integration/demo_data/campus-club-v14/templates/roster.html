@@ -1,0 +1,71 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>报名名单 · 校园社团活动管理平台</title>
+<link rel="stylesheet" href="/static/styles.css">
+<link rel="stylesheet" href="/static/roster_print.css" media="print">
+</head>
+<body>
+<header class="site-header" id="app-nav">
+  <div class="container header-inner">
+    <span class="brand">校园社团活动管理平台</span>
+    <nav class="nav-links" aria-label="主导航">
+      <a href="/" id="nav-home">首页</a>
+      <a href="/leader/activities" id="nav-leader-activities">我的活动</a>
+      <a href="/activities" id="nav-student-activities">活动列表</a>
+      <a href="/login" id="nav-login">登录</a>
+      <button type="button" id="nav-logout" class="btn btn-secondary btn-sm" hidden>退出登录</button>
+    </nav>
+  </div>
+</header>
+
+<main class="container page-main">
+  <div class="page-head">
+    <div>
+      <h1 class="page-title" id="roster-title">报名名单</h1>
+      <p class="page-sub" id="roster-meta">加载中…</p>
+    </div>
+    <p class="print-meta" id="print-time"></p>
+  </div>
+
+  <section class="card" aria-labelledby="roster-filter-heading">
+    <h2 class="section-title" id="roster-filter-heading">筛选与操作</h2>
+    <form class="filter-bar" id="roster-filter-form" action="" method="GET">
+      <div class="field">
+        <label for="roster-filter">按账号或姓名筛选</label>
+        <input type="search" id="roster-filter" name="q" placeholder="输入学生账号或姓名关键词（可留空显示全部）" autocomplete="off" maxlength="64">
+      </div>
+      <div class="filter-actions">
+        <button type="button" id="roster-clear" class="btn btn-secondary" data-action="clear">清空筛选</button>
+        <button type="button" id="roster-print" class="btn btn-primary" data-action="print">打印名单</button>
+        <a class="btn btn-secondary" id="roster-back" href="/leader/activities">返回我的活动</a>
+      </div>
+    </form>
+    <p class="hint">筛选后打印，打印内容与当前可见名单一致；打印按钮仅在支持浏览器打印的环境显示。</p>
+    <div class="alert alert-danger" id="roster-message" role="alert" hidden></div>
+  </section>
+
+  <section class="card" aria-labelledby="roster-list-heading">
+    <h2 class="section-title" id="roster-list-heading">报名学生</h2>
+    <p class="print-activity-name" id="print-activity-name"></p>
+    <table class="data-table" id="roster-table">
+      <thead>
+        <tr>
+          <th scope="col">账号</th>
+          <th scope="col">姓名</th>
+          <th scope="col" class="num">报名时间</th>
+        </tr>
+      </thead>
+      <tbody id="roster-list"></tbody>
+    </table>
+    <p class="empty-state" id="roster-empty" hidden>暂无报名记录。</p>
+  </section>
+</main>
+
+<script src="/static/api.js"></script>
+<script src="/static/nav.js"></script>
+<script src="/static/roster.js"></script>
+</body>
+</html>
