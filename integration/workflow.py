@@ -45,6 +45,11 @@ from assignment3.technical import build_report, context
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Overwrite, interrupt
 
+from integration.design_system import (
+    compact_visual_context,
+    default_vislexicon_system,
+    render_design_md,
+)
 from integration.human import validate_answer
 from integration.models import ModelError, ModelInvalidOutput, ModelRunner
 from integration.planning import (
@@ -1770,11 +1775,17 @@ class Workshop:
                     approved, self.model.config, {"name": build.source_name}, []
                 )
                 engineering_context = None
+                design_md = None
                 if board.engineering and board.engineering.design and board.engineering.plan:
                     report += "\n" + export_design_spec(
                         board.engineering.design, confirmed=True, deliberation=board.deliberation,
                     ) + "\n" + export_plan(board.engineering)
                     design = board.engineering.design
+                    visual_system = design.visual_system or (
+                        default_vislexicon_system(design.title) if design.pages else None
+                    )
+                    if visual_system is not None:
+                        design_md = render_design_md(design.title, visual_system, design.pages)
                     engineering_context = {
                         "modules": [m.model_dump(include={"id", "name", "responsibility", "requirement_ids"})
                                     for m in design.modules],
@@ -1782,6 +1793,7 @@ class Workshop:
                                        for i in design.interfaces],
                         "entities": [e.model_dump(include={"id", "name", "module_id", "fields"})
                                      for e in design.entities],
+                        "pages": [p.model_dump() for p in design.pages],
                         "tasks": [
                             {
                                 "id": t.id, "title": t.title, "kind": t.kind,
@@ -1793,6 +1805,8 @@ class Workshop:
                             for t in board.engineering.plan.tasks
                         ],
                     }
+                    if visual_system is not None:
+                        engineering_context["visual_system"] = compact_visual_context(visual_system)
                 files, notes, contract, acceptance = generate_files(
                     self.model, board.idea, report, verify_locally=build.verify_locally,
                     decisions=decisions, decide=decide, engineering_context=engineering_context,
@@ -1800,7 +1814,8 @@ class Workshop:
                 self.store.set_stage(run_id, "project_build")
                 self.store.check_cancel(run_id)
                 result = write_project(
-                    build, run_id, files, notes, report, contract=contract, acceptance=acceptance
+                    build, run_id, files, notes, report, contract=contract, acceptance=acceptance,
+                    design_md=design_md,
                 )
             self.store.set_stage(run_id, "project_build")
             self.store.activity(

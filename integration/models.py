@@ -61,7 +61,7 @@ def _retry_after_seconds(exc: APIConnectionError | APIStatusError, net_retry: in
                     return min(delay, 15.0)
             except (TypeError, ValueError):
                 pass
-    return min(2.0 * (2 ** net_retry), 10.0)
+    return min(2.0 * (2 ** net_retry), 12.0)
 
 
 def repeated_truncation(diagnostics: list[str | None]) -> bool:
@@ -329,6 +329,8 @@ class ModelRunner:
             raise ModelOutputTruncated(f"{task_label}的输出被截断。")
         first_attempt = 0 if repairable_stage and self.resuming else len(previous)
         attempt_limit = 3
+        if phase == "project_plan":
+            attempt_limit = 4
         if self.config.uses_funnel:
             # A process restart cannot buy three more attempts on identical invalid output.
             first_attempt = sum(row["status"] == "invalid_output" for row in previous)
@@ -355,9 +357,9 @@ class ModelRunner:
         if local:
             output_limit = min(output_limit, 2048)
         if phase == "plan_review":
-            output_limit = min(output_limit, 2048)
-        if phase == "project_patch":
             output_limit = min(output_limit, 3072)
+        if phase == "project_patch":
+            output_limit = min(output_limit, 4096)
         if phase == "project_test_outline":
             output_limit = min(output_limit, 4096)
         elif phase == "project_test_case":
@@ -368,7 +370,7 @@ class ModelRunner:
             raise ModelInvalidOutput(f"{task_label}已停止重复校验：{last_diagnostic}")
         attempt = first_attempt
         net_retries = 0
-        max_net_retries = 2
+        max_net_retries = 3
         while attempt < attempt_limit:
             limit = self.config.max_context_tokens
             request_payload = payload

@@ -4,6 +4,7 @@ import ast
 import ctypes
 import errno
 import hashlib
+import http.client
 import json
 import keyword
 import os
@@ -23,19 +24,27 @@ from contextlib import ExitStack, suppress
 from html.parser import HTMLParser
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Literal
+from urllib.parse import quote
 
-from pydantic import ConfigDict, Field, JsonValue, field_validator
+from pydantic import ConfigDict, Field, JsonValue, field_validator, model_validator
 
 from assignment3.acceptance import (
     STARTUP_MARKER,
     RuntimeAcceptance,
+    run_single_python_test,
     validate_runtime_plan,
     verify_project,
 )
 from assignment3.contracts_check import build_interface_index, check_cross_file_contracts
 from integration import prompts
 from integration.context_budget import ContextBudgetExceeded, estimate_tokens
-from integration.models import BuildModelTimeout, ModelError, ModelOutputTruncated, ModelRunner
+from integration.models import (
+    BuildModelTimeout,
+    ModelError,
+    ModelInvalidOutput,
+    ModelOutputTruncated,
+    ModelRunner,
+)
 from integration.schemas import (
     DesignQuestion,
     ProjectAcceptance,
@@ -48,13 +57,18 @@ from integration.schemas import (
 )
 from integration.secret_guard import redact_secrets
 from integration.storage import BudgetLimit
-from integration.windows_io import is_reparse_point, publish_windows_directory
+from integration.windows_io import (
+    ProcessTreeGuard,
+    is_reparse_point,
+    publish_windows_directory,
+)
 
 MARKER = ".se-agents-build.json"
 DESIGN = "docs/approved-design.md"
+DESIGN_SYSTEM = "docs/DESIGN.md"
 CHECKS = "docs/build-checks.md"
 CONTRACTS = "docs/project-contract.json"
-RESERVED = {MARKER, DESIGN, CHECKS, CONTRACTS}
+RESERVED = {MARKER, DESIGN, DESIGN_SYSTEM, CHECKS, CONTRACTS}
 FILE_LIMIT = 40_000
 PROJECT_LIMIT = 600_000
 MARKER_LIMIT = 120_000
@@ -322,6 +336,13 @@ class Finding(Record):
 class Review(Record):
     findings: list[Finding] = Field(max_length=5)
 
+    @model_validator(mode="before")
+    @classmethod
+    def ignore_null_choice_when_disallowed(cls, value):
+        if cls is Review and isinstance(value, dict) and value.get("choice") is None:
+            return {k: v for k, v in value.items() if k != "choice"}
+        return value
+
 
 class ReviewChoice(DesignQuestion):
     paths: list[Text] = Field(min_length=1, max_length=8)
@@ -360,16 +381,21 @@ def check_path(raw: str) -> None:
 
 
 def validate_plan(plan: Plan) -> None:
+    errors: list[str] = []
     seen: set[str] = set()
     previous_paths: set[str] = set()
     for entry in plan.files:
         path = entry.path
-        check_path(path)
+        try:
+            check_path(path)
+        except ValueError as exc:
+            errors.append(str(exc))
+            continue
         if path.endswith(".py"):
             parts = PurePosixPath(path).with_suffix("").parts
             bad_kw = [part for part in parts if keyword.iskeyword(part)]
             if bad_kw:
-                raise ValueError(
+                errors.append(
                     f"{path} 的 Python 模块/包名使用了保留关键字（{'、'.join(bad_kw)}），"
                     "无法通过 import 导入，请改名（例如用 importer/imports 替代 import）。"
                 )
@@ -382,17 +408,33 @@ def validate_plan(plan: Plan) -> None:
                 for previous in seen | RESERVED
             )
         ):
-            raise ValueError(f"文件路径重复、冲突或为保留路径：{path}")
+            errors.append(f"文件路径重复、冲突或为保留路径：{path}")
         if not set(entry.dependencies).issubset(previous_paths):
-            raise ValueError(f"{path} 的依赖须引用已经列出的文件。")
+            errors.append(f"{path} 的依赖须引用已经列出的文件。")
         seen.add(normalized)
         previous_paths.add(path)
     if "README.md" not in previous_paths:
-        raise ValueError("文件计划缺少 README.md。")
+        errors.append("文件计划缺少 README.md。")
+    # 若顶层 <name>.py 与同名目录 <name>/ 同时存在且缺少 <name>/__init__.py，
+    # Python 导入 <name>.* 时会被 <name>.py 遮蔽，必报 "'<name>' is not a package"。
+    top_py_stems = {
+        path[:-3] for path in previous_paths
+        if "/" not in path and path.endswith(".py")
+    }
+    for stem in sorted(top_py_stems):
+        if any(p.startswith(stem + "/") for p in previous_paths) and f"{stem}/__init__.py" not in previous_paths:
+            errors.append(
+                f"文件计划同时包含 {stem}.py 与目录 {stem}/，但缺少 {stem}/__init__.py，"
+                f"会导致导入 {stem}.* 时报错 '{stem}' is not a package。"
+                f"请将入口改名为 main.py/server.py，或将包目录改名为 {stem}_pkg/ 并补齐 __init__.py。"
+            )
     if plan.acceptance:
         if plan.acceptance.runtime == "node" and plan.acceptance.surface != "static" and "package.json" not in previous_paths:
-            raise ValueError("Node.js 验收需要 package.json。")
-        validate_runtime_plan(plan.acceptance, previous_paths)
+            errors.append("Node.js 验收需要 package.json。")
+        try:
+            validate_runtime_plan(plan.acceptance, previous_paths)
+        except ValueError as exc:
+            errors.append(str(exc))
     if not any(
         (
             path.startswith(("tests/", "test/"))
@@ -402,7 +444,9 @@ def validate_plan(plan: Plan) -> None:
         and PurePosixPath(path).suffix not in {"", ".md", ".txt", ".json", ".toml", ".yaml", ".yml"}
         for path in seen
     ):
-        raise ValueError("文件计划须包含可执行的自动化测试源文件。")
+        errors.append("文件计划须包含可执行的自动化测试源文件。")
+    if errors:
+        raise ValueError("；".join(dict.fromkeys(errors)))
 
 
 def validate_source(path: str, source: SourceFile) -> None:
@@ -494,7 +538,8 @@ def file_context(report: str) -> str:
         return report
     sections = re.split(r"(?m)(?=^## )", report)
     headings = ("详细需求与验收标准", "接口与集成契约", "安全、并发与故障处理", "设计修订与复核",
-                "约束", "目标、角色与版本范围", "数据模型与状态流转", "接口契约", "首版范围与人工决策")
+                "约束", "目标、角色与版本范围", "数据模型与状态流转", "接口契约", "首版范围与人工决策",
+                "前端页面与交互契约")
     selected = [part for part in sections if part.split("\n", 1)[0].removeprefix("## ").strip() in headings]
     if not all(any(s.startswith("## " + key + "\n") for s in selected) for key in headings[:3]):
         return report
@@ -503,6 +548,56 @@ def file_context(report: str) -> str:
 
 class CombinedReview(InitialReview):
     findings: list[Finding]
+
+
+def _is_frontend_path(path: str) -> bool:
+    p = PurePosixPath(path.lower())
+    return p.suffix in {".html", ".htm", ".css", ".js", ".mjs", ".cjs"} or bool(
+        set(p.parts) & {"static", "templates", "public", "frontend"}
+    )
+
+
+def _is_test_path(path: str, acceptance: RuntimeAcceptance | None = None) -> bool:
+    if acceptance and path in acceptance.tests:
+        return True
+    p = PurePosixPath(path.lower())
+    return bool(
+        set(p.parts[:-1]) & {"tests", "test", "__tests__", "spec"}
+        or ".test." in p.name
+        or p.name.startswith("test_")
+    )
+
+
+def _review_source_subset(
+    file_map: dict[str, str],
+    acceptance: RuntimeAcceptance | None,
+    *,
+    exclude_tests: bool,
+) -> dict[str, str]:
+    """裁剪大体积测试样板与纯样式正文，避免静态审查被测试代码撑爆上下文。"""
+    if not exclude_tests:
+        return file_map
+    subset = {}
+    for path, content in file_map.items():
+        if _is_test_path(path, acceptance):
+            continue
+        if path.lower().endswith(".css") and len(content) > 2000:
+            continue
+        subset[path] = content
+    return subset or file_map
+
+
+def _split_review_groups(names: list[str]) -> tuple[list[str], list[str]]:
+    """优先按后端逻辑与前端页面语义分层切分，避免把前后端接口按列表下标生硬截断。"""
+    frontend = [name for name in names if _is_frontend_path(name)]
+    backend = [name for name in names if not _is_frontend_path(name)]
+    if frontend and backend:
+        return backend, frontend
+    middle = len(names) // 2
+    return names[:middle], names[middle:]
+
+
+_UNPROVIDED_BATCH_RE = re.compile(r"本批未提供|未提供(?:该文件)?(?:正文|源码)|不在本批|其他批次未提供")
 
 
 def review_sources(model, payload, schema, validate):
@@ -517,17 +612,22 @@ def review_sources(model, payload, schema, validate):
         if len(files) < 2:
             raise
     names = list(files)
-    middle = len(names) // 2
+    index = payload.get("项目接口索引") or build_interface_index(files)
     findings = []
     choice = None
-    for group in (names[:middle], names[middle:]):
+    for group in _split_review_groups(names):
+        batch_paths = set(group)
         part = {**payload, "源码": {path: files[path] for path in group},
                 "完整文件清单": payload.get("完整文件清单", names),
-                "分批审查": "仅报告本批源码中可证实的问题，不得因其他批次未提供而判定文件缺失。"}
+                "项目接口索引": index,
+                "分批审查": "仅报告本批源码中可证实的问题，可结合项目接口索引核对跨批接口，不得因其他批次未提供而判定文件缺失。"}
         if choice:
             part["允许提出用户取舍"] = False
         result = review_sources(model, part, Review if choice else schema, validate)
-        findings.extend(result.findings)
+        findings.extend(
+            item for item in result.findings
+            if item.path in batch_paths and not _UNPROVIDED_BATCH_RE.search(item.issue)
+        )
         choice = choice or getattr(result, "choice", None)
     return CombinedReview(findings=findings, choice=choice)
 
@@ -561,45 +661,194 @@ def partition_plan_layers(files: list[PlannedFile], acceptance: RuntimeAcceptanc
             if (group := [entry for entry in files if ranks[entry.path] == n])]
 
 
-def _startup_probe(root: Path, entry_path: str, entry_body: str, env: dict[str, str]) -> str:
-    """尝试用动态空闲端口短暂拉起 Python 服务，提前暴露建表/路由/绑定异常。"""
+def _smoke_probe_paths(
+    plan: RuntimeAcceptance | object, *, include_pages: bool = False,
+) -> list[tuple[str, int]]:
+    checks = getattr(plan, "checks", None) or ()
+    candidates: list[tuple[str, int]] = []
+    for step in checks:
+        if getattr(step, "method", "GET") != "GET":
+            continue
+        path = getattr(step, "path", "") or ""
+        expected = int(getattr(step, "status", 200))
+        if not path.startswith("/") or "{{" in path:
+            continue
+        # 跳过带数字主键段的详情路径（如 /api/buildings/1），空库烟测时返回业务 404 属于正常行为。
+        if re.search(r"/\d+(?:/|$|\?)", path):
+            continue
+        if include_pages:
+            if getattr(step, "html", None) or path == "/":
+                candidates.append((path, expected))
+        else:
+            if path.startswith("/api/") and expected < 500:
+                candidates.append((path, expected))
+    # 优先探测健康检查与非 404/405 的核心接口，提前拦截静默未注册路由。
+    candidates.sort(key=lambda item: (
+        0 if "health" in item[0].lower() else (1 if item[1] not in {404, 405} else 2),
+        len(item[0]),
+    ))
+    deduped: list[tuple[str, int]] = []
+    seen_paths: set[str] = set()
+    for path, expected in candidates:
+        if path in seen_paths:
+            continue
+        seen_paths.add(path)
+        deduped.append((path, expected))
+        if len(deduped) >= 3:
+            break
+    if include_pages and not deduped and getattr(plan, "surface", None) == "web":
+        return [("/", 200)]
+    return deduped
+
+
+def _http_probe_once(port: int, path: str) -> tuple[int | None, str]:
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+    try:
+        conn.request("GET", quote(path, safe="/?=&%:+,;@!$()*~"))
+        resp = conn.getresponse()
+        body = resp.read(2048).decode("utf-8", errors="replace")
+        return resp.status, body
+    except (OSError, http.client.HTTPException) as exc:
+        return None, f"GET {path} 失败：{type(exc).__name__}: {exc}"
+    finally:
+        conn.close()
+
+
+def _startup_probe(
+    root: Path,
+    entry_path: str,
+    entry_body: str,
+    env: dict[str, str],
+    *,
+    probe_paths: Sequence[tuple[str, int]] = (),
+) -> str:
+    """尝试用动态空闲端口短暂拉起 Python 服务，并发送轻量 GET 烟测提前暴露建表/路由/解包/未注册异常。"""
     if not re.search(r'\b(?:HTTPServer|ThreadingHTTPServer|serve_forever)\b|__name__\s*==\s*["\']__main__["\']', entry_body):
         return ""
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
         port = listener.getsockname()[1]
     run_env = {**env, "PORT": str(port), "HOST": "127.0.0.1"}
-    command = [
-        sys.executable, "-I", "-S", "-X", "utf8", "-c",
-        f"import runpy,sys;sys.path.insert(0,'.');runpy.run_path({entry_path!r},run_name='__main__')",
-    ]
-    proc = subprocess.Popen(
-        command, cwd=root, env=run_env, stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding="utf8", errors="replace",
+    exc_log = root.parent / f"se-smoke-exc-{uuid.uuid4().hex[:10]}.log"
+    # 捕获被顶层 except Exception 静默吞掉转成 500 的项目内异常，定位真实故障文件与行号。
+    probe_runner = (
+        "import pathlib,runpy,sys,threading\n"
+        f"root=pathlib.Path({str(root)!r}).resolve()\n"
+        f"exc_path=pathlib.Path({str(exc_log)!r})\n"
+        "seen=[]\n"
+        "def _t(frame,event,arg):\n"
+        "    if event=='exception' and isinstance(arg[1],Exception) and len(seen)<24:\n"
+        "        p=pathlib.Path(frame.f_code.co_filename).resolve()\n"
+        "        if p.is_relative_to(root):\n"
+        "            rel=str(p.relative_to(root)).replace(chr(92),'/')\n"
+        "            line=f'  File \"<tmp>/{rel}\", line {frame.f_lineno}, in {frame.f_code.co_name}\\n    {type(arg[1]).__name__}: {str(arg[1])[:240]}\\n'\n"
+        "            if not seen or seen[-1]!=line:\n"
+        "                seen.append(line)\n"
+        "                exc_path.write_text(''.join(seen[-12:]),encoding='utf-8')\n"
+        "    return _t\n"
+        "def _start(frame,event,arg):\n"
+        "    if frame.f_code.co_filename.startswith(str(root)):\n"
+        "        frame.f_trace_lines=False\n"
+        "        return _t\n"
+        "sys.settrace(_start)\n"
+        "threading.settrace(_start)\n"
+        f"sys.path.insert(0,'.')\n"
+        f"runpy.run_path({entry_path!r},run_name='__main__')\n"
     )
-    deadline = time.monotonic() + 5.0
-    try:
-        while time.monotonic() < deadline:
-            if proc.poll() is not None:
-                _, stderr = proc.communicate(timeout=2)
-                return stderr[-2000:] or f"入口启动后立即退出（exit {proc.returncode}）"
+    command = [sys.executable, "-I", "-S", "-X", "utf8", "-c", probe_runner]
+    with (
+        tempfile.TemporaryFile(dir=root.parent) as log_file,
+        ProcessTreeGuard() as tree,
+    ):
+        proc = subprocess.Popen(
+            command, cwd=root, env=run_env, stdin=subprocess.DEVNULL,
+            stdout=log_file, stderr=subprocess.STDOUT,
+        )
+        tree.attach(proc)
+        deadline = time.monotonic() + 5.0
+
+        def _read_log() -> str:
+            log_file.seek(0)
+            return log_file.read().decode("utf-8", errors="replace")[-2000:]
+
+        def _read_exc() -> str:
             try:
-                with socket.create_connection(("127.0.0.1", port), timeout=0.25):
-                    return ""
+                return exc_log.read_text(encoding="utf-8", errors="replace")[-1600:].strip()
             except OSError:
-                time.sleep(0.15)
-        return ""
-    finally:
-        if proc.poll() is None:
-            proc.terminate()
-            try:
-                proc.wait(timeout=3)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait()
+                return ""
+
+        try:
+            ready = False
+            while time.monotonic() < deadline:
+                if proc.poll() is not None:
+                    server_log = _read_log()
+                    exc_trace = _read_exc()
+                    base = server_log or f"入口启动后立即退出（exit {proc.returncode}）"
+                    if exc_trace and "Traceback (most recent call last):" not in server_log:
+                        return f"{base}\n捕获到的项目内异常：\n{exc_trace}"
+                    return base
+                try:
+                    with socket.create_connection(("127.0.0.1", port), timeout=0.25):
+                        ready = True
+                        break
+                except OSError:
+                    time.sleep(0.15)
+            if not ready:
+                return ""
+            for path, expected_status in probe_paths:
+                with suppress(OSError):
+                    exc_log.unlink()
+                status, detail = _http_probe_once(port, path)
+                time.sleep(0.05)
+                server_log = _read_log()
+                if "Traceback (most recent call last):" in server_log:
+                    return f"烟测请求 GET {path} 触发服务端异常：\n{server_log}"
+                if status is None:
+                    exc_trace = _read_exc()
+                    return (
+                        f"烟测请求 {detail}"
+                        + (f"\n捕获到的项目内异常：\n{exc_trace}" if exc_trace else "")
+                        + (f"\n服务端日志：\n{server_log}" if server_log else "")
+                    )
+                if status >= 500:
+                    snippet = " ".join(detail.split())[:300]
+                    exc_trace = _read_exc()
+                    return (
+                        f"烟测请求 GET {path} 返回 HTTP {status}（{snippet}）"
+                        + (f"\n捕获到的项目内异常（可能被顶层 except 静默吞掉）：\n{exc_trace}" if exc_trace else "")
+                        + (f"\n服务端日志：\n{server_log}" if server_log else "")
+                    )
+                # 区分 404（路由未注册/查询串失配）与 405（方法不匹配或被前序通配路由抢先拦截）。
+                if expected_status not in {404, 405} and status == 404:
+                    snippet = " ".join(detail.split())[:240]
+                    return (
+                        f"烟测请求 GET {path} 期望 HTTP {expected_status}，实际返回 HTTP {status}"
+                        f"（路由未注册或查询串匹配失败；响应：{snippet}）。"
+                        "请核对路由汇总模块的显式导入与注册函数名，严禁用 getattr 静默跳过未注册模块。"
+                    )
+                if expected_status not in {404, 405} and status == 405:
+                    snippet = " ".join(detail.split())[:240]
+                    return (
+                        f"烟测请求 GET {path} 期望 HTTP {expected_status}，实际返回 HTTP 405"
+                        f"（请求方法不匹配，或该路径被前序通配/动态参数路由如 /{{id}} 抢先拦截并返回 405；响应：{snippet}）。"
+                        "请核对子路由模块与路由汇总模块中的匹配顺序、方法分支及动态参数校验"
+                        "（仅匹配合法参数格式如数字 ID，不得在未命中静态子路径或其他模块方法时返回 405 吞掉后续路由）。"
+                    )
+            return ""
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+            tree.terminate()
+            with suppress(OSError):
+                exc_log.unlink()
 
 
-def backend_smoke(files: dict[str, str], plan: RuntimeAcceptance) -> str:
+def backend_smoke(files: dict[str, str], plan: RuntimeAcceptance, *, include_pages: bool = False) -> str:
     with tempfile.TemporaryDirectory(prefix="se-backend-") as directory:
         root = Path(directory).resolve()
         for path, content in files.items():
@@ -635,13 +884,18 @@ def backend_smoke(files: dict[str, str], plan: RuntimeAcceptance) -> str:
             return _redact_tmp(result.stderr) or "入口导入失败"
         surface = getattr(plan, "surface", None)
         if plan.runtime == "python" and surface and surface != "static":
-            failure = _startup_probe(root, plan.entry, files.get(plan.entry, ""), env)
+            probe_paths = _smoke_probe_paths(plan, include_pages=include_pages)
+            failure = _startup_probe(root, plan.entry, files.get(plan.entry, ""), env, probe_paths=probe_paths)
             return _redact_tmp(failure) if failure else ""
         return ""
 
 
-def select_repair_files(file_map: dict[str, str], acceptance_output: str,
-                        runtime_plan: RuntimeAcceptance | None) -> dict[str, str]:
+def select_repair_files(
+    file_map: dict[str, str],
+    acceptance_output: str,
+    runtime_plan: RuntimeAcceptance | None,
+    entries: dict[str, PlannedFile] | None = None,
+) -> dict[str, str]:
     if sum(map(len, file_map.values())) <= 60_000:
         return file_map.copy()
     log = acceptance_output.replace("\\", "/")
@@ -663,7 +917,37 @@ def select_repair_files(file_map: dict[str, str], acceptance_output: str,
     if runtime_plan:
         paths.extend(test for test in runtime_plan.tests if PurePosixPath(test).name in log)
         paths.append(runtime_plan.entry)
-    return {path: file_map[path] for path in paths if path in file_map}
+        if getattr(runtime_plan, "surface", None) != "static":
+            paths.extend(_route_hub_candidates(file_map)[:2])
+    # 401/403 鉴权失败与 404/405 路由失败通常不带 Python 堆栈，需主动把两跳之外的鉴权/路由/HTTP 辅助模块纳入修复上下文。
+    upper_log = log.upper()
+    http_hint_tokens: tuple[str, ...] = ()
+    if re.search(r"\b(?:401|403)\b|UNAUTHENTICATED|UNAUTHORIZED|FORBIDDEN|SET-COOKIE|COOKIE", upper_log):
+        http_hint_tokens += ("auth", "session", "security", "validation", "pages", "route", "http", "config")
+    if re.search(r"\b(?:404|405)\b|NOT_FOUND|METHOD_NOT_ALLOWED", upper_log):
+        http_hint_tokens += ("route", "router", "http", "pages")
+    if re.search(r"TIMEOUTERROR|TIMED OUT", upper_log):
+        http_hint_tokens += ("http", "server", "pages", "route")
+    if re.search(
+        r"CONCURRENT|DEADLOCK|BUSY_TIMEOUT|DATABASE IS LOCKED|\b503\b|SERVICE_BUSY|CONFLICT_COUNT|未在超时前结束",
+        upper_log,
+    ):
+        http_hint_tokens += ("db", "database", "store", "sqlite", "transaction")
+    if http_hint_tokens:
+        hinted = [
+            path for path in file_map
+            if not _is_test_path(path, runtime_plan)
+            and path.endswith((".py", ".js", ".mjs", ".cjs"))
+            and any(token in path.lower() for token in http_hint_tokens)
+        ]
+        # 把关键后端鉴权/路由文件排在前面，避免超大项目裁剪时被后面的长测试文件挤掉。
+        paths = [*hinted, *paths]
+    if entries:
+        # 补充命中文件的直接依赖，避免日志只指向入口或测试时遗漏根因实现文件。
+        for path in list(paths):
+            if entry := entries.get(path):
+                paths.extend(dep for dep in entry.dependencies if dep in file_map)
+    return {path: file_map[path] for path in dict.fromkeys(paths) if path in file_map}
 
 
 def guard_test_counts(outcome: ProjectAcceptance, best_passed_tests: int) -> ProjectAcceptance:
@@ -691,6 +975,20 @@ def _local_python_modules(paths: Set[str]) -> set[str]:
     return modules
 
 
+_FRONTEND_SUFFIXES = (".css", ".html", ".htm", ".js", ".mjs")
+_PAGE_MODULE_KEYWORDS = ("page", "template", "view", "ui", "html", "web")
+
+
+def _is_frontend_entry(entry_path: str) -> bool:
+    lower = entry_path.lower()
+    if lower.endswith(_FRONTEND_SUFFIXES):
+        return True
+    if lower.endswith(".py") and not any(seg.startswith("test") for seg in PurePosixPath(lower).parts):
+        stem = PurePosixPath(lower).stem
+        return any(kw in stem for kw in _PAGE_MODULE_KEYWORDS)
+    return False
+
+
 def _file_engineering_context(entry_path: str, engineering_context: dict | None) -> dict | None:
     if not engineering_context:
         return None
@@ -713,23 +1011,181 @@ def _file_engineering_context(entry_path: str, engineering_context: dict | None)
         e for e in engineering_context.get("entities", [])
         if not matched_mod_ids or e.get("module_id") in matched_mod_ids
     ]
-    return {
+    pages = [
+        p for p in engineering_context.get("pages", [])
+        if not matched_mod_ids or p.get("module_id") in matched_mod_ids
+    ]
+    result = {
         "关联任务与完成标准": tasks[:6],
         "模块": modules[:8],
         "接口": interfaces[:12],
         "实体": entities[:8],
     }
+    if pages:
+        result["页面与交互"] = pages[:8]
+    visual_system = engineering_context.get("visual_system")
+    if visual_system and _is_frontend_entry(entry_path):
+        result["视觉设计规范（VisLexicon）"] = visual_system
+    return result
+
+
+_ROUTE_HUB_SUFFIXES = (
+    "routes/__init__.py",
+    "routes/router.py",
+    "router.py",
+    "routes.py",
+)
+
+
+def _extract_smoke_route_path(failure: str) -> str | None:
+    match = re.search(r"烟测请求\s+[A-Z]+\s+(/[^\s（(]+)", failure)
+    if not match:
+        return None
+    raw = match.group(1).split("?", 1)[0].rstrip("。，；,;")
+    return raw if raw.startswith("/") else None
+
+
+def _is_route_hub(path: str) -> bool:
+    return path.replace("\\", "/").endswith(_ROUTE_HUB_SUFFIXES)
+
+
+def _route_hub_candidates(file_map: dict[str, str]) -> list[str]:
+    ranked: list[tuple[int, str]] = []
+    for candidate in file_map:
+        norm = candidate.replace("\\", "/")
+        if not norm.endswith(_ROUTE_HUB_SUFFIXES):
+            continue
+        source = file_map[candidate]
+        score = 2 if re.search(r"\bdef\s+(?:handle|dispatch|register_all_routes)\b", source) else 1
+        ranked.append((score, candidate))
+    ranked.sort(key=lambda item: (-item[0], len(item[1]), item[1]))
+    return [path for _, path in ranked]
+
+
+def _route_prefix_candidates(req_path: str) -> tuple[list[str], str | None]:
+    parts = [seg for seg in req_path.split("/") if seg]
+    prefixes: list[str] = []
+    if len(parts) >= 2:
+        parent = "/" + "/".join(parts[:-1])
+        prefixes.extend([parent + "/", parent])
+    resource = parts[-2] if len(parts) >= 2 else (parts[0] if parts else None)
+    if resource and resource.lower() in {"api", "v1", "v2"} and len(parts) >= 2:
+        resource = parts[-1]
+    return prefixes, resource
+
+
+def _route_conflict_modules(file_map: dict[str, str], failure: str, *, require_405: bool = False) -> list[str]:
+    req_path = _extract_smoke_route_path(failure)
+    if not req_path:
+        return []
+    prefixes, resource = _route_prefix_candidates(req_path)
+    ranked: list[tuple[int, str]] = []
+    for path, source in file_map.items():
+        norm = path.replace("\\", "/")
+        if not norm.endswith(".py") or _is_route_hub(norm):
+            continue
+        if "/tests/" in f"/{norm}" or norm.startswith("tests/"):
+            continue
+        has_405 = "405" in source or "METHOD_NOT_ALLOWED" in source
+        if require_405 and not has_405:
+            continue
+        score = 0
+        if req_path in source:
+            score += 4
+        if any(prefix in source for prefix in prefixes):
+            score += 3
+        if resource and PurePosixPath(norm).stem.lower() == resource.lower():
+            score += 3
+        if has_405:
+            score += 2
+        if score >= (5 if require_405 else 3):
+            # 对返回 405 且含宽泛路径前缀但不校验具体静态末段的文件略微加权，优先命中抢占模块。
+            if require_405 and req_path not in source and any(prefix in source for prefix in prefixes):
+                score += 2
+            ranked.append((score, path))
+    ranked.sort(key=lambda item: (-item[0], item[1]))
+    return [path for _, path in ranked]
+
+
+_DB_MODULE_NAMES = ("db.py", "database.py", "store.py", "storage.py")
+_DB_FAILURE_PATTERN = re.compile(
+    r"cannot\s+(?:commit|rollback)|no\s+transaction\s+is\s+active|数据库初始化失败"
+    r"|database\s+is\s+locked|sqlite3\.",
+    re.IGNORECASE,
+)
+
+
+def _db_module_candidates(file_map: dict[str, str]) -> list[str]:
+    ranked: list[tuple[int, str]] = []
+    for path in file_map:
+        norm = path.replace("\\", "/")
+        if not norm.endswith(".py") or "/tests/" in f"/{norm}" or norm.startswith("tests/"):
+            continue
+        name = PurePosixPath(norm).name.lower()
+        if name in _DB_MODULE_NAMES:
+            ranked.append((0 if name == "db.py" else 1, path))
+    ranked.sort(key=lambda item: (item[0], len(item[1]), item[1]))
+    return [path for _, path in ranked]
 
 
 def _blame_smoke_failure(file_map: dict[str, str], default_entry: str, failure: str) -> str:
-    """从启动烟测 traceback 中定位最深层的项目内故障文件，避免错修入口文件。"""
+    """从启动烟测 traceback、405 抢占、404 未注册路由或数据库初始化错误中定位最深层故障文件，避免错修入口文件。"""
     normalized = failure.replace("\\", "/")
     hits = re.findall(r'File "([^"]+\.py)", line \d+', normalized)
     for hit in reversed(hits):
         for candidate in sorted(file_map, key=len, reverse=True):
             if hit == candidate or hit.endswith("/" + candidate):
                 return candidate
+    if _DB_FAILURE_PATTERN.search(failure):
+        if dbs := _db_module_candidates(file_map):
+            return dbs[0]
+    if "HTTP 405" in failure or "抢先拦截" in failure or "请求方法不匹配" in failure:
+        if conflict_405 := _route_conflict_modules(file_map, failure, require_405=True):
+            return conflict_405[0]
+        if hubs := _route_hub_candidates(file_map):
+            return hubs[0]
+    if "路由未注册" in failure:
+        if hubs := _route_hub_candidates(file_map):
+            return hubs[0]
     return default_entry
+def _missing_admin_password_bootstrap(
+    file_map: dict[str, str],
+    runtime: RuntimeAcceptance | None,
+) -> bool:
+    """检查验收约定引用了 {{ADMIN_PASSWORD}} 时，后端业务代码是否实际读取该环境变量。"""
+    if runtime is None or runtime.runtime != "python" or runtime.surface == "static":
+        return False
+    checks_json = json.dumps([c.model_dump() for c in runtime.checks])
+    if "{{ADMIN_PASSWORD}}" not in checks_json:
+        return False
+    for path, src in file_map.items():
+        norm = path.replace("\\", "/").lower()
+        if not norm.endswith(".py"):
+            continue
+        if norm.startswith(("tests/", "test/", "scripts/")) or PurePosixPath(norm).name.startswith("test_"):
+            continue
+        if "ADMIN_PASSWORD" in src:
+            return False
+    return True
+
+
+def _attach_same_round_dep_notice(
+    entry: PlannedFile,
+    problems: list[str],
+    updated_this_round: set[str],
+) -> list[str]:
+    touched = [dep for dep in entry.dependencies if dep in updated_this_round]
+    if not touched:
+        return problems
+    notice = (
+        "【同轮已更新上游依赖】本轮已先修改依赖文件 "
+        + "、".join(touched)
+        + "；请务必以当前『依赖源码』中的最新函数签名与返回字典键名为准，"
+        "若下方修复意见与最新依赖源码中的字段名冲突，一律服从最新依赖源码并保持一致，禁止互相改反。"
+    )
+    return [notice, *problems]
+
+
 def _format_review_note(item: Finding) -> str:
     prefix = "[建议] " if item.severity == "minor" else ""
     return f"{prefix}{item.path}：{item.issue}"
@@ -754,6 +1210,8 @@ def generate_files(
         "原始想法": idea, "已确认报告": report,
         "用户确认的构建取舍": list(choices), "已启用本机验收": verify_locally,
     }
+    if engineering_context and engineering_context.get("visual_system"):
+        plan_input["视觉设计规范（VisLexicon）"] = engineering_context["visual_system"]
     prefix = f"build_progress:{digest(plan_input)}:"
     plan_key = prefix + "plan"
     plan = None
@@ -788,10 +1246,32 @@ def generate_files(
         kind = "file_repair" if problems else "file"
         dependency_code = {path: file_map[path] for path in entry.dependencies}
         existing = file_map.get(entry.path)
+        # 修复模式下自动带入直接下游调用方，避免修改路由/工具函数时看不到调用方的解包与参数约定。
+        caller_paths = (
+            {
+                item.path for item in plan.files
+                if entry.path in item.dependencies and item.path in file_map
+            }
+            if problems
+            else set()
+        )
+        def _mentioned(path: str) -> bool:
+            dotted = PurePosixPath(path).with_suffix("").as_posix().replace("/", ".")
+            return any(path in issue or (dotted and dotted in issue) for issue in problems)
+
+        route_related: set[str] = set()
+        if problems:
+            for issue in problems:
+                if any(marker in issue for marker in ("路由未注册", "抢先拦截", "请求方法不匹配")):
+                    route_related.update(_route_hub_candidates(file_map))
+                    route_related.update(_route_conflict_modules(file_map, issue, require_405=False)[:4])
+                if _DB_FAILURE_PATTERN.search(issue):
+                    route_related.update(_db_module_candidates(file_map)[:2])
+
         related_code = {
             path: source for path, source in file_map.items()
             if problems and path != entry.path and path not in dependency_code
-            and any(path in issue for issue in problems)
+            and (path in caller_paths or path in route_related or _mentioned(path))
         }
         payload = {
             "用户想法": idea,
@@ -861,6 +1341,11 @@ def generate_files(
                     raise ValueError(issue["issue"])
             if stdlib_only and entry.path.endswith(".py"):
                 validate_python_imports(entry.path, output.content, local_modules)
+            if stdlib_only and entry.path.endswith((".html", ".htm")) and re.search(r"\{%[\s\S]*?%\}", output.content):
+                raise ValueError(
+                    f"{entry.path} 包含 Jinja2 模板控制语法（{{% ... %}}），但 Python 标准库环境未安装 Jinja2。"
+                    "请改用静态 HTML 骨架配合原生 JS fetch('/api/...') 渲染，或仅用纯文本占位符。"
+                )
             if other_size + len(output.content.encode("utf-8")) > PROJECT_LIMIT:
                 raise ValueError("项目源码超过大小上限。请精简当前文件，同时保持完整功能。")
             if entry.path == "README.md" and startup_command:
@@ -902,8 +1387,9 @@ def generate_files(
                     check(result)
                 except BuildModelTimeout:
                     raise
-                except (ModelError, ValueError) as exc:
-                    # 局部补丁反复为空、重叠或未改变文件时退回整文件重写，避免修复循环空转。
+                except (ModelInvalidOutput, ValueError) as exc:
+                    # 仅在局部补丁校验失败（空补丁、重叠、行号越界、语法错误等）时回退整文件重写；
+                    # 连接错误/限流等瞬时故障不盲目重跑整文件，避免扩大改动与浪费额度。
                     model.store.activity(
                         model.run_id,
                         f"{entry.path} 的局部补丁未通过校验，改用整文件重写：{str(exc)[:160]}",
@@ -991,18 +1477,30 @@ def generate_files(
                 f"请从文件清单选择完整相对路径：{'、'.join(file_map)}。"
             )
 
-    def review(round_number: int) -> Review:
+    def review(round_number: int, *, acceptance_summary: str | None = None) -> Review:
         can_ask = round_number == 1 and decide is not None
         schema = InitialReview if can_ask else Review
+        exclude_tests = verify_locally or sum(map(len, file_map.values())) > 45_000
+        review_map = _review_source_subset(file_map, plan.acceptance, exclude_tests=exclude_tests)
         payload = {
             "用户想法": idea,
-            "已确认报告": report,
+            "已确认报告": file_context(report),
             "用户确认的构建取舍": list(choices),
             "允许提出用户取舍": can_ask,
             "共享契约": plan.contracts,
-            "源码": file_map,
+            "独立验收约定": plan.acceptance.model_dump() if plan.acceptance else None,
+            "完整文件清单": list(file_map),
+            "项目接口索引": build_interface_index(file_map),
+            "源码": review_map,
             "审查轮次": round_number,
         }
+        if exclude_tests and len(review_map) < len(file_map):
+            payload["审查说明"] = (
+                "自动化测试文件将在随后独立执行验收，大体积纯样式表亦已省略正文；"
+                "请聚焦业务前后端源码、路由与独立验收契约的一致性。"
+            )
+        if acceptance_summary:
+            payload["已完成运行验收"] = acceptance_summary
         key = prefix + f"review:{digest([payload, prompts.TASKS['project_review']])}"
         if saved := model.store.cached(model.run_id, key):
             return CombinedReview.model_validate_json(saved)
@@ -1021,7 +1519,40 @@ def generate_files(
     for layer, group in layers:
         for entry in group:
             generate(entry, [])
-        for cycle in range(3):
+            # 测试层在启用本机验收时对每个新生成的 Python 测试文件做即时单文件冒烟，
+            # 提前在小上下文里修掉单测/接口错位，避免全部测试积压到最后一起触发上下文爆炸。
+            runtime = plan.acceptance
+            if (
+                verify_locally
+                and layer == LAYERS[3]
+                and runtime
+                and runtime.runtime == "python"
+                and entry.path in runtime.tests
+            ):
+                failure = run_single_python_test(file_map, entry.path)
+                model.store.activity(
+                    model.run_id,
+                    f"{entry.path} 单文件测试{'通过' if not failure else '未通过，尝试即时局部修复'}",
+                    kind="test_smoke", subject=entry.path,
+                    state="passed" if not failure else "needs_review",
+                )
+                if failure:
+                    culprit = _blame_smoke_failure(file_map, entry.path, failure)
+                    is_prod_culprit = not _is_test_path(culprit, runtime)
+                    is_test_code_error = culprit == entry.path and any(
+                        token in failure
+                        for token in (
+                            "AttributeError:", "NameError:", "ImportError:",
+                            "ModuleNotFoundError:", "SyntaxError:", "TypeError:",
+                        )
+                    )
+                    # 仅当堆栈明确指向业务代码或当前测试自身语法/导入/属性错误时才即时局部修补；
+                    # HTTP 业务断言失败（如 401 != 200）留给全局 project_runtime_repair 结合服务端源码一次根治，
+                    # 避免盲目反复修改 tests/support.py。
+                    if is_prod_culprit or is_test_code_error:
+                        target = entries.get(culprit, entry)
+                        generate(target, [f"单文件测试 {entry.path} 运行失败：\n{failure}"], layer_patch=True)
+        for cycle in range(5):
             problems = {}
             for issue in check_cross_file_contracts(file_map, known_paths=set(entries)):
                 path = issue["path"]
@@ -1048,16 +1579,28 @@ def generate_files(
                         continue
                 problems.setdefault(path, []).append(issue["issue"])
             runtime = plan.acceptance
-            if verify_locally and layer == LAYERS[1] and runtime and runtime.surface != "static" and not problems:
-                if failure := backend_smoke(file_map, runtime):
-                    culprit = _blame_smoke_failure(file_map, runtime.entry, failure)
-                    problems[culprit] = [failure]
+            if verify_locally and runtime and runtime.surface != "static" and not problems:
+                if layer == LAYERS[1]:
+                    if _missing_admin_password_bootstrap(file_map, runtime):
+                        problems.setdefault(runtime.entry, []).append(
+                            "独立验收约定使用 {{ADMIN_PASSWORD}} 登录内置 admin 账号，但后端业务源码中均未读取环境变量 "
+                            "ADMIN_PASSWORD 来初始化管理员账号；请在入口启动初始化阶段（init_db 后）检测 "
+                            "os.environ.get('ADMIN_PASSWORD') 非空时幂等创建或同步内置 admin 账号（使用项目统一的密码哈希函数），"
+                            "禁止仅在 scripts/seed_demo.py 中创建，且不要写入其他虚构业务数据。"
+                        )
+                    elif failure := backend_smoke(file_map, runtime, include_pages=False):
+                        culprit = _blame_smoke_failure(file_map, runtime.entry, failure)
+                        problems[culprit] = [failure]
+                elif layer == LAYERS[2] and runtime.surface == "web":
+                    if failure := backend_smoke(file_map, runtime, include_pages=True):
+                        culprit = _blame_smoke_failure(file_map, runtime.entry, failure)
+                        problems[culprit] = [failure]
             model.store.activity(model.run_id, f"{layer} 第 {cycle + 1} 次自检，涉及 {len(problems)} 个文件",
                                  kind="layer_check", subject=layer, state="needs_review" if problems else "passed")
             if not problems:
                 break
-            if cycle == 2:
-                raise ProjectRepairError(f"{layer} 两轮局部修复后仍存在问题：{problems}")
+            if cycle == 4:
+                raise ProjectRepairError(f"{layer} 四轮局部修复后仍存在问题：{problems}")
             for entry in plan.files:
                 if entry.path in problems:
                     generate(entry, problems[entry.path], layer_patch=True)
@@ -1065,8 +1608,12 @@ def generate_files(
     try:
         initial = review(1)
         by_path: dict[str, list[str]] = {}
+        minor_notes: list[str] = []
         for issue in initial.findings:
-            by_path.setdefault(issue.path, []).append(issue.issue)
+            if issue.severity == "minor":
+                minor_notes.append(_format_review_note(issue))
+            else:
+                by_path.setdefault(issue.path, []).append(issue.issue)
         if decide and isinstance(initial, InitialReview) and (choice := initial.choice):
             question = DesignQuestion.model_validate(choice.model_dump(exclude={"paths"}))
             reply = decide(question)
@@ -1077,13 +1624,19 @@ def generate_files(
             notes = [
                 f"{path}（待复查）：{issue}"
                 for path, issues in by_path.items() for issue in issues
-            ]
+            ] + minor_notes
             before = file_map.copy()
+            updated_this_round: set[str] = set()
             for entry in plan.files:
                 if entry.path in by_path:
-                    generate(entry, by_path[entry.path])
+                    prev_body = file_map.get(entry.path)
+                    generate(entry, _attach_same_round_dep_notice(entry, by_path[entry.path], updated_this_round))
+                    if file_map.get(entry.path) != prev_body:
+                        updated_this_round.add(entry.path)
             if file_map != before:
                 notes = [_format_review_note(item) for item in review(2).findings]
+        elif minor_notes:
+            notes = minor_notes
     except (BuildModelTimeout, ProjectRepairError):
         raise
     except (ModelError, ValueError) as exc:
@@ -1132,16 +1685,20 @@ def generate_files(
     verified_files = file_map.copy()
     best_files, best_acceptance = verified_files, acceptance
     attempt = stalled = 0
-    baseline = sum(acceptance.test_metrics.values())
     seen = {digest(file_map)}
+    max_repair_attempts = 8
 
     def progress(outcome):
-        # Extra tests and changing error messages must not buy unlimited retries.
-        passed = min(baseline, outcome.test_metrics.get("passed", 0))
+        metrics = outcome.test_metrics or {}
+        has_metrics = int(bool(metrics))
+        passed = metrics.get("passed", 0) - metrics.get("skipped", 0)
+        failed = metrics.get("failed", 0)
         checks = min(len(runtime_plan.checks), outcome.output.count("通过：")) if runtime_plan else 0
-        return passed, checks
+        persistence_ok = int((outcome.persistence_check or {}).get("status") == "passed")
+        browser_ok = int((outcome.browser_smoke or {}).get("status") == "passed")
+        return has_metrics, passed, -failed, checks, persistence_ok, browser_ok
 
-    while acceptance.status == "failed":
+    while acceptance.status == "failed" and attempt < max_repair_attempts:
         attempt += 1
         metrics = acceptance.test_metrics
         minimum_tests = max(minimum_tests, sum(metrics.get(k, 0) for k in ("passed", "failed", "skipped")))
@@ -1154,7 +1711,7 @@ def generate_files(
                 "用户确认的构建取舍": list(choices),
                 "验收约定": runtime_plan.model_dump(),
                 "文件清单": list(file_map),
-                "源码": select_repair_files(file_map, acceptance.output, runtime_plan),
+                "源码": select_repair_files(file_map, acceptance.output, runtime_plan, entries),
                 "项目接口索引": build_interface_index(file_map),
                 "验收日志": acceptance.output,
                 "固定测试入口": runtime_plan.tests,
@@ -1184,9 +1741,13 @@ def generate_files(
                         f"运行日志指向此测试。保留业务断言并修复可复现失败。\n{acceptance.output}"
                     )
             before = file_map.copy()
+            updated_this_round: set[str] = set()
             for entry in plan.files:
                 if entry.path in by_path:
-                    generate(entry, by_path[entry.path])
+                    prev_body = file_map.get(entry.path)
+                    generate(entry, _attach_same_round_dep_notice(entry, by_path[entry.path], updated_this_round))
+                    if file_map.get(entry.path) != prev_body:
+                        updated_this_round.add(entry.path)
             if file_map != before:
                 fingerprint = digest(file_map)
                 if fingerprint in seen:
@@ -1197,7 +1758,6 @@ def generate_files(
                 acceptance = verify(label)
                 verified_files = file_map.copy()
                 if acceptance.status == "failed":
-                    baseline = baseline or sum(acceptance.test_metrics.values())
                     if progress(acceptance) > progress(best_acceptance):
                         best_files, best_acceptance = verified_files, acceptance
                         stalled = 0
@@ -1207,7 +1767,10 @@ def generate_files(
                             notes.append("连续两轮没有增加已通过的测试或 HTTP 检查，停止修复。")
                             break
                 if acceptance.status != "failed":
-                    notes = [_format_review_note(item) for item in review(3).findings]
+                    notes = [
+                        _format_review_note(item)
+                        for item in review(3, acceptance_summary=acceptance.summary).findings
+                    ]
             else:
                 notes.append("本轮运行修复未改变源码，保留最近一次验收结果。")
                 break
@@ -1341,9 +1904,12 @@ def write_project(
     *,
     contract: str | None = None,
     acceptance: ProjectAcceptance | None = None,
+    design_md: str | None = None,
 ) -> ProjectBuildResult:
     destination = project_destination(build.directory)
     payload = {**files, DESIGN: redact_secrets(report), CHECKS: redact_secrets(project_checks(notes, acceptance))}
+    if design_md is not None:
+        payload[DESIGN_SYSTEM] = redact_secrets(design_md)
     if contract is not None:
         payload[CONTRACTS] = redact_secrets(contract)
     result = ProjectBuildResult(

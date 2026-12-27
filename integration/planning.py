@@ -81,6 +81,35 @@ class BusinessFlow(PlanningRecord):
     steps: list[Line] = Field(min_length=1)
 
 
+class VisualDesignSystem(PlanningRecord):
+    """基于 taste-mode | VisLexicon 的 9 节工程化前端视觉与交互设计规范。"""
+
+    style_name: str = Field(default="", max_length=200)
+    north_star: str = Field(default="", max_length=1200)
+    color_tokens: dict[str, str] = Field(default_factory=dict)
+    typography: list[str] = Field(default_factory=list)
+    spacing_grid: list[str] = Field(default_factory=list)
+    elevation_borders: list[str] = Field(default_factory=list)
+    motion_rules: list[str] = Field(default_factory=list)
+    component_anatomy: list[str] = Field(default_factory=list)
+    anti_patterns: list[str] = Field(default_factory=list)
+    css_variables: dict[str, str] = Field(default_factory=dict)
+    verification_checklist: list[str] = Field(default_factory=list)
+
+
+class PageSpec(PlanningRecord):
+    id: Reference
+    name: Line
+    route: Line
+    module_id: Reference
+    render_mode: Literal["spa_fetch", "ssr_simple", "static"] = "spa_fetch"
+    api_endpoints: list[Line] = optional_list()
+    components: list[Line] = optional_list()
+    states: list[Line] = optional_list()
+    layout_region: str = Field(default="", max_length=600, exclude_if=lambda v: not v)
+    dom_contract: list[Line] = optional_list()
+
+
 class SpecificationDecisionContext(PlanningRecord):
     option_id: str
     option_version: int
@@ -103,6 +132,10 @@ class DesignSpecification(PlanningRecord):
     interfaces: list[DesignInterface] = Field(default_factory=list, max_length=48)
     entities: list[DataEntity] = optional_list()
     flows: list[BusinessFlow] = optional_list()
+    pages: list[PageSpec] = optional_list()
+    visual_system: VisualDesignSystem | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
     constraints: list[Line] = Field(default_factory=list, max_length=16)
     assumptions: list[Line] = Field(default_factory=list, max_length=16)
     decision_context: SpecificationDecisionContext | None = Field(
@@ -426,6 +459,7 @@ def validate_spec(spec: DesignSpecification) -> None:
     entities = unique(spec.entities, "实体")
     # Legacy IDs are unique within a type. Every reference has a typed target.
     unique(spec.flows, "流程")
+    unique(spec.pages, "页面")
     covered = set()
     for module in spec.modules:
         if len(set(module.requirement_ids)) != len(module.requirement_ids):
@@ -449,6 +483,11 @@ def validate_spec(spec: DesignSpecification) -> None:
     for entity in spec.entities:
         if entity.module_id not in modules:
             raise ValueError(f"{entity.id} 所属模块不存在")
+    for page in spec.pages:
+        if page.module_id not in modules:
+            raise ValueError(f"{page.id} 所属模块不存在")
+        if page.render_mode != "static" and not page.route.startswith("/"):
+            raise ValueError(f"{page.id} 页面路由必须以 / 开头")
     for flow in spec.flows:
         if any(len(ids) != len(set(ids)) for ids in (flow.module_ids, flow.entity_ids, flow.interface_ids)):
             raise ValueError(f"{flow.id} 存在重复引用")

@@ -41,6 +41,76 @@ REASON = "真实贯通验证：采纳当前推荐并确认全部人工决策，�
 # 同一确认请求可能被"核对假设->补证"循环多次访问，用计数决定本轮应答。
 _VISITS: dict[str, int] = {}
 
+_PROFILES: dict[str, dict] = {
+    "study_space": {
+        "evidence_source": "校方公开自习空间开放时间页面 https://open.example.edu.cn/rooms（课程演示数据源）",
+        "evidence_excerpt": "试点空间开放时间由校方公开页面发布，字段含开放时段与更新时间，可作为首版静态数据源；验收阶段核实现场一致性。",
+        "preferences": "优先降低查找成本，首版只做信息查询与维护，不做实时占用检测和在线预约。",
+        "excluded_features": ["实时座位占用检测", "在线预约", "导航路线规划", "支付"],
+        "assumption_source": "课程项目约定与公开校园信息",
+        "assumption_excerpt": "首版仅使用公开或已授权的数据验证原型。",
+        "attest_source": "校方书面授权说明（课程演示）",
+        "attest_excerpt": "校方同意首版使用其公开自习空间开放时间信息验证原型，数据以试点页面为准。",
+        "resolve_choice": "优先快速验证查询价值，接受人工更新的维护成本。",
+        "frame": {
+            "audience": "在校大学生",
+            "goal": "减少查找开放自习空间的时间",
+            "constraints": "六周课程项目，使用公开或授权数据验证原型。",
+        },
+    },
+    "club_platform": {
+        "evidence_source": "校团委社团活动管理试点说明（课程演示口径）",
+        "evidence_excerpt": (
+            "首版采用内置本地账号与演示社团/活动数据验证核心闭环（社团与活动展示/筛选、学生报名与取消、"
+            "社团负责人发布/编辑活动与查看报名名单、学校管理员审核社团/活动与维护基础账号/公告），"
+            "不接入真实校内统一身份认证 SSO、在线支付或外部消息推送。"
+        ),
+        "preferences": (
+            "优先打通大学生、社团负责人和学校管理员三方核心闭环："
+            "社团与活动展示/筛选、学生报名与取消、负责人发布/编辑活动与查看报名名单、"
+            "管理员审核社团/活动与维护基础账号/公告；使用内置本地账号与演示数据，"
+            "首版不做 SSO、在线支付、短信/微信实时推送和智能推荐。"
+        ),
+        "excluded_features": ["校内统一身份认证 SSO", "在线支付", "短信/微信实时推送", "智能推荐"],
+        "assumption_source": "课程项目范围约定与试点演示说明",
+        "assumption_excerpt": "首版使用内置本地账号与演示数据独立运行，不依赖校内 SSO、支付或第三方消息推送。",
+        "attest_source": "校团委/课程验收书面演示约定",
+        "attest_excerpt": "同意首版使用本地演示账号与试点社团活动数据验证三角色业务流程，暂不接入校内生产系统。",
+        "resolve_choice": "优先保障三角色核心活动管理与审核报名闭环可独立运行，暂缓外部系统对接。",
+        "frame": {
+            "audience": "在校大学生、社团负责人、学校管理员",
+            "goal": "统一完成社团与活动展示筛选、报名取消、活动发布名单管理与审批公告流程",
+            "constraints": "使用内置本地账号与演示数据独立运行；首版不做 SSO、在线支付、短信/微信实时推送和智能推荐。",
+        },
+    },
+    "generic": {
+        "evidence_source": "课程项目试点说明与演示数据约定",
+        "evidence_excerpt": "首版使用公开或内置演示数据在本地独立运行验证核心流程，暂不依赖外部生产系统授权。",
+        "preferences": "优先聚焦核心业务闭环，使用内置本地数据与最小依赖验证首版原型。",
+        "excluded_features": ["校内统一身份认证 SSO", "在线支付", "短信/微信实时推送", "复杂智能推荐"],
+        "assumption_source": "课程项目约定与演示口径",
+        "assumption_excerpt": "首版仅使用公开或内置演示数据独立验证原型。",
+        "attest_source": "课程验收书面说明（演示口径）",
+        "attest_excerpt": "同意首版在本地使用演示数据验证核心功能，不接入生产系统。",
+        "resolve_choice": "优先保证核心流程可验证、可独立运行，延后非核心外部集成。",
+        "frame": {
+            "audience": "目标用户与系统管理员",
+            "goal": "完成首版核心业务流程的线上化与闭环验证",
+            "constraints": "使用本地内置数据独立运行，避免强依赖外部授权与第三方付费服务。",
+        },
+    },
+}
+
+_ACTIVE_PROFILE: dict = _PROFILES["study_space"]
+
+
+def _select_profile(idea: str) -> dict:
+    if "自习空间" in idea:
+        return _PROFILES["study_space"]
+    if "社团" in idea:
+        return _PROFILES["club_platform"]
+    return _PROFILES["generic"]
+
 
 def _approval_answer(kind: str, payload: dict) -> dict:
     visit = _VISITS.get(kind, 0) + 1
@@ -56,8 +126,8 @@ def _approval_answer(kind: str, payload: dict) -> dict:
                 "snapshot": payload["snapshot"],
                 "issue_ids": ids,
                 "verdict": "supported",
-                "source": "校方公开自习空间开放时间页面 https://open.example.edu.cn/rooms（课程演示数据源）",
-                "excerpt": "试点空间开放时间由校方公开页面发布，字段含开放时段与更新时间，可作为首版静态数据源；验收阶段核实现场一致性。",
+                "source": _ACTIVE_PROFILE["evidence_source"],
+                "excerpt": _ACTIVE_PROFILE["evidence_excerpt"],
             }
         return {
             "approve": False,
@@ -82,8 +152,8 @@ def auto_answer(request: dict) -> dict:
         value = {
             "option_ids": picks[:3],
             "keep_recommended": True,
-            "preferences": "优先降低查找成本，首版只做信息查询与维护，不做实时占用检测和在线预约。",
-            "excluded_features": ["实时座位占用检测", "在线预约", "导航路线规划", "支付"],
+            "preferences": _ACTIVE_PROFILE["preferences"],
+            "excluded_features": list(_ACTIVE_PROFILE["excluded_features"]),
         }
         return value
 
@@ -108,8 +178,8 @@ def auto_answer(request: dict) -> dict:
             "snapshot": payload["snapshot"],
         }
         if payload.get("needs_evidence"):
-            value["source"] = "课程项目约定与公开校园信息"
-            value["excerpt"] = "首版仅使用公开或已授权的数据验证原型。"
+            value["source"] = _ACTIVE_PROFILE["assumption_source"]
+            value["excerpt"] = _ACTIVE_PROFILE["assumption_excerpt"]
         return value
 
     if kind == "funnel_reopen":
@@ -124,8 +194,8 @@ def auto_answer(request: dict) -> dict:
                 {
                     "ref": ref,
                     "verdict": "supported",
-                    "source": "校方书面授权说明（课程演示）",
-                    "excerpt": "校方同意首版使用其公开自习空间开放时间信息验证原型，数据以试点页面为准。",
+                    "source": _ACTIVE_PROFILE["attest_source"],
+                    "excerpt": _ACTIVE_PROFILE["attest_excerpt"],
                 }
                 for ref in payload["conditions"]
             ],
@@ -133,18 +203,14 @@ def auto_answer(request: dict) -> dict:
 
     if kind == "resolve":
         if payload["issue"]["kind"] == "value":
-            return {"choice": "优先快速验证查询价值，接受人工更新的维护成本。"}
+            return {"choice": _ACTIVE_PROFILE["resolve_choice"]}
         return {"verdict": "defer"}
 
     if kind in {"design_clarify", "project_clarify", "project_review_clarify"}:
         return {"reply": "按课程原型范围处理，你决定具体技术细节。"}
 
     if kind == "frame":
-        return payload.get("frame") or {
-            "audience": "在校大学生",
-            "goal": "减少查找开放自习空间的时间",
-            "constraints": "六周课程项目，使用公开或授权数据验证原型。",
-        }
+        return payload.get("frame") or dict(_ACTIVE_PROFILE["frame"])
 
     if kind == "shortlist":
         return {"option_ids": [item["id"] for item in payload["options"][:3]]}
@@ -254,7 +320,9 @@ def main() -> None:
     parser.add_argument("--verify-locally", action="store_true", help="构建时启用本机冷启动验收")
     parser.add_argument("--build-dir", help="构建项目输出目录")
     parser.add_argument("--export-dir", help="导出 A3 Trace JSON 与复盘 Markdown 的目录")
+    global _ACTIVE_PROFILE
     args = parser.parse_args()
+    _ACTIVE_PROFILE = _select_profile(args.idea)
 
     if not os.environ.get("DEEPSEEK_API_KEY", "").strip():
         raise SystemExit("请先设置 DEEPSEEK_API_KEY")
@@ -281,7 +349,7 @@ def main() -> None:
         print(f"[贯通] 新建 run_id={run_id} mode={config.mode} model={config.model}", flush=True)
 
     started = time.time()
-    if not args.resume:
+    if not args.resume or service.store.run(run_id)["status"] in {"failed", "interrupted", "queued"}:
         service.execute(run_id)
     _, seen_kinds = _drive_run(service, run_id, started)
     _print_summary(service, run_id, seen_kinds, started, "真实贯通结果")
