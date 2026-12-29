@@ -1,0 +1,37 @@
+PASS  每轮生成 10 道题（默认题量）
+PASS  仅选除法时整轮均为除法且可生成 10 题
+PASS  仅选加法/减法/乘法时整轮均为所选运算
+PASS  多选运算时只出现所选运算
+PASS  各运算数值范围、除法整除、减法非负（多次抽样）
+PASS  轮内同一运算下有序操作数对不重复
+PASS  题量超过候选组合数时抛出 insufficient-questions
+PASS  未选择运算时抛出 no-operators-selected
+PASS  运算符别名与去重映射正确
+PASS  空值/小数/负数/非数字被判无效
+PASS  0 与非负整数被判有效
+PASS  提交空值不计题且不锁定
+PASS  输入 0 可正常判题并计分
+PASS  答错时记录错题并给出正确答案
+PASS  首次有效提交后锁定输入与提交，重复提交只计一次
+FAIL  第 10 题后结果与错题明细一致
+      Expected values to be strictly equal:
+
+'play' !== 'result'
+
+PASS  未提交时不能进入下一题
+PASS  再练一轮后回到设置并清空本轮成绩
+PASS  重开后开始新一轮计数归零
+
+共 19 项，通过 18 项，失败 1 项。
+
+[第 10 题后结果与错题明细一致]
+AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:
+
+'play' !== 'result'
+
+    at file:///D:/codexwork/B-auto-live/trial.sqlite3.artifacts/checks/e496b365ad63/revision-1/tests/unit-check.js:242:10
+    at check (file:///D:/codexwork/B-auto-live/trial.sqlite3.artifacts/checks/e496b365ad63/revision-1/tests/unit-check.js:13:5)
+    at file:///D:/codexwork/B-auto-live/trial.sqlite3.artifacts/checks/e496b365ad63/revision-1/tests/unit-check.js:229:1
+    at ModuleJob.run (node:internal/modules/esm/module_job:561:25)
+    at async node:internal/modules/esm/loader:647:26
+    at async asyncRunEntryPointWithESMLoader (node:internal/modules/run_main:101:5)

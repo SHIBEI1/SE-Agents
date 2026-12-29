@@ -1,0 +1,104 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>给妹妹的四则运算小练习</title>
+  <link rel="stylesheet" href="styles/style.css">
+</head>
+<body>
+  <main class="card" id="app">
+    <section class="screen" id="screen-start" aria-labelledby="start-heading">
+      <h1 class="title" id="start-heading">给妹妹的四则运算小练习</h1>
+
+      <fieldset class="ops" id="operator-fieldset">
+        <legend class="ops-legend">选择要练习的运算（可多选）</legend>
+        <div class="ops-row">
+          <label class="op-toggle" for="op-add">
+            <input type="checkbox" id="op-add" name="operator" value="+" checked>
+            <span class="op-symbol" aria-hidden="true">+</span>
+            <span class="op-name">加法</span>
+          </label>
+          <label class="op-toggle" for="op-sub">
+            <input type="checkbox" id="op-sub" name="operator" value="-" checked>
+            <span class="op-symbol" aria-hidden="true">−</span>
+            <span class="op-name">减法</span>
+          </label>
+          <label class="op-toggle" for="op-mul">
+            <input type="checkbox" id="op-mul" name="operator" value="*" checked>
+            <span class="op-symbol" aria-hidden="true">×</span>
+            <span class="op-name">乘法</span>
+          </label>
+          <label class="op-toggle" for="op-div">
+            <input type="checkbox" id="op-div" name="operator" value="/" checked>
+            <span class="op-symbol" aria-hidden="true">÷</span>
+            <span class="op-name">除法</span>
+          </label>
+        </div>
+      </fieldset>
+
+      <p class="message" id="start-message" role="alert" hidden>请选择至少一种运算</p>
+
+      <button type="button" class="btn btn-primary" id="btn-start">开始练习</button>
+    </section>
+
+    <section class="screen" id="screen-quiz" aria-labelledby="quiz-heading" hidden>
+      <h2 class="title" id="quiz-heading">四则运算小练习</h2>
+
+      <div class="stats" id="stats" role="group" aria-label="本轮统计">
+        <div class="stat">
+          <span class="stat-label">题号</span>
+          <span class="stat-value" id="stat-index">1/10</span>
+        </div>
+        <div class="stat">
+          <span class="stat-label">答对</span>
+          <span class="stat-value" id="stat-correct">0 题</span>
+        </div>
+        <div class="stat">
+          <span class="stat-label">进度</span>
+          <span class="stat-value" id="stat-progress">已答 0/10</span>
+        </div>
+      </div>
+
+      <div class="question" id="question">
+        <span class="question-text" id="question-text"></span>
+      </div>
+
+      <div class="answer-row">
+        <label class="visually-hidden" for="answer-input">输入答案</label>
+        <input
+          class="answer-input"
+          id="answer-input"
+          type="number"
+          inputmode="numeric"
+          autocomplete="off"
+          min="0"
+          step="1"
+          placeholder="请输入答案"
+        >
+        <button type="button" class="btn btn-primary" id="btn-submit">提交</button>
+      </div>
+
+      <p class="feedback" id="feedback" role="status" aria-live="polite"></p>
+
+      <button type="button" class="btn btn-secondary" id="btn-next" disabled hidden>下一题</button>
+    </section>
+
+    <section class="screen" id="screen-result" aria-labelledby="result-heading" hidden>
+      <h2 class="title" id="result-heading">本轮成绩</h2>
+
+      <p class="result-summary" id="result-summary"></p>
+
+      <div class="wrong-list-wrap">
+        <h3 class="wrong-list-heading">错题回顾</h3>
+        <ul class="wrong-list" id="wrong-list"></ul>
+        <p class="wrong-empty" id="wrong-empty" hidden>全部答对，太棒啦！</p>
+      </div>
+
+      <button type="button" class="btn btn-primary" id="btn-restart">再练一轮</button>
+    </section>
+  </main>
+
+  <script type="module" src="js/app.js"></script>
+</body>
+</html>

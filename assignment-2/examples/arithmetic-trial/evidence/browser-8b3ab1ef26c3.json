@@ -1,0 +1,59 @@
+[
+  {
+    "errors": [
+      "locator.isDisabled: Timeout 2500ms exceeded.\nCall log:\n\u001b[2m  - waiting for locator('input:visible:not([type=checkbox])').first()\u001b[22m\n"
+    ],
+    "observations": [],
+    "candidate": "preview",
+    "sha256": {
+      "index.html": "1db84357b80cb074e04fbf8dafcc8b85812848b94e5391dea37e31042124c6ea",
+      "js/quiz-generator.js": "27425612160407f2d48ed90c864a6175c819e277badb9afee7d6c4f88a739670",
+      "js/round-state.js": "c1039297c9e1dd968de5b8379749949da72beb7dad53b1146b2afa2dcdb9481d",
+      "js/app.js": "cdce7f4ba28c54f84347fbe74daa2d903f1db2345cf2674144022d7e56a87c07",
+      "styles/style.css": "2e64807ae78ca220688d187757e58347ec02d70dad5e0909c3d34d91c1f6c732",
+      "tests/unit-check.js": "5a4c3357e8ef4b391d8dd2ad93dfdc3843774c19ea06f11b14a8bdec0dd363c5",
+      "tests/test-report.md": "c0c00bf57d6f7f4937eec397d0b4130732864de94862897b9120676de2c01c72",
+      "README.md": "e060e1aaa099e837c54140d9e7dad4c582b025d67d0074741b454e000f924575",
+      "docs/acceptance-checklist.md": "010d779340c0bc5a7bd0e76fb419f87bca8a7df32f90f3f7729158626d271e24"
+    },
+    "scenario": "assignment-2/specs/arithmetic-check.cjs"
+  },
+  {
+    "errors": [
+      "locator.click: Timeout 2500ms exceeded.\nCall log:\n\u001b[2m  - waiting for getByRole('button', { name: /开始练习/ })\u001b[22m\n\u001b[2m    - locator resolved to <button disabled type=\"button\" id=\"btn-start\" aria-disabled=\"true\" class=\"btn btn-primary\">开始练习</button>\u001b[22m\n\u001b[2m  - attempting click action\u001b[22m\n\u001b[2m    2 × waiting for element to be visible, enabled and stable\u001b[22m\n\u001b[2m      - element is not enabled\u001b[22m\n\u001b[2m    - retrying click action\u001b[22m\n\u001b[2m    - waiting 20ms\u001b[22m\n\u001b[2m    2 × waiting for element to be visible, enabled and stable\u001b[22m\n\u001b[2m      - element is not enabled\u001b[22m\n\u001b[2m    - retrying clic"
+    ],
+    "observations": [],
+    "candidate": "checks/8b3ab1ef26c3/revision-1",
+    "sha256": {
+      "index.html": "4639b943138119bded1500fae0957400f43dc637c5a3fd345c1297b14e4c2f21",
+      "js/quiz-generator.js": "2e6322467966eb0e9c8654e0ea1b815216a789191581b7823bd3f321d6ed704d",
+      "js/round-state.js": "3df19c23a3184b5fe27eef4b722bae6f65d7a5a70e962b3e31f3d3d03fbfb5a2",
+      "js/app.js": "bf09b00b6ab8190c522759688a1bfe9ba2953840769923a99a451ee68e88aefa",
+      "styles/style.css": "0fbd382981a5f258165ebcec96c0075f8c42bd667118f55800eb1c2aa11b30cc",
+      "tests/unit-check.js": "0bd86491beb54558da5b2ec63fb1816499295d6851ca709db7681b92d3e5f423",
+      "tests/test-report.md": "88e6d265d5ee1b358341cf626c686f676be525a2bd7aa8e2e15d71d943d605a9",
+      "README.md": "b2dcea7d845d2cfbcdfe953bcdb87ac8397b1f041e508b7c61e76145e949c9e4",
+      "docs/acceptance-checklist.md": "e676dff659e1cb4e9dfe8e0429e8653a275dc41c1cff05b25fdcfe6784d5e3cb"
+    },
+    "scenario": "assignment-2/specs/arithmetic-check.cjs"
+  },
+  {
+    "errors": [
+      "locator.click: Timeout 2500ms exceeded.\nCall log:\n\u001b[2m  - waiting for getByRole('button', { name: /开始练习/ })\u001b[22m\n\u001b[2m    - locator resolved to <button disabled type=\"button\" id=\"btn-start\" aria-disabled=\"true\" class=\"btn btn-primary\">开始练习</button>\u001b[22m\n\u001b[2m  - attempting click action\u001b[22m\n\u001b[2m    2 × waiting for element to be visible, enabled and stable\u001b[22m\n\u001b[2m      - element is not enabled\u001b[22m\n\u001b[2m    - retrying click action\u001b[22m\n\u001b[2m    - waiting 20ms\u001b[22m\n\u001b[2m    2 × waiting for element to be visible, enabled and stable\u001b[22m\n\u001b[2m      - element is not enabled\u001b[22m\n\u001b[2m    - retrying clic"
+    ],
+    "observations": [],
+    "candidate": "checks/8b3ab1ef26c3/revision-2",
+    "sha256": {
+      "index.html": "4639b943138119bded1500fae0957400f43dc637c5a3fd345c1297b14e4c2f21",
+      "js/quiz-generator.js": "2e6322467966eb0e9c8654e0ea1b815216a789191581b7823bd3f321d6ed704d",
+      "js/round-state.js": "3df19c23a3184b5fe27eef4b722bae6f65d7a5a70e962b3e31f3d3d03fbfb5a2",
+      "js/app.js": "369f4a112d7ad9d7bc5107fa953fece204c458226e335ab91f60f9dbb0ad97b8",
+      "styles/style.css": "0fbd382981a5f258165ebcec96c0075f8c42bd667118f55800eb1c2aa11b30cc",
+      "tests/unit-check.js": "0bd86491beb54558da5b2ec63fb1816499295d6851ca709db7681b92d3e5f423",
+      "tests/test-report.md": "88e6d265d5ee1b358341cf626c686f676be525a2bd7aa8e2e15d71d943d605a9",
+      "README.md": "b2dcea7d845d2cfbcdfe953bcdb87ac8397b1f041e508b7c61e76145e949c9e4",
+      "docs/acceptance-checklist.md": "e676dff659e1cb4e9dfe8e0429e8653a275dc41c1cff05b25fdcfe6784d5e3cb"
+    },
+    "scenario": "assignment-2/specs/arithmetic-check.cjs"
+  }
+]

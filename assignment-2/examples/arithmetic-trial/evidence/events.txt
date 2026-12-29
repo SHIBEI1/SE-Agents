@@ -1,0 +1,242 @@
+14:11:41 request deepseek-flash
+14:11:59 response deepseek-flash stop 18.0 3600
+14:12:02 request deepseek-flash
+14:12:12 response deepseek-flash stop 10.0 5659
+14:12:15 request deepseek-flash
+14:12:41 response deepseek-flash stop 25.9 6751
+14:12:44 request deepseek-flash
+14:13:02 response deepseek-flash stop 17.9 6856
+14:13:02 needs_manual [86, 87]
+14:13:44 request deepseek-flash
+14:13:54 response deepseek-flash stop 9.5 3712
+14:13:56 request deepseek-flash
+14:14:10 response deepseek-flash stop 13.3 5323
+14:14:12 request deepseek-flash
+14:14:23 response deepseek-flash stop 10.5 6678
+14:14:26 request deepseek-flash
+14:14:44 response deepseek-flash stop 18.1 8819
+14:14:47 request deepseek-flash
+14:15:10 response deepseek-flash stop 23.0 11977
+14:15:13 request deepseek-flash
+14:15:46 response deepseek-flash stop 33.0 10776
+14:15:48 request deepseek-flash
+14:15:59 response deepseek-flash stop 10.2 13029
+14:15:59 preview trial.sqlite3.artifacts\preview
+14:15:59 states {
+  "T-001": [
+    "artifact_verified",
+    1
+  ],
+  "T-002": [
+    "artifact_verified",
+    1
+  ],
+  "T-003": [
+    "artifact_verified",
+    1
+  ],
+  "T-004": [
+    "artifact_verified",
+    1
+  ],
+  "T-005": [
+    "artifact_verified",
+    1
+  ],
+  "T-006": [
+    "artifact_verified",
+    1
+  ],
+  "T-007": [
+    "artifact_verified",
+    1
+  ],
+  "T-008": [
+    "ready",
+    0
+  ]
+}
+14:16:17 states {
+  "T-001": [
+    "artifact_verified",
+    1
+  ],
+  "T-002": [
+    "artifact_verified",
+    1
+  ],
+  "T-003": [
+    "artifact_verified",
+    1
+  ],
+  "T-004": [
+    "artifact_verified",
+    1
+  ],
+  "T-005": [
+    "artifact_verified",
+    1
+  ],
+  "T-006": [
+    "artifact_verified",
+    1
+  ],
+  "T-007": [
+    "artifact_verified",
+    1
+  ],
+  "T-008": [
+    "ready",
+    0
+  ]
+}
+14:16:46 request deepseek-flash
+14:17:04 response deepseek-flash stop 17.8 13816
+14:17:18 request deepseek-flash
+14:17:23 response deepseek-flash stop 4.4 12258
+14:17:29 states {
+  "T-001": [
+    "artifact_verified",
+    1
+  ],
+  "T-002": [
+    "artifact_verified",
+    1
+  ],
+  "T-003": [
+    "artifact_verified",
+    1
+  ],
+  "T-004": [
+    "artifact_verified",
+    1
+  ],
+  "T-005": [
+    "artifact_verified",
+    1
+  ],
+  "T-006": [
+    "artifact_verified",
+    1
+  ],
+  "T-007": [
+    "artifact_verified",
+    1
+  ],
+  "T-008": [
+    "ready",
+    0
+  ]
+}
+14:18:07 request deepseek-flash
+14:18:12 response deepseek-flash stop 4.3 11690
+14:18:18 request deepseek-flash
+14:18:24 response deepseek-flash stop 6.4 11939
+14:18:24 states {
+  "T-001": [
+    "artifact_verified",
+    1
+  ],
+  "T-002": [
+    "artifact_verified",
+    1
+  ],
+  "T-003": [
+    "artifact_verified",
+    1
+  ],
+  "T-004": [
+    "artifact_verified",
+    1
+  ],
+  "T-005": [
+    "artifact_verified",
+    1
+  ],
+  "T-006": [
+    "artifact_verified",
+    1
+  ],
+  "T-007": [
+    "artifact_verified",
+    1
+  ],
+  "T-008": [
+    "ready",
+    0
+  ]
+}
+14:19:08 request deepseek-flash
+14:19:21 response deepseek-flash stop 13.0 11741
+14:19:26 result 场景验证通过，返工 1 次。预览目录 trial.sqlite3.artifacts\checks\e496b365ad63\revision-1。记录 trial.sqlite3.artifacts\checks\e496b365ad63\report.json
+14:19:26 states {
+  "T-001": [
+    "artifact_verified",
+    1
+  ],
+  "T-002": [
+    "artifact_verified",
+    1
+  ],
+  "T-003": [
+    "artifact_verified",
+    1
+  ],
+  "T-004": [
+    "artifact_verified",
+    1
+  ],
+  "T-005": [
+    "artifact_verified",
+    1
+  ],
+  "T-006": [
+    "artifact_verified",
+    1
+  ],
+  "T-007": [
+    "artifact_verified",
+    1
+  ],
+  "T-008": [
+    "ready",
+    0
+  ]
+}
+14:21:22 request deepseek-flash
+14:21:29 response deepseek-flash stop 6.4 4590
+14:21:34 result 场景验证通过，返工 1 次。预览目录 trial.sqlite3.artifacts\checks\1cbbe14289fe\revision-1。记录 trial.sqlite3.artifacts\checks\1cbbe14289fe\report.json
+14:21:34 states {
+  "T-001": [
+    "artifact_verified",
+    1
+  ],
+  "T-002": [
+    "artifact_verified",
+    1
+  ],
+  "T-003": [
+    "artifact_verified",
+    1
+  ],
+  "T-004": [
+    "artifact_verified",
+    1
+  ],
+  "T-005": [
+    "artifact_verified",
+    1
+  ],
+  "T-006": [
+    "artifact_verified",
+    1
+  ],
+  "T-007": [
+    "artifact_verified",
+    1
+  ],
+  "T-008": [
+    "ready",
+    0
+  ]
+}
