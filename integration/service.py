@@ -94,7 +94,7 @@ class Service:
     @staticmethod
     def _entry(idea, config, reference, light):
         if config.stop_after_design and config.workflow_mode != "full":
-            raise ValueError("仅作业一需要从软件想法开始。")
+            raise ValueError("仅 Part-1 需要从软件想法开始。")
         if config.workflow_mode == "planning":
             return (reference.text if reference else idea), config.model_copy(
                 update={"human_funnel": False}
@@ -102,7 +102,7 @@ class Service:
         if not reference:
             return idea, config
         if config.workflow_mode != "full":
-            raise ValueError("请使用完整流程或作业二导入设计规格附件。")
+            raise ValueError("请使用完整流程或 Part-2 导入设计规格附件。")
         if config.uses_funnel and not light:
             config = config.model_copy(update={"human_funnel": False})
             # Preserve the legacy attachment-only service entry.

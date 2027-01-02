@@ -1,4 +1,4 @@
-"""让 pytest 能从源代码运行工作台和三个作业。"""
+"""让 pytest 能从源代码运行工作台和三个核心模块。"""
 
 import os
 import sys

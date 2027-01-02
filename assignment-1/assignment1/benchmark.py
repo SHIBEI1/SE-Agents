@@ -387,7 +387,7 @@ def run_trial(case_id: str, variant: str, base: RunConfig, output: Path) -> dict
 
 def review_packet(output: Path, results: list[dict]) -> None:
     lines = [
-        "# 作业一规格人工评审",
+        "# Part-1规格人工评审",
         "按用户目标覆盖、硬约束、验收条件清楚程度和技术一致性四项分别评 0～2 分，并逐项写一句依据。",
         "0 表示缺失或冲突。1 表示部分覆盖。2 表示覆盖完整且可验证。",
         "请登记评审者和日期。给空白项目评分前先查看对应草案。",
@@ -409,7 +409,7 @@ def review_packet(output: Path, results: list[dict]) -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="作业一 A/B/C/D 可重复对照实验")
+    parser = argparse.ArgumentParser(description="Part-1 A/B/C/D 可重复对照实验")
     parser.add_argument("--provider", choices=("mock", "configured"), default="mock")
     parser.add_argument("--env-file", type=Path, default=Path(".env"))
     parser.add_argument("--cases", nargs="+", choices=tuple(CASES), default=list(CASES))

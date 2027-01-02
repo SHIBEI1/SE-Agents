@@ -23,7 +23,7 @@ from .quality import quality_decompose
 
 
 def _parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="homework2", description="作业二任务编排原型")
+    parser = argparse.ArgumentParser(prog="homework2", description="Part-2任务编排原型")
     parser.add_argument("--plan", default="task-plan-v0.1.yaml", help="YAML 任务计划路径")
     parser.add_argument("--db", default="data/orchestration.sqlite3", help="SQLite 状态库路径")
     parser.add_argument(
@@ -54,13 +54,13 @@ def _parser() -> argparse.ArgumentParser:
     confirm.add_argument("review_bundle")
     confirm.add_argument("--reviewer", required=True)
     confirm.add_argument("--output", required=True)
-    import_spec = sub.add_parser("import-spec", help="校验并规范化作业1的设计规格")
+    import_spec = sub.add_parser("import-spec", help="校验并规范化Part-1的设计规格")
     import_spec.add_argument("input")
     import_spec.add_argument("--output", required=True)
     import_spec.add_argument("--project-id")
     import_spec.add_argument("--project-name")
     import_spec.add_argument("--spec-id")
-    export_handoff = sub.add_parser("export-handoff", help="导出作业3可读取的 JSON 交接包")
+    export_handoff = sub.add_parser("export-handoff", help="导出Part-3可读取的 JSON 交接包")
     export_handoff.add_argument("--spec", required=True, help="规范化的设计规格 JSON")
     export_handoff.add_argument("--out", required=True, help="交接包目录")
     submit = sub.add_parser("submit", help="提交运行结果，进入待验收")

@@ -1,8 +1,8 @@
-# 作业三 · 全流程可观测框架设计与原型实现
+# Part-3 · 全流程可观测框架设计与原型实现
 
-作业三把[作业一](../assignment-1/README.md)的方案论证、需求与设计确认，以及[作业二](../assignment-2/README.md)的 PM Agent 任务分解、编排与执行放在同一条可追溯链路中。可选的项目构建和本机验收作为下游演示保留。
+Part-3把[Part-1](../assignment-1/README.md)的方案论证、需求与设计确认，以及[Part-2](../assignment-2/README.md)的 PM Agent 任务分解、编排与执行放在同一条可追溯链路中。可选的项目构建和本机验收作为下游演示保留。
 
-[架构设计与原型说明](../docs/observability-framework.md) · [接口契约 v1.0](../assignment-2/docs/接口契约-作业1到作业3-v1.0.md)
+[架构设计与原型说明](../docs/observability-framework.md) · [接口契约 v1.0](../assignment-2/docs/接口契约-Part1到Part3-v1.0.md)
 
 ## 从已有会话开始
 
@@ -22,7 +22,7 @@ uv run streamlit run integration/app.py --server.address 127.0.0.1 --server.port
 | 执行交互 | 现在需要谁做什么？ | 查看待答问题和可执行任务，按状态停止、继续或转到主区核对验收 |
 | 追溯复盘 | 哪个版本改变了需求或计划？ | 对比同一会话两个版本，查需求与任务来源，下载 Trace JSON 和 Markdown 复盘 |
 
-主区还提供作业一的评分、辩论与版本演化视图，以及作业二的可交互任务 DAG 和甘特图。打开面板、查版本或导出不会重新运行模型。只有显式执行操作才会提交到工作流。
+主区还提供Part-1的评分、辩论与版本演化视图，以及Part-2的可交互任务 DAG 和甘特图。打开面板、查版本或导出不会重新运行模型。只有显式执行操作才会提交到工作流。
 
 ## 实现位置
 

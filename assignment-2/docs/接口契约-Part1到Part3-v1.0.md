@@ -1,18 +1,18 @@
-# 作业一至作业三接口契约 v1.0
+# Part-1至Part-3接口契约 v1.0
 
 本文为定稿。文档版本与数据格式分别管理。发送方按下表写入 `schema_version`，接收方按对应格式校验。
 
 | 数据 | 格式版本 | 生产方与消费方 | 权威定义 |
 | --- | --- | --- | --- |
-| Design Spec | `0.1` | 作业一确认设计，作业二导入 | [design_spec.schema.json](../contracts/design_spec.schema.json) |
-| 编排交接清单 | `0.1` | 作业二导出，交接检查器读取 | [orchestration_handoff.schema.json](../contracts/orchestration_handoff.schema.json) |
-| WorkflowTraceBundle | `1.0` | 作业三汇集工作台运行记录，面板和 CLI 展示或导出 | [schema.py](../../assignment-3/assignment3/observability/schema.py) |
+| Design Spec | `0.1` | Part-1确认设计，Part-2导入 | [design_spec.schema.json](../contracts/design_spec.schema.json) |
+| 编排交接清单 | `0.1` | Part-2导出，交接检查器读取 | [orchestration_handoff.schema.json](../contracts/orchestration_handoff.schema.json) |
+| WorkflowTraceBundle | `1.0` | Part-3汇集工作台运行记录，面板和 CLI 展示或导出 | [schema.py](../../assignment-3/assignment3/observability/schema.py) |
 
 设计与计划通过文件交接。Trace 从工作台数据库独立生成，既能观察未交付的任务，也能回看已结束的会话。交接包不包含完整 Trace。
 
-## 1. 作业一交付设计规格
+## 1. Part-1交付设计规格
 
-在「仅作业一」确认设计后下载 `design-spec.json`。下例可另存为同名 UTF-8 文件，供导入校验。
+在「仅 Part-1」确认设计后下载 `design-spec.json`。下例可另存为同名 UTF-8 文件，供导入校验。
 
 ```json
 {
@@ -34,7 +34,7 @@
 
 ### 字段与转换
 
-[工作台适配器](../../integration/spec_adapter.py)提供 `to_contract_v01(spec, *, project_id, spec_id, spec_version=1)` 和 `from_contract_v01(payload)`，调用 JSON Schema、[作业二契约校验器](../src/orchestrator/contracts.py)及内部 `validate_spec`。工作台还执行内部模型的长度、数量、必需需求覆盖等约束。
+[工作台适配器](../../integration/spec_adapter.py)提供 `to_contract_v01(spec, *, project_id, spec_id, spec_version=1)` 和 `from_contract_v01(payload)`，调用 JSON Schema、[Part-2契约校验器](../src/orchestrator/contracts.py)及内部 `validate_spec`。工作台还执行内部模型的长度、数量、必需需求覆盖等约束。
 
 | 外部字段 | 转换及校验规则 |
 | --- | --- |
@@ -53,7 +53,7 @@
 - `content_hash` 可在初次输入时省略。规范化时补齐缺省的模块、接口数组，排除顶层 `schema_version` 和 `spec.content_hash`。对按键排序、无多余空白、保留 Unicode 的 JSON 取 UTF-8 字节，计算 SHA-256，写为 `sha256:` 加 64 位小写十六进制。工作台拒绝与重算值不一致的已提供哈希。独立 `import-spec` 输出规范化后的哈希。
 - 模型内的确认指纹和交接格式哈希各自绑定自己的表示。修改设计须重新确认。哈希用于核对内容一致性，不能证明签署人身份。
 
-## 2. 作业二交付编排结果
+## 2. Part-2交付编排结果
 
 计划确认后，在「追溯与导出」下载标准交接包 ZIP。解压后的目录结构如下。
 
@@ -81,7 +81,7 @@ handoff/
 
 **判读结果**。检查成功说明通过了结构和一致性检查。`ready_for_acceptance=false` 表示仍为过程快照。工作台只有在所有任务均完成、对应当前计划的最后操作为人工验收，且代码、测试、文档任务具备所需产物和证据时才写入 `ready=true`。应用运行效果须另行验证。
 
-## 3. 作业三 Trace Schema
+## 3. Part-3 Trace Schema
 
 `WorkflowTraceBundle` 顶层字段如下。需要 JSON Schema 时可调用 `WorkflowTraceBundle.model_json_schema()`。下表中记录列表为对象数组，按 `run_id` 区分来源。
 
@@ -98,7 +98,7 @@ handoff/
 
 `SpanRecord` 必含 `run_id`、`span_id`、`group`（`A1`、`A2` 或 `Build`）、`stage`、`title` 和 `state`。`parent_span_id`、`revision`、`started_at`、`finished_at` 可为空。时间戳单位为 Unix 秒。其余字段为 `duration_s`、`tokens_in`、`tokens_out`、`cached_tokens`、`calls` 和 `metadata`。
 
-`PostMortemReport` 汇总 `total_duration_s`、`total_calls`、`total_tokens`、输入输出与缓存计量、`cache_hit_rate`、`top_stages`、`top_calls`、`rework_count`、`rework_paths`、`human_interventions`、`human_duration_s` 和 `root_causes`。版本差异由面板按选定快照另行计算。算法与历史兼容规则见[作业三架构说明](../../docs/observability-framework.md)。
+`PostMortemReport` 汇总 `total_duration_s`、`total_calls`、`total_tokens`、输入输出与缓存计量、`cache_hit_rate`、`top_stages`、`top_calls`、`rework_count`、`rework_paths`、`human_interventions`、`human_duration_s` 和 `root_causes`。版本差异由面板按选定快照另行计算。算法与历史兼容规则见[Part-3架构说明](../../docs/observability-framework.md)。
 
 ## 4. 从仓库根目录验证
 

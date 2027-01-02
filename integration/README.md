@@ -8,7 +8,7 @@
 - 应用服务与任务调度：`service.py`
 - 网页入口：`app.py`（Streamlit）
 - 命令行入口：`cli.py`
-- 完整流程内嵌的任务分解引擎（旧版作业二）：`planning.py`、`task_execution.py`、`engineering_ui.py`
+- 完整流程内嵌的任务分解引擎（旧版 Part-2）：`planning.py`、`task_execution.py`、`engineering_ui.py`
 - 共享模块：`models.py`、`storage.py`、`schemas.py`、`prompts.py`、`mock.py`、`reporting.py`、`presentation.py`、`human.py`、`windows_io.py`
 
 ## 依赖方向

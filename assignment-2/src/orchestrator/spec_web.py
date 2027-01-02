@@ -14,8 +14,8 @@ from orchestrator.contracts import ContractError, content_hash, parse_design_spe
 from orchestrator.plan import PlanError, compare_plans, validate_plan
 from orchestrator.quality import metrics, quality_decompose
 
-st.set_page_config(page_title="作业二 · 任务编排", layout="wide")
-st.title("作业二 · 从产品规格到任务计划")
+st.set_page_config(page_title="Part-2 · 任务编排", layout="wide")
+st.title("Part-2 · 从产品规格到任务计划")
 st.caption("分解 Agent → 审核 Agent ↔ 修订 Agent → 人工批准 → 执行 Agent 与任务验收")
 sample = Path(os.environ.get("HOMEWORK2_SAMPLE_SPEC") or
               Path(__file__).resolve().parents[2] / "specs" / "arithmetic-design.json")

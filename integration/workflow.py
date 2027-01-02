@@ -901,7 +901,7 @@ class Workshop:
         if approved and kind == "design_confirm" and self.model.config.stop_after_design:
             traceability.verify_delivery(board)
             board.outcome = "completed"
-            board.stop_reason = "设计规格已确认，作业一已完成。可下载规格并导入作业二。"
+            board.stop_reason = "设计规格已确认，Part-1 已完成。可下载规格并导入 Part-2。"
             return self.commit(state, kind, board, halt=True, revise=False)
         if (approved and kind == "requirements_confirm" and document.decision_context
                 and document.decision_context.execution_status == "conditional"):
@@ -2320,7 +2320,7 @@ class Workshop:
         if stop and work:
             self.pause_rounds(board)
         elif stop:
-            # 协商停滞时，不再直接裸停在 partial。对 full 作业模式（含人工裁决点），
+            # 协商停滞时，不再直接裸停在 partial。对 full 工作流模式（含人工裁决点），
             # 把仍滞留的重大异议升级为 escalated，让后续 decision_gate 走人工裁决出口；
             # 人可「接受剩余风险」或给出修订意见，从而让流程继续走向可交付的需求规格。
             # 这样既保留"不伪装共识"的诚实性，又避免真实模型下反复修订无进展时无路可走。

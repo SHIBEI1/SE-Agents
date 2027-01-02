@@ -4,7 +4,7 @@ The prototype keeps its internal SQLite state, but external handoffs are
 plain UTF-8 JSON with stable field names.  The native design importer shares the
 workbench's DesignSpecification model and validation rules.
 
-Data format 0.1 (参见 contracts/*.schema.json、docs/接口契约-作业1到作业3-v1.0.md)
+Data format 0.1 (参见 contracts/*.schema.json、docs/接口契约-Part1到Part3-v1.0.md)
 """
 
 from __future__ import annotations

@@ -167,7 +167,7 @@ def main() -> None:
     export = commands.add_parser("export")
     export.add_argument("run_id")
     export.add_argument("--format", choices=["markdown", "json"], default="markdown")
-    handoff = commands.add_parser("inspect-handoff", help="检查作业二交接目录是否可进入作业三验收")
+    handoff = commands.add_parser("inspect-handoff", help="检查Part-2交接目录是否可进入Part-3验收")
     handoff.add_argument("directory", type=Path)
     args = parser.parse_args()
     try:

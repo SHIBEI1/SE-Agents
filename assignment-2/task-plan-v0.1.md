@@ -1,4 +1,4 @@
-# 作业二任务分解 v0.1
+# Part-2任务分解 v0.1
 
 输入规格：`specs/online-bookstore-srs-v0.1.md`（SRS-BOOKSTORE-001）。
 结构化任务计划：`task-plan-v0.1.yaml`。

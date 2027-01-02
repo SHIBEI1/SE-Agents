@@ -6,19 +6,19 @@
 - [需求—设计—任务—测试验收矩阵](acceptance-matrix.md) 说明按需求汇总验收状态、证据与缺口的规则和展示位置。
 - [design-v2.md](design-v2.md)：v2.0 设计报告（黑板驱动的多智能体创意论证方案）。
 
-## 作业与代码对应
+## 模块与代码对应
 
 | 课程职责 | 从输入到输出 | 主要实现 |
 | --- | --- | --- |
-| [作业一](../assignment-1/README.md) | 想法 → 多体讨论 → 建设方案 → 多方评价 → 需求规格确认 → 设计规格 | `assignment1/deliberation.py`、`discussion_ui.py`、`integration/workflow.py` |
-| [作业二](../assignment-2/README.md) | 设计规格 → PM Agent 任务分解 → 编排器生成依赖图、排期和执行看板 → 交接包 | `orchestrator/contracts.py`、`integration/planning.py`、`engineering_ui.py`、`task_execution.py` |
-| [作业三](../assignment-3/README.md) | 汇集作业一、作业二与可选构建的执行记录 → 流程图、运行观测、执行交互、追溯复盘 | `assignment3/observability/`、`flow_graph.py`、`flow_canvas.html` |
+| [Part-1](../assignment-1/README.md) | 想法 → 多体讨论 → 建设方案 → 多方评价 → 需求规格确认 → 设计规格 | `assignment1/deliberation.py`、`discussion_ui.py`、`integration/workflow.py` |
+| [Part-2](../assignment-2/README.md) | 设计规格 → PM Agent 任务分解 → 编排器生成依赖图、排期和执行看板 → 交接包 | `orchestrator/contracts.py`、`integration/planning.py`、`engineering_ui.py`、`task_execution.py` |
+| [Part-3](../assignment-3/README.md) | 汇集Part-1、Part-2与可选构建的执行记录 → 流程图、运行观测、执行交互、追溯复盘 | `assignment3/observability/`、`flow_graph.py`、`flow_canvas.html` |
 | [集成层](../integration/) | LangGraph 调度、模型调用、SQLite 持久化、工作台与 CLI | `service.py`、`models.py`、`storage.py`、`app.py`、`cli.py` |
 
-### 跨作业的两条数据路径
+### 跨模块的两条数据路径
 
-- **业务交接**。工作台用 [spec_adapter.py](../integration/spec_adapter.py) 在内部 `DesignSpecification` 和标准 JSON 之间转换，复用独立编排器的校验与计划映射。作业二另有独立审批页、执行看板和 CLI。二者通过文件交换数据，各自保存执行状态。字段、版本、校验步骤见[接口契约 v1.0](../assignment-2/docs/接口契约-作业1到作业3-v1.0.md)。
-- **过程观测**。工作台从 SQLite 和黑板快照生成只读视图，覆盖讨论、任务与构建。作业三保留 `technical.py`、`project.py` 和 `acceptance.py` 支撑技术报告及下游完整开发链路演示。数据流、归因、复盘与演示见[可观测框架设计与原型实现](observability-framework.md)。
+- **业务交接**。工作台用 [spec_adapter.py](../integration/spec_adapter.py) 在内部 `DesignSpecification` 和标准 JSON 之间转换，复用独立编排器的校验与计划映射。Part-2另有独立审批页、执行看板和 CLI。二者通过文件交换数据，各自保存执行状态。字段、版本、校验步骤见[接口契约 v1.0](../assignment-2/docs/接口契约-Part1到Part3-v1.0.md)。
+- **过程观测**。工作台从 SQLite 和黑板快照生成只读视图，覆盖讨论、任务与构建。Part-3保留 `technical.py`、`project.py` 和 `acceptance.py` 支撑技术报告及下游完整开发链路演示。数据流、归因、复盘与演示见[可观测框架设计与原型实现](observability-framework.md)。
 
 ## CI 与三档评测
 

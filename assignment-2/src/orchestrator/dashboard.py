@@ -234,7 +234,7 @@ def serve(plan_path, db_path, port=8510, *, show_summary=False):
                     else:
                         form += dialog
                 rows.append("<tr>" + cells + "<td>" + form + "</td></tr>")
-            body = """<!doctype html><html lang="zh-CN" translate="no"><meta charset="utf-8"><meta name="google" content="notranslate"><meta name="viewport" content="width=device-width,initial-scale=1"><title>作业二执行看板</title>
+            body = """<!doctype html><html lang="zh-CN" translate="no"><meta charset="utf-8"><meta name="google" content="notranslate"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Part-2 执行看板</title>
             <style>body{font:16px sans-serif;background:#f4f6fa;color:#182536;padding:32px}
             table{width:100%;border-collapse:collapse;background:white}td,th{padding:12px;border-bottom:1px solid #ddd;text-align:left}
             input{padding:8px;max-width:150px}button{padding:8px;margin:4px;cursor:pointer}
@@ -254,7 +254,7 @@ details{font-size:12px;margin:8px 0;color:#59677a}textarea{padding:8px;min-heigh
 .retest-dialog::backdrop{background:#18253680}.dialog-close{float:right}
 .retest-history{max-height:38vh;overflow:auto;margin-bottom:12px}
 .retest-dialog label{display:block;margin:12px 0}
-.muted{font-size:13px;color:#7b8797}</style><h1>任务执行看板</h1>
+.muted{font-size:13px;color:#7b8797}</style><h1>Part-2 · 任务执行看板</h1>
             <p>先执行可执行的任务，查看产物并验收。后续任务将在依赖通过后自动解锁。</p>"""
             body += "<p>" + html.escape(message) + "</p>"
             body += f'<p role="status">{html.escape(revision_status)}</p>' + project_dialog

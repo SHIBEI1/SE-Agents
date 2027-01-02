@@ -173,7 +173,7 @@ def _spec_downloads(eng, board, run_id, confirmed, design_only):
         except ValueError as error:
             st.warning(redact_secrets(f"无法导出标准规格：{error}"))
     if confirmed and design_only:
-        st.success("作业一完成 · 可下载设计规格，直接导入作业二。")
+        st.success("Part-1 完成 · 可下载设计规格，直接导入 Part-2。")
     cols = st.columns(2 if data else 1)
     cols[0].download_button(
         "下载设计规格",

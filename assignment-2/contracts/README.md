@@ -1,6 +1,6 @@
-# 作业间数据格式
+# 模块间数据格式
 
-[接口契约 v1.0 定稿](../docs/接口契约-作业1到作业3-v1.0.md)说明字段映射、版本、哈希、交接就绪判定和命令行示例。
+[接口契约 v1.0 定稿](../docs/接口契约-Part1到Part3-v1.0.md)说明字段映射、版本、哈希、交接就绪判定和命令行示例。
 
 - [设计规格](design_spec.schema.json)与[交接清单](orchestration_handoff.schema.json)使用 JSON Schema 2020-12，数据版本均为 `0.1`。
 - [工作台适配器](../../integration/spec_adapter.py)负责标准规格往返与交接包导出。[独立编排器](../src/orchestrator/contracts.py)提供规范化、校验和计划映射。

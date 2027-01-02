@@ -357,8 +357,8 @@ def budget_inputs(scope):
 def _workflow_entry():
     modes = {
         "完整流程": "full",
-        "仅作业一（产出设计规格）": "design",
-        "作业二（导入 Design Spec 拆解编排）": "planning",
+        "仅 Part-1（产出设计规格）": "design",
+        "Part-2（导入 Design Spec 拆解编排）": "planning",
     }
     selected = st.radio(
         "工作流入口",
@@ -940,7 +940,7 @@ if request:
         confirmation_labels = {
             "requirements_confirm": "确认需求规格并继续" if funnel.state(board) else "确认当前版本并继续",
             "proposal_confirm": "确认产品方向",
-            "design_confirm": "确认设计规格并完成作业一" if config.stop_after_design else "确认设计规格并拆任务",
+            "design_confirm": "确认设计规格并完成 Part-1" if config.stop_after_design else "确认设计规格并拆任务",
             "plan_confirm": (
                 "复核并确认任务计划" if request["payload"].get("review_required") else "确认任务计划"
             ),
